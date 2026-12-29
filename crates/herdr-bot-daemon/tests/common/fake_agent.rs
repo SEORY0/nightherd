@@ -75,6 +75,10 @@ struct Fake {
     firm: bool,
     signed_in: bool,
     waits: bool,
+    /// What `use` still has to ask for, and what it was answered so far.
+    uses: Vec<(String, Value)>,
+    answered: Vec<String>,
+    using: bool,
     cost: f64,
 }
 
@@ -91,6 +95,9 @@ impl Fake {
             // An agent that needs no signing in.
             signed_in: env::var("FAKE_OPEN").is_ok(),
             waits: false,
+            uses: Vec::new(),
+            answered: Vec::new(),
+            using: false,
             cost: 0.0,
         }
     }
@@ -393,6 +400,23 @@ impl Fake {
                 self.ask("ask");
             }
             "question" | "odd" | "own" => self.ask(text),
+            // `use Bash {"command": "ls"} ;; Write {...}`: asks for each in
+            // turn, as claude does, and answers with what it was told.
+            _ if text.starts_with("use ") => {
+                let uses = text["use ".len()..].split(" ;; ").map(|one| {
+                    let (tool, input) = one.split_once(' ').unwrap();
+                    // Quoted once more where it came inside a message from outside.
+                    let plain = input.replace("\\\"", "\"");
+                    let input = serde_json::from_str(input).or_else(|_| serde_json::from_str(&plain));
+                    (tool.to_owned(), input.unwrap())
+                });
+                let mut uses: Vec<_> = uses.collect();
+                uses.reverse();
+                self.uses = uses;
+                self.answered.clear();
+                self.using = true;
+                self.use_next();
+            }
             _ => {
                 self.write(&["Hel", "lo"], true);
                 self.end("completed");
@@ -400,8 +424,24 @@ impl Fake {
         }
     }
 
+    fn use_next(&mut self) {
+        let Some((tool, input)) = self.uses.pop() else {
+            let all = std::mem::take(&mut self.answered).join(" ");
+            self.using = false;
+            self.write(&[&all], true);
+            return self.end("completed");
+        };
+        self.waits = true;
+        let request = json!({ "subtype": "can_use_tool", "tool_name": tool, "input": input });
+        say(json!({ "type": "control_request", "request_id": "ask-1", "request": request }));
+    }
+
     fn decided(&mut self, refused: bool, allowed: bool, words: &Value) {
         self.waits = false;
+        if self.using {
+            self.answered.push(if allowed { "allowed" } else { "denied" }.into());
+            return self.use_next();
+        }
         let answer = match words.as_str() {
             _ if refused => "refused",
             Some(words) => words,

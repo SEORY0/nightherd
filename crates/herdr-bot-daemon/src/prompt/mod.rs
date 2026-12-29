@@ -355,13 +355,14 @@ mod tests {
         assert!(BASE.starts_with("# How you work"));
         // Nothing in it names what is not there yet.
         assert!(BASE.contains("stop_all"));
+        // The safety review and drafts are there since Phase 18.
+        assert!(BASE.contains("safety review") && BASE.contains("with draft"));
         for later in [
             "vault",
             "connector",
             "browser",
             "attachment",
             "card",
-            "draft",
             "emoji",
         ] {
             assert!(!BASE.contains(later), "{later}");

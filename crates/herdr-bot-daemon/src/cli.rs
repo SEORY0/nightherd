@@ -56,10 +56,16 @@ Bots
                             structured where the harness is verified for it and has
                             no program of your own, else terminal. Only you set it
       --model <model>       for claude and codex
-      --autonomy <how>      ask (default): it asks as claude or codex does by itself;
-                            edits: it changes files where it works, and asks for the
-                            rest; auto: claude's or codex's own reviewer decides what
-                            you have to see. From its next start on.
+      --autonomy <how>      balanced (default): it changes files where it works,
+                            a safety review looks at what else it wants to do
+                            (see review), and deleting, sending and buying wait
+                            for you. In a terminal its program asks by itself as
+                            with ask, and only the daemon's tools are reviewed;
+                            ask: it asks as claude or codex does by itself;
+                            edits: its harness lets it change files where it
+                            works, and asks for the rest; auto: claude's or
+                            codex's own reviewer decides what you have to see.
+                            From its next start on.
       --cwd <dir>           where it works (default: the bot's own directory)
       --label <key=value>   extra terminal label (repeatable)
       --memory-updates <how>
@@ -458,6 +464,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
         "channel",
         "vault",
         "draft",
+        "review",
         "settings",
         "autostart",
     ]
@@ -514,6 +521,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
         ("vault", _) => safety::vault(context, &action, args),
         ("draft", _) => safety::draft(context, &action, args),
         ("audit", _) => safety::audit(context, args),
+        ("review", _) => safety::review(context, &action, args),
         ("overview", _) => background::overview(context, args),
         ("activity", _) => background::activity(context, args),
         ("settings", _) => background::settings(context, &action, args),

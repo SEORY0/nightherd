@@ -1267,7 +1267,19 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   that may have gone out already), `draft done <id>` once the person sent it themselves, `draft discard <id>`.
   Sending, marking and discarding are the person's: leave them to them.
   `nightherd-botd audit [--bot <id>] [--limit <n>]` shows what was decided, changed and refused, the latest first:
-  approvals, permissions, routines, secrets by name, drafts. It is the person's to read.
+  approvals, permissions, routines, secrets by name, drafts, and what the safety review did. It is the person's to read.
+  How far a bot goes before it asks is `bot update <id> --autonomy balanced|ask|edits|auto`, the person's to raise.
+  `balanced` is what a new bot has: it changes files in its folder without asking, a safety review (a small model
+  that sees the person's request and the action, never a tool's output) decides about the rest, and deleting,
+  sending, publishing, buying and sharing always wait for the person at a card, as does anything in a turn that
+  somebody outside began. A refusal holds for the rest of the turn. `bot show <id>` says who looks as
+  `reviewed_by`: `daemon`, `tools_only` (a balanced bot in a terminal: its program asks there as before, and only
+  Nightherd's own tools are reviewed), `harness` (`edits`, `auto`) or `person` (`ask`).
+  The person's own rules come before the review: `nightherd-botd review rules` lists them,
+  `review add allow|ask|deny [--tool <name>] [--command <pattern>] [--path <folder>] [--bot <id>] [--note <text>]`
+  adds one (`review add allow --tool Bash --command "cargo test*"`), `review remove <id>` takes one away. They are
+  in `.shared/review-rules.json`. No rule allows deleting, sending or buying without a card, reading the vault, or
+  touching Nightherd's own files and commands; and the rules are the person's alone: leave them to them.
   `nightherd-botd bot stop <id>` stops all of a bot's work for good: its turn, its subagents and coding jobs, the
   runs of its routines (the routines stay), what waits for it, and what it handed to other bots with all they
   started for it; what those bots do for themselves goes on. It answers when that is confirmed, and says what

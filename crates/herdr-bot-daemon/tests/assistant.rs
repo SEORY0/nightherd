@@ -283,6 +283,8 @@ fn coding_work_goes_to_the_agent_that_the_person_chose() {
         (json!({"projects": ["app"]}), "invalid"),
         (json!({"projects": [rig.tmp.path()]}), "invalid"),
         (json!({"coding_autonomy": "yolo"}), "invalid"),
+        // The safety review is for bots: coding work has its harness's own modes.
+        (json!({"coding_autonomy": "balanced"}), "invalid"),
     ] {
         assert_eq!(rig.ask("settings.update", settings.clone()), Err(code.into()), "{settings}");
     }

@@ -48,7 +48,7 @@ const PROTOCOL: [&str; 13] = [
 
 /// What a claude that runs this daemon leaves in the environment. With these the
 /// new one would take itself for a part of it.
-const NOT_INHERITED: [&str; 9] = [
+pub(crate) const NOT_INHERITED: [&str; 9] = [
     "AI_AGENT",
     "CLAUDECODE",
     "CLAUDE_CODE_CHILD_SESSION",
@@ -133,9 +133,11 @@ fn argv(spec: &SessionSpec, id: &str) -> Result<Vec<String>, HarnessError> {
     argv.extend(spec.args.iter().cloned());
     argv.extend(PROTOCOL.map(String::from));
     let mut option = |name: &str, value: &str| argv.extend([name.into(), value.into()]);
-    // The same modes as in a terminal (`config::autonomy_args`).
+    // The same modes as in a terminal (`config::autonomy_args`). A balanced bot
+    // runs in claude's own default mode: it asks, and the daemon answers what
+    // its review is sure of (see `review`).
     match spec.autonomy {
-        Autonomy::Ask => {}
+        Autonomy::Ask | Autonomy::Balanced => {}
         Autonomy::Edits => option("--permission-mode", "acceptEdits"),
         Autonomy::Auto => option("--permission-mode", "auto"),
     }

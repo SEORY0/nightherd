@@ -993,11 +993,17 @@ impl Service {
                     continue;
                 }
             };
-            let said = if !replies::in_blocks(&tool) || catalog::find(&tool).is_none() {
-                Err(
-                    "it cannot be called from an answer. Only tools that need no approval can"
-                        .to_owned(),
-                )
+            // A tool that needs approval goes through the safety review, as far
+            // as that can decide without a card (see `block_reviewed`).
+            let gated = if catalog::find(&tool).is_none() || tool == catalog::REPLY {
+                Err("it cannot be called from an answer. Only tools that need no approval can".to_owned())
+            } else if replies::in_blocks(&tool) {
+                Ok(())
+            } else {
+                self.block_reviewed(config, &tool, &arguments)
+            };
+            let said = if let Err(why) = gated {
+                Err(why)
             } else if tracked.tool_chain >= TOOL_CHAIN {
                 Err(format!(
                     "{TOOL_CHAIN} turns in a row began with what tools returned; answer the person first"

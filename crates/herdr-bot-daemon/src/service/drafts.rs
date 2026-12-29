@@ -111,7 +111,7 @@ impl Service {
         Ok(json!({ "draft": draft, "duplicate": duplicate }))
     }
 
-    /// Drafts and what waits in the channels' outboxes, newest first. A bot
+    /// Drafts and what waits in the channels' outboxes, the oldest first. A bot
     /// gets its own.
     pub(super) fn draft_list(&self, params: Params) -> Reply {
         params.only(&["bot", "kind", "all", "limit", "caller"])?;
@@ -143,7 +143,7 @@ impl Service {
                     .is_none_or(|bot| draft.bot.as_ref() == Some(bot))
                 && kind.as_ref().is_none_or(|kind| *kind == draft.kind)
         });
-        drafts.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
+        drafts.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
         let more = drafts.len() > limit;
         drafts.truncate(limit);
         Ok(json!({ "drafts": drafts, "more": more }))

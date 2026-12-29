@@ -211,6 +211,9 @@ fn kept_from_claude(home: &BotHome) -> Vec<String> {
             deny.extend(rules(tool, home.root(), endpoint));
         }
     }
+    // What is the person's alone to write: their rules for the safety review,
+    // their own text for every bot, and the harnesses they added.
+    deny.extend(rules("Edit", &home.shared_dir(), "**"));
     deny
 }
 
@@ -426,6 +429,9 @@ mod tests {
             for endpoint in ["nightherd-botd.sock", "nightherd-botd.port"] {
                 assert!(deny.contains(&rule("Read", home.root(), endpoint)), "{endpoint}: {deny:?}");
             }
+            // The person's rules and their own text for every bot are read, never changed.
+            let shared = home.shared_dir();
+            assert!(deny.contains(&rule("Edit", &shared, "**")) && !deny.contains(&rule("Read", &shared, "**")), "{deny:?}");
             // What a bot is told to read stays open to it.
             let denied = Value::from(deny.clone()).to_string();
             for kept in ["context", "library", "inbox"] {

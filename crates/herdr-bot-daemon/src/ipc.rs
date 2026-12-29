@@ -221,6 +221,7 @@ fn open_when_free(
             notify: Some(Box::new(crate::notify::show)),
             awake: Some(keep_awake()),
             vault: crate::vault::Choice::Auto,
+            reviewer: crate::review::installed(),
             ..Default::default()
         };
         match Service::open(home, core.clone(), options) {

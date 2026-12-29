@@ -49,6 +49,7 @@ mod identity;
 mod knowledge;
 mod overview;
 mod questions;
+mod review;
 mod routines;
 mod safety;
 mod sessions;
@@ -168,6 +169,11 @@ pub struct ServiceOptions {
     /// reaches into the keychain of whoever runs it. The daemon and the
     /// commands say `Auto`.
     pub vault: crate::vault::Choice,
+    /// The model that looks at what the fixed rules of the safety review are
+    /// not sure of (see `review`). One that only asks the person unless said
+    /// otherwise, so that nothing which opens a service by the way, such as a
+    /// test, ever calls a model. The daemon that serves says which.
+    pub reviewer: Arc<dyn crate::review::Reviewer>,
 }
 
 pub type Harnesses = Box<
@@ -201,6 +207,7 @@ impl Default for ServiceOptions {
             accept_wait: Duration::from_secs(5),
             terminal: TerminalTimes::default(),
             vault: crate::vault::Choice::Only(crate::vault::Backend::File),
+            reviewer: Arc::new(crate::review::AskOnly),
         }
     }
 }
@@ -418,6 +425,7 @@ impl Service {
             }
         }
         service.safety_recover();
+        service.autonomy_recover();
         service.sessions_recover();
         service.stops_recover();
         Ok(service)
@@ -568,6 +576,9 @@ impl Service {
             "vault.list" => self.vault_list(params),
             "vault.note" => self.vault_note(params),
             "vault.delete" => self.vault_delete(params),
+            "review.rules" => self.review_rules(params),
+            "review.add" => self.review_add(params),
+            "review.remove" => self.review_remove(params),
             "queue.list" => self.queue_list(params),
             "queue.flush" => self.queue_flush(params),
             "history.list" => self.history_list(params),
@@ -708,6 +719,9 @@ impl Service {
         bot["primary"] = json!(self.primary().as_ref() == Some(&config.id));
         // Null until its next start decides it.
         bot["driver"] = json!(config.driver);
+        // Who looks at what it is about to do: `daemon`, `tools_only` (in a
+        // terminal its program's own commands are not reviewed), `harness` or `person`.
+        bot["reviewed_by"] = json!(self.reviewed_by(config));
         bot["session"] = self.session_json(config);
         // What is known of its terminal without asking core; `bot.status` asks.
         bot["terminal"] = self.terminal_seen(config);
@@ -727,7 +741,14 @@ impl Service {
         }
         self.may_drive(&params)?;
         self.may_call(&params)?;
-        self.may_loosen(&params, Autonomy::Ask)?;
+        // Where a bot changes files without a question is the person's to say:
+        // one that another bot makes with a folder to work in asks, as before
+        // there was `balanced`, until the person says otherwise.
+        if !params.has("autonomy") && params.has("working_directory") && self.owner(&params)?.is_some() {
+            config.autonomy = Autonomy::Ask;
+        }
+        let begins = if params.has("autonomy") { Autonomy::Ask } else { config.autonomy };
+        self.may_loosen(&params, begins)?;
         self.may_introduce(&params)?;
         self.may_reach(&config)?;
         let mut store = self.store();
@@ -818,7 +839,7 @@ impl Service {
                 .channels
                 .links()
                 .find(|(_, link)| link.reader.is(&store, &id));
-            if let Some((_, link)) = link.filter(|_| config.autonomy != Autonomy::Ask) {
+            if let Some((_, link)) = link.filter(|_| config.autonomy.loose()) {
                 let error = format!(
                     "{id} reads the channel {}, where others write to it, so it has to ask you first",
                     link.name
@@ -874,11 +895,16 @@ impl Service {
     }
 
     /// Only the person lets a bot do things without asking them, and says where.
+    /// A bot can put it back to `ask`, and no more: not to `balanced` either,
+    /// nor move the folder where a balanced bot changes files without a question.
     fn may_loosen(&self, params: &Params, before: Autonomy) -> Result<(), ServiceError> {
-        let after = params.optional("autonomy")?.unwrap_or(before);
-        let more = after != Autonomy::Ask && ["autonomy", "harness", "working_directory"].iter().any(|name| params.has(name));
+        let named = params.optional::<Autonomy>("autonomy")?;
+        let after = named.unwrap_or(before);
+        let raised = named.is_some_and(|named| named != Autonomy::Ask && named != before);
+        let more = after.loose() && ["autonomy", "harness", "working_directory"].iter().any(|name| params.has(name));
+        let moved = after == Autonomy::Balanced && params.has("working_directory");
         let command = params.optional::<Vec<String>>("command")?.unwrap_or_default();
-        if more || tasks::approves_itself(&command) {
+        if more || raised || moved || tasks::approves_itself(&command) {
             self.person_only(params)?;
         }
         Ok(())
@@ -902,7 +928,9 @@ impl Service {
     /// What is in the folder of the bots says how far each of them may go, so
     /// one that changes files without asking works somewhere else.
     fn may_reach(&self, config: &BotConfig) -> io::Result<()> {
-        if config.autonomy == Autonomy::Ask {
+        // A balanced bot may work in its own folder there: the review keeps
+        // it from what decides over it (see `review`).
+        if !config.autonomy.loose() {
             return Ok(());
         }
         let invalid = |error: String| Err(io::Error::new(io::ErrorKind::InvalidInput, error));
@@ -2096,6 +2124,8 @@ fn apply_settings(config: &mut BotConfig, params: &Params) -> Result<(), Service
     }
     if let Some(autonomy) = params.optional("autonomy")? {
         config.autonomy = autonomy;
+        // Said now: an `ask` from here on is meant (see `autonomy_recover`).
+        config.autonomy_settled = true;
     }
     if params.has("about") {
         config.about = params.optional::<String>("about")?.map(|about| about.trim().to_owned()).filter(|about| !about.is_empty());

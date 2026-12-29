@@ -1,5 +1,6 @@
-//! `vault`, `audit` and `draft`: secrets by name, the record of what was
-//! decided, and what bots prepared for the person to send.
+//! `vault`, `audit`, `draft` and `review`: secrets by name, the record of what
+//! was decided, what bots prepared for the person to send, and the person's
+//! rules for the safety review.
 
 use super::*;
 use herdr_bot_daemon::vault::{self, Choice, Vault};
@@ -28,8 +29,26 @@ Secrets, drafts and the record (yours alone; a bot is refused)
   draft discard <id>        it is not to be sent
   audit [--bot <id>] [--limit <n>]
                             what was decided, changed and refused, latest first:
-                            approvals, permissions, routines, secrets by name,
-                            drafts. Never a secret's value
+                            approvals, what the safety review said, permissions,
+                            routines, secrets by name, drafts. Never a secret's
+                            value
+
+The safety review (yours alone; a bot is refused)
+  review rules              your rules for what a bot is about to do. They come
+                            before the review's own judgement: deny first, then
+                            ask, then allow
+  review add allow|ask|deny [--tool <tool>] [--command <pattern>] [--path <dir>]
+                            [--bot <id>] [--note <text>]
+                            a rule needs a tool, a command or a folder.
+                            --tool: as the harness names it (Bash, mcp__github__*)
+                            or command, edit, read. --command: the command line,
+                            where * stands for anything (\"cargo test*\"); to
+                            allow, every part of a line has to fit. --path: the
+                            folder the command runs in, or the files are in.
+                            No rule allows deleting, sending, publishing, buying
+                            or sharing, the vault, or Nightherd's own files and
+                            commands: those wait for you each time
+  review remove <id>
 ";
 
 pub(super) fn vault(context: &mut Context, action: &str, args: Vec<String>) -> Result<()> {
@@ -79,6 +98,61 @@ pub(super) fn vault(context: &mut Context, action: &str, args: Vec<String>) -> R
         "" => usage("vault needs a subcommand"),
         _ => usage(format!("unknown command \"vault {action}\"")),
     }
+}
+
+pub(super) fn review(context: &mut Context, action: &str, args: Vec<String>) -> Result<()> {
+    match action {
+        "rules" | "list" => {
+            plain(context, args, [], &[], &[])?;
+            context.show(&by_caller(Request::new("review.rules")), |body| {
+                let mut lines: Vec<String> = items(&body["rules"]).map(rule_line).collect();
+                if let Some(problem) = body["problem"].as_str() {
+                    lines.push(format!("{problem}\nuntil that is mended, everything a bot is about to do waits for you"));
+                }
+                or_else(lines, "no rules: the safety review decides by itself")
+            })
+        }
+        "add" => {
+            let values = ["tool", "command", "path", "bot", "note"];
+            let ([does], args) = plain(context, args, ["allow, ask or deny"], &values, &[])?;
+            if !["allow", "ask", "deny"].contains(&does.as_str()) {
+                return usage("review add needs allow, ask or deny");
+            }
+            let mut request = Request::new("review.add").with("action", does);
+            for name in ["tool", "command", "bot", "note"] {
+                if let Some(value) = args.value(name) {
+                    request = request.with(name, value);
+                }
+            }
+            if let Some(path) = args.value("path") {
+                // The daemon runs elsewhere: a relative folder is relative to here.
+                let path = std::path::absolute(path).map_err(|e| failed("invalid", e))?;
+                request = request.with("path", path.to_string_lossy().into_owned());
+            }
+            context.show(&by_caller(request), |body| format!("added {}", rule_line(&body["rule"])))
+        }
+        "remove" => {
+            let ([id], _) = plain(context, args, ["id"], &[], &[])?;
+            context.show(&by_caller(Request::new("review.remove").with("id", id)), |body| {
+                format!("removed {}", rule_line(&body["removed"]))
+            })
+        }
+        "" => usage("review needs a subcommand"),
+        _ => usage(format!("unknown command \"review {action}\"")),
+    }
+}
+
+fn rule_line(rule: &Value) -> String {
+    let mut line = format!("{}\t{}", word(&rule["id"]), word(&rule["action"]));
+    for (name, before) in [("tool", ""), ("command", ""), ("path", "in "), ("bot", "for ")] {
+        if rule[name].is_string() {
+            line.push_str(&format!("\t{before}{}", word(&rule[name])));
+        }
+    }
+    if rule["note"].is_string() {
+        line.push_str(&format!("\t({})", word(&rule["note"])));
+    }
+    line
 }
 
 /// The secret from standard input: all of it when it is piped, a line that

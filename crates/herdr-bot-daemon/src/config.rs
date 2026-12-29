@@ -52,6 +52,11 @@ pub struct BotConfig {
     /// What it may do without asking the person first.
     #[serde(default)]
     pub autonomy: Autonomy,
+    /// Whether `autonomy` was said since there is `balanced`: by the person, or
+    /// by the daemon when it made the bot or moved it there. A file without it
+    /// is from before, and its `ask` was only what every bot began with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub autonomy_settled: bool,
     /// Where the harness starts; the bot's own directory when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_directory: Option<PathBuf>,
@@ -123,13 +128,18 @@ impl Driver {
     }
 }
 
-/// How far a bot goes before it asks the person, in its harness's own terms.
-/// None of these makes it approve everything: that takes a `command`.
+/// How far a bot goes before it asks the person. None of these makes it
+/// approve everything: that takes a `command`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Autonomy {
-    /// As the harness starts by itself.
+    /// It changes files where it works, the daemon's safety review looks at the
+    /// rest, and deleting, sending and buying wait for the person (see
+    /// `review`). In a terminal its program asks as it does by itself, and only
+    /// the daemon's own tools are reviewed.
     #[default]
+    Balanced,
+    /// As the harness starts by itself: it asks about everything.
     Ask,
     /// It changes files where it works, and asks for the rest.
     Edits,
@@ -159,6 +169,7 @@ impl BotConfig {
             command: None,
             model: None,
             autonomy: Autonomy::default(),
+            autonomy_settled: true,
             working_directory: None,
             labels: BTreeMap::new(),
             memory_updates: MemoryUpdates::default(),
@@ -254,7 +265,7 @@ impl BotConfig {
         let told = self.command.is_some()
             || self.driver.is_some_and(Driver::structured)
             || CODING_AGENTS.contains(&self.harness.as_str());
-        if self.autonomy != Autonomy::Ask && !told {
+        if self.autonomy.loose() && !told {
             return Err(invalid(format!(
                 "nobody knows how {} is told that in a terminal; it asks as it does by itself",
                 self.harness
@@ -311,7 +322,7 @@ impl BotConfig {
             return Err(invalid("command needs a program"));
         }
         self.argv_among(known)?;
-        if self.command.is_some() && self.autonomy != Autonomy::Ask {
+        if self.command.is_some() && self.autonomy.loose() {
             return Err(invalid("a command has no levels of autonomy; it brings its own options"));
         }
         if self.about.as_ref().is_some_and(|about| about.chars().any(char::is_control) || about.chars().count() > MAX_ABOUT_CHARS) {
@@ -373,9 +384,35 @@ impl BotConfig {
         Ok(argv)
     }
 
-    /// Whether it does things without asking the person first.
+    /// Whether it does things without asking the person first, in a way that
+    /// the daemon cannot take back for one turn: its harness decides by itself.
+    /// A balanced bot is not among them. Without a terminal the daemon decides,
+    /// and asks about everything in a turn that began outside; in a terminal
+    /// its program asks as it does by itself.
     pub fn unasked(&self) -> bool {
-        self.autonomy != Autonomy::Ask || self.argv().is_ok_and(|argv| approves_itself(&argv))
+        self.autonomy.loose() || self.argv().is_ok_and(|argv| approves_itself(&argv))
+    }
+
+    /// Who looks at what it is about to do, for `bot.status` and the window:
+    /// `daemon` (the safety review, see `review`), `tools_only` (a balanced bot
+    /// in a terminal: its program's own commands are not reviewed, only the
+    /// daemon's tools are), `harness` (its program decides, with `edits` and
+    /// `auto`) or `person` (it asks about everything).
+    pub fn reviewed_by(&self) -> &'static str {
+        match (self.autonomy, self.driver) {
+            (Autonomy::Ask, _) => "person",
+            (Autonomy::Edits | Autonomy::Auto, _) => "harness",
+            (Autonomy::Balanced, Some(driver)) if driver.structured() => "daemon",
+            (Autonomy::Balanced, _) => "tools_only",
+        }
+    }
+}
+
+impl Autonomy {
+    /// Whether the harness itself is told to ask less. Only the person says
+    /// so, and such a bot works in a folder of its own.
+    pub fn loose(self) -> bool {
+        matches!(self, Autonomy::Edits | Autonomy::Auto)
     }
 }
 
@@ -499,6 +536,32 @@ mod tests {
         config.command = Some(vec!["my-agent".into(), "--fast".into()]);
         config.validate(&known()).unwrap();
         assert_eq!(config.argv().unwrap(), ["my-agent", "--fast"]);
+    }
+
+    #[test]
+    fn a_new_bot_is_balanced_and_an_old_file_says_what_it_was() {
+        let config = BotConfig::new("demo", "Demo").unwrap();
+        assert_eq!(config.autonomy, Autonomy::Balanced);
+        assert!(config.autonomy_settled && !config.unasked());
+        // Nothing is added to what its program is started with: in a terminal it asks as it does by itself.
+        assert_eq!(config.argv().unwrap(), ["claude"]);
+        assert_eq!(config.reviewed_by(), "tools_only");
+        let structured = BotConfig { driver: Some(Driver::Structured), ..config.clone() };
+        assert_eq!(structured.reviewed_by(), "daemon");
+        // It fits every program, also one of the person's own.
+        let known = known();
+        for harness in &known {
+            let config = BotConfig { harness: harness.id.clone(), ..config.clone() };
+            config.validate(&known).unwrap();
+        }
+        let own = BotConfig { command: Some(vec!["my-agent".into()]), ..config.clone() };
+        own.validate(&known).unwrap();
+        // A file from before balanced: its `ask` was only the default then, and is not settled.
+        let old: BotConfig = serde_json::from_str(r#"{"id":"demo","name":"Demo","autonomy":"ask"}"#).unwrap();
+        assert_eq!((old.autonomy, old.autonomy_settled), (Autonomy::Ask, false));
+        assert_eq!(old.reviewed_by(), "person");
+        assert!(!serde_json::to_string(&old).unwrap().contains("autonomy_settled"));
+        assert!(serde_json::to_string(&config).unwrap().contains(r#""autonomy":"balanced","autonomy_settled":true"#));
     }
 
     #[test]

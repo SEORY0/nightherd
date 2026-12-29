@@ -1053,7 +1053,8 @@ fn a_session_has_an_endpoint_where_everything_asked_is_its_bots() {
         "{record}"
     );
     assert!(!fakes.tmp.path().join(".state/refused.jsonl").exists());
-    assert_eq!(fakes.ok("bot.show", json!({"id": "a"}))["bot"]["autonomy"], "ask");
+    // What it has since it was made: nothing a bot asked for changed it.
+    assert_eq!(fakes.ok("bot.show", json!({"id": "a"}))["bot"]["autonomy"], "balanced");
 
     // It ends with the session.
     fakes.ok("bot.start", json!({"id": "a", "restart": true}));

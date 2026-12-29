@@ -30,6 +30,7 @@ pub mod prompt;
 pub mod random;
 pub mod registry;
 pub mod replies;
+pub mod review;
 pub mod rooms;
 pub mod routines;
 pub mod schedule;

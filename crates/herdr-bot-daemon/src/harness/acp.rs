@@ -245,7 +245,8 @@ fn choose_model(
 /// by itself. A mode that approves everything is never chosen.
 fn autonomy_request(session: &Value, autonomy: Autonomy) -> Option<(&'static str, Value)> {
     let wanted: &[&str] = match autonomy {
-        Autonomy::Ask => return None,
+        // Balanced: it asks as it does by itself, and the daemon's review answers.
+        Autonomy::Ask | Autonomy::Balanced => return None,
         Autonomy::Edits => &["acceptedits", "autoedit"],
         Autonomy::Auto => &["auto"],
     };

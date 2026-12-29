@@ -833,13 +833,14 @@ when the machine would fall asleep, and at the next question. And about seeing l
 
 | `--autonomy` | What the bot does without asking | `claude` | `codex` |
 | --- | --- | --- | --- |
-| `ask` (default) | what its harness does by itself | | |
+| `balanced` (default, Phase 18) | changes files where it works; a safety review decides about the rest, and deleting, sending and buying wait for the person. In a terminal: as `ask` | | |
+| `ask` | what its harness does by itself | | |
 | `edits` | changes files where it works | `--permission-mode acceptEdits` | `--sandbox workspace-write --ask-for-approval on-request` |
 | `auto` | what the harness's own reviewer lets pass | `--permission-mode auto` | `--approve-for-me` |
 
-A `command` of the person's own brings its own options and stays at `ask`. A bot that does things without asking is kept apart from what others write, and from what decides over it:
+A `command` of the person's own brings its own options and cannot have `edits` or `auto`. With `edits` and `auto` the bot's own program decides, and such a bot is kept apart from what others write, and from what decides over it (a `balanced` bot is not: the daemon decides for it, each time, see Phase 18):
 
-- Only the person raises `autonomy`, or changes where such a bot works and with which harness. A bot can only put it back to `ask`.
+- Only the person raises `autonomy`, or changes where such a bot works and with which harness. A bot can only put it back to `balanced` or `ask`.
 - It needs a `working_directory` of its own that neither has the bots' home in it nor lies in there: `bot.json` there says how far each bot may go.
 - It cannot read a channel, and a bot that reads one cannot be raised. A dm or a room message from a bot whose turn was begun from
   outside does not reach it (`not_allowed`; in a room, that target is `lost`).
@@ -1653,7 +1654,7 @@ TRY_HARNESS=claude TRY_MODEL=haiku cargo test -p herdr-bot-daemon --test harness
 | --- | --- | --- | --- |
 | `harness list` | `harness.list` | | `harnesses`: `id`, `name`, `argv`, `structured`, `verified`, `terminal`, `built_in`, and `capabilities` at best; `problems` |
 | `bot create\|update --driver <how>` | `bot.create`, `bot.update` | `driver`: `structured`, `acp` or `terminal` | `bot` |
-| `approval list [--bot]` | `approval.list` | `bot` | `approvals`: `id`, `bot`, `tool`, `args`, `reason`, `at`; for a terminal also `terminal`, `kind`, `title`, `keys` |
+| `approval list [--bot]` | `approval.list` | `bot` | `approvals`: `id`, `bot`, `tool`, `args`, `reason`, `review` (Phase 18), `at`; for a terminal also `terminal`, `kind`, `title`, `keys` |
 | `approval allow\|deny <id> [--reason]` | `approval.decide` | `id`, `allow`, `reason`, `caller` | `approval`, `allowed`; for a terminal also `keys` |
 | `bot create\|update --reply-tools\|--no-reply-tools` | `bot.create`, `bot.update` | `reply_tools` | `bot` |
 | `bot status <id>` | `bot.status` | `id` | `terminal` as in "Bots in a terminal", or `session` |
@@ -2033,7 +2034,8 @@ the daemon only the name.
   searching and writing) under `.state/vault`, `.state/secrets`, `.state/ep`, `.state/channels`, `.state/sessions`, `.state/harness`,
   `.state/messages`, `.state/rooms`, `.state/timeline`, `.state/changes`, `.state/tasks`, `.state/routines`, `.state/terminals`, the
   files `audit.jsonl`, `audit.1.jsonl`, `drafts.jsonl`, `settings.json`, `work.jsonl`, `lock` there, and the daemon's own endpoint.
-  `.state/context`, `.state/library` and `.state/inbox` stay readable: a bot is told to read there. The same settings name the vault
+  `.state/context`, `.state/library` and `.state/inbox` stay readable: a bot is told to read there. Nothing under `.shared` is changed
+  with them either: the person's rules for the safety review, their text for every bot, the harnesses they added. The same settings name the vault
   under `sandbox.filesystem.denyRead`, which counts only if the person turned claude's sandbox on.
 - Codex in a session runs in its `workspace-write` sandbox once the bot's autonomy is above `ask`. That limits where it writes, not
   what it reads.
@@ -2117,15 +2119,141 @@ that is in the vault; without one of that name it answers `not_found`.
 
 ### Limits
 
-- Balanced autonomy, the review of what a bot is about to do, the person's rules for it, and cards for deleting, sending and buying
-  are not in this half. Nor is a window for the vault, the record and drafts.
+- Balanced autonomy and the review of what a bot is about to do are in the second half, below. A window for the vault, the record,
+  drafts and the rules is not there yet.
 - Only the file vault was run, on Linux. The backends for the Secret Service, macOS and Windows are compiled and not tried.
-- `sandbox.filesystem.denyRead` is written as claude names it; that claude's sandbox then keeps commands from the vault was not tried.
+- claude 2.1 takes the settings as they are written: with them its `Read` of a file in the vault and its `Write` under `.shared` end with
+  "denied by your permission settings" (tried in a session). `sandbox.filesystem.denyRead` is accepted with them; that claude's sandbox,
+  once the person turns it on, then keeps commands from the vault was not tried.
 - Masking is by the rules of Phase 6 and by the values in the vault. A secret that looks like neither is shown as it is.
 - `history.list` and a bot's transcript keep what was said, unmasked: bots answer from them. Only timelines and events are masked.
 - A bot in a terminal is started by herdr-core, with herdr-core's environment and not the daemon's.
 - Drafts of other kinds than `channel` are delivered by nobody yet.
 - The audit record is a file of yours: a program that runs as you can change it.
+
+## Phase 18: safety, the daemon's second half
+
+A bot that asks about everything is not used, and one that asks about nothing is not trusted. `balanced` is between them and is
+what a new bot has: it changes files where it works without a question, a safety review looks at the rest, and what cannot be
+taken back waits for the person at a card.
+
+### Balanced
+
+- `autonomy` is `balanced` unless something else is said. Its harness is started as one that asks (claude without
+  `--permission-mode`, codex with the `workspace-write` sandbox and `approvalPolicy: "untrusted"`, an ACP agent in the mode it
+  starts in), so that what it is about to do reaches the daemon: claude's `can_use_tool`, codex's approval requests, ACP's
+  `session/request_permission`. The daemon answers them, or the person does.
+- What a harness does not ask about, the daemon does not see: claude runs `ls` and reads files where it works by itself.
+- **In a terminal** nothing of this reaches the daemon. A balanced bot there is started like one that asks, and its program asks
+  the person in its terminal as before. `bot.show` says who looks at what a bot does as `reviewed_by`: `daemon` (balanced, in a
+  session), `tools_only` (balanced, in a terminal: only the daemon's own tools are reviewed), `harness` (`edits`, `auto`) or
+  `person` (`ask`).
+- **Bots from before.** `bot.json` has `autonomy_settled: true` once its autonomy was said since there is `balanced`: when a bot is
+  made, and whenever `autonomy` is set. When the daemon starts, a bot without it that has `ask`, or no `autonomy` at all, is moved to
+  `balanced` and told so once in its chat (the notice `balanced-<bot>`, and a line in the audit record); one with `edits` or `auto`
+  keeps it. All of them are settled then, so an `ask` that the person picks later stays.
+- A bot that another bot makes with a `working_directory` and no `autonomy` starts at `ask`. Subagents and the coding agent have
+  no `balanced`: a subagent of a balanced bot asks, and `coding-autonomy balanced` is `invalid`.
+- A balanced bot may read a channel. A turn that somebody outside began (`Trail.outside`: a channel, or what follows from one
+  through a dm, a room, a job or an answer picked) is asked about like a turn of a bot at `ask`, whatever its rules allow. `edits`
+  and `auto` are the harness's own modes for a whole session and cannot be lowered for one turn, so such bots still cannot be
+  linked to a channel (Phase 8).
+
+### What happens to a request
+
+In this order; the first that fits decides.
+
+1. **Never.** Reading the vault (`.state/vault`, `.state/secrets`), with a file tool or in a command, is refused. The daemon's own
+   tools that need no question anywhere (Phase 4) are allowed.
+2. **The person's rules that hold back**: a `deny` rule refuses, then an `ask` rule asks. If the rules cannot be read, everything asks.
+3. **What no rule allows**, each time at a card:
+   - Nightherd's own: its files in the bots' home other than the bot's folder (and `bot.json`, `SOUL.md`, `MEMORY.md`, `skills`
+     there, which have their own ways to change), commands that run `nightherd-botd`, and the usual places of keys (`.ssh`,
+     `.aws`, `.gnupg`, `.env` and the like). So no rule lets a bot answer its own approvals or change the rules.
+   - What cannot be taken back or leaves the machine: deleting (`rm`, `git clean`, `git reset --hard`, `DROP TABLE`…), sending and
+     publishing (`git push`, `curl` with data, `ssh`, `scp`, `npm publish`, `gh pr create`, mail…), buying and paying, sharing and
+     giving access, and a wider permission that the harness asks for itself. For tools of MCP servers and the like, the words in the tool's name decide
+     (`send`, `delete`, `purchase`, `share`…; one that also says `get`, `list`, `search`, `draft` only looks or prepares).
+4. **The person's rules that let through**: an `allow` rule. Not in a turn that began outside.
+5. **Asked about everything**: a turn that began outside, and a bot that is not `balanced` (its harness asked, so the person is asked).
+6. **Balanced, without a question**: what changes nothing; reading; changing files in the bot's working directory (not under
+   `.git`); commands that only look (`ls`, `cat`, `grep`, `git status|log|diff|show`, `find` without `-delete` or `-exec`…, with
+   nothing written to a file and nothing run in the background).
+7. **The reviewer**, for all else: a model that is shown what the person wrote lately (their last three messages to the bot, or
+   what began the turn and whose words those are: a routine, another bot), the tool, what it was given, and the folder. It never
+   sees what a tool returned or what the bot wrote, and it has no tools. It answers `{"decision": "allow" | "ask", "reason": "…"}`:
+   allow what the person asked for and what is needed for it and easy to undo, ask otherwise. It cannot refuse. No answer in 40
+   seconds, a failure, or an answer that is not that JSON means ask. At most 40 reviews in a turn; after that everything asks.
+
+The reviewer is the person's own `claude`, run once per request: `claude -p --model haiku --tools "" --strict-mcp-config
+--setting-sources "" --no-session-persistence --output-format json --system-prompt <the instructions>`, with the request as JSON on
+its standard input, in an empty folder, without the daemon's variables. `NIGHTHERD_REVIEWER=off` in the daemon's environment turns
+it off: then everything of step 7 asks. Only a daemon that serves has it; a `Service` opened otherwise (tests, commands without a
+daemon) asks.
+
+Reviews run on threads of their own, so no other session waits for a model. `bot.show` has `session.reviewing`, the number under
+way, and the bot stays `working` meanwhile. An answer for a turn or a session that is over by then is dropped.
+
+**A decision is for one request.** Allowing once allows nothing later. After a refusal, by the person, a rule or step 1, the same
+tool with the same arguments (commands compared without regard to spaces) is refused for the rest of the turn without a new card,
+and the bot is told not to try another way.
+
+An approval that waits has why it was passed on, in `approval.list` and on its card in the timeline:
+
+```json
+{"id":"a-…","bot":"ada","tool":"Bash","args":{"command":"rm -rf build"},"at":"…",
+ "review":{"by":"fixed","reason":"It deletes something. That always waits for you."}}
+```
+
+`by` is `fixed` (steps 1, 3 and 6), `rule` (with `rule`, its id), `reviewer`, `outside`, `autonomy` or `retry`. Every result is in the
+audit record as kind `review` by `daemon`, with the outcome `allowed`, `asked` or `denied` and the tool, what it was given and the
+reason in the summary. What the person then answers is an `approval` record as before.
+
+**The daemon's tools from a bot in a terminal.** A tool that needs approval, called from a block in an answer (`reply_tools`, Phase
+16), goes through steps 1 to 6 for a balanced bot. There is no card to wait at and no time for a model there, so it runs only when
+a rule of the person's allows it; otherwise it is not run and the bot is told to ask the person. For other bots it is not run, as before.
+
+### The person's rules
+
+`.shared/review-rules.json`, at most 200:
+
+```json
+{"version":1,"rules":[
+  {"id":"r-3fa9c1d2","action":"allow","tool":"Bash","command":"make *","note":"builds","created":"2026-12-29T09:12:03.120Z"},
+  {"id":"r-77b0e4aa","action":"deny","tool":"edit","path":"/home/me/app/secrets","bot":"ada"}
+]}
+```
+
+- `action`: `allow`, `ask` or `deny`. A rule names at least one of `tool`, `command`, `path`, and all that it names must fit.
+- `tool`: the tool's name with `*` for any text, compared without regard to case (`Bash`, `mcp__github__*`), or one of the words
+  `command` (also `shell`, `bash`), `edit` (also `write`) and `read` for every tool of that kind in any harness.
+- `command`: a pattern with `*` for the command. An `allow` rule fits only when all of the line does: one plain command, or
+  several that each fit, with no substitution, nothing written to a file and nothing in the background. `ask` and `deny` rules
+  fit when any part of the line does, also behind `sudo`, `env` and the like or inside `sh -c`.
+- `path`: an absolute folder. For a command, where it runs. For files: all of them inside for `allow`, any of them for `ask` and `deny`.
+- `bot`: only for that bot. `note`: a line for the person.
+
+Only the person reads and changes them: the operations are refused to bots and subagents, claude's file tools are denied `.shared`
+for writing, and a write or a command that names the file is step 3.
+
+| Command | Op | Parameters | Answer |
+| --- | --- | --- | --- |
+| `review rules` | `review.rules` | | `rules`, `path`, `problem` (why the file cannot be read, or null) |
+| `review add allow\|ask\|deny [--tool <name>] [--command <pattern>] [--path <folder>] [--bot <id>] [--note <text>]` | `review.add` | `action`, `tool`, `command`, `path`, `bot`, `note` | `rule` |
+| `review remove <id>` | `review.remove` | `id` | `removed` |
+
+Adding and removing a rule is in the audit record as kind `permission` (`created`, `deleted`).
+
+### Limits
+
+- Tried with claude 2.1 in a session: `Write` and `Bash` reach the daemon, the reviewer answers in about five seconds, deleting
+  waits at a card. Codex and ACP agents were run only against the test agent; `approvalPolicy: "untrusted"` was not tried with codex.
+- The reviewer is claude only. Without `claude` on the person's path every review of step 7 ends as a question.
+- Commands are read as text, by rules of thumb. A script or a program that deletes or sends without saying so in its command line
+  is not recognised by the fixed rules; the reviewer may or may not ask. This is a guard against mistakes, not a sandbox.
+- A bot in a terminal is not reviewed, only its calls of the daemon's tools (`reviewed_by: tools_only`).
+- `edits` and `auto` bots still cannot read channels.
+- `draft.list` is the oldest first, as documented; it was the newest first before.
 
 ## Roadmap
 
@@ -2149,7 +2277,7 @@ that is in the vault; without one of that name it answers `not_found`.
 | **15** | Questions with answers to pick from: a card in the chat instead of a dialog in a terminal, and the answer as a message. |
 | **16** | Harnesses: one way to run Claude Code, Codex and ACP agents without a terminal. Bots on a harness that was tried for real run in a session of the daemon's, with approvals that wait for the person; the others stay in terminals unless asked. |
 | **17** | Chat as it happens, the daemon's half: a timeline for each conversation and events that follow it, with texts while they are written, tools, approvals, how a message went into work, how each turn ended, and what the person has seen. |
-| **18** | Safety, the daemon's first half: a record of what was decided, a vault for secrets that no bot is started with, secrets masked in chats, and drafts that only the person sends. |
+| **18** | Safety, in the daemon: a record of what was decided, a vault for secrets that no bot is started with, secrets masked in chats, drafts that only the person sends, and balanced autonomy with a safety review and the person's rules for it. |
 
 `nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.

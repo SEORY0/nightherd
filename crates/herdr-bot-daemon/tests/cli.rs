@@ -17,6 +17,8 @@ fn bin(home: &Path) -> Command {
         .env("HERDR_BOT_HC", home.join("no-hc-here"))
         // Never the keychain of whoever runs the tests.
         .env("NIGHTHERD_VAULT_BACKEND", "file")
+        // And never a model of theirs to look at what a bot asks for.
+        .env("NIGHTHERD_REVIEWER", "off")
         .current_dir(home);
     // The tests may themselves run in a terminal of herdr-core, or in a bot's session.
     for said in ["HC_TERMINAL_ID", "HERDR_BOT_SESSION", "HERDR_BOT_ENDPOINT"] {
@@ -1090,4 +1092,52 @@ fn the_vault_the_record_and_drafts_from_the_command_line() {
     for args in [&["vault", "list"][..], &["audit"], &["draft", "done", &id]] {
         assert_eq!(as_bot(args)["ok"], false, "{args:?}");
     }
+}
+
+#[test]
+fn the_rules_of_the_safety_review_from_the_command_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let help = text(home, &["--help"]);
+    for word in ["review rules", "review add allow|ask|deny", "review remove <id>", "balanced"] {
+        assert!(help.contains(word), "{word}");
+    }
+    text(home, &["bot", "create", "ada"]);
+    let shown = json(home, &["bot", "show", "ada"]);
+    assert_eq!((&shown["bot"]["autonomy"], &shown["bot"]["reviewed_by"]), (&json!("balanced"), &json!("daemon")));
+    // In a terminal its program asks by itself, and says here that nothing else looks.
+    text(home, &["bot", "create", "tess", "--driver", "terminal"]);
+    assert_eq!(json(home, &["bot", "show", "tess"])["bot"]["reviewed_by"], "tools_only");
+    assert!(text(home, &["bot", "show", "tess"]).contains("tools_only"));
+
+    assert_eq!(text(home, &["review", "rules"]), "no rules: the safety review decides by itself\n");
+    let added = json(home, &["review", "add", "allow", "--tool", "Bash", "--command", "make *", "--note", "builds"]);
+    let id = added["rule"]["id"].as_str().unwrap().to_owned();
+    assert!(text(home, &["review", "add", "deny", "--path", "kept", "--bot", "ada"]).starts_with("added r-"));
+    let rules = json(home, &["review", "rules"]);
+    assert_eq!(rules["rules"].as_array().unwrap().len(), 2, "{rules}");
+    // A folder is where the command was run, and the file is the person's.
+    assert_eq!(rules["rules"][1]["path"], json!(home.join("kept")));
+    assert_eq!(rules["path"], json!(home.join(".shared").join("review-rules.json")));
+    let listed = text(home, &["review", "list"]);
+    assert!(listed.contains(&format!("{id}\tallow\tBash\tmake *\t(builds)")) && listed.contains("\tfor ada"), "{listed}");
+    assert!(text(home, &["review", "remove", &id]).starts_with(&format!("removed {id}\t")));
+    assert_eq!(json(home, &["review", "remove", &id])["code"], "not_found");
+    assert_eq!(json(home, &["review", "add", "allow"])["code"], "invalid");
+    assert_eq!(json(home, &["review", "add", "allow", "--bot", "nobody", "--tool", "Bash"])["code"], "not_found");
+    for args in [&["review"][..], &["review", "add"], &["review", "add", "perhaps", "--tool", "Bash"], &["review", "burn"], &["review", "remove"]] {
+        assert_eq!(run(home, args).status.code(), Some(2), "{args:?}");
+    }
+
+    // A bot is refused all of it.
+    let as_bot = |args: &[&str]| {
+        let output = bin(home).env("HERDR_BOT_SESSION", "s-0123456789a-0123456789abcdef").arg("--json").args(args).output().unwrap();
+        serde_json::from_slice::<Value>(&output.stdout).unwrap_or_else(|e| panic!("{args:?}: {e}: {output:?}"))
+    };
+    for args in [&["review", "rules"][..], &["review", "add", "allow", "--tool", "*"], &["review", "remove", "r-1"]] {
+        assert_eq!(as_bot(args)["ok"], false, "{args:?}");
+    }
+    assert_eq!(json(home, &["review", "rules"])["rules"].as_array().unwrap().len(), 1);
+    let record = text(home, &["audit"]);
+    assert!(record.contains("permission\tcreated\treview rule ") && record.contains("permission\tdeleted\treview rule "), "{record}");
 }

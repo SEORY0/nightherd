@@ -82,7 +82,7 @@ fn what_was_decided_and_changed_is_on_record_for_the_person_alone() {
             "person",
             json!("a"),
             "created",
-            "autonomy ask"
+            "autonomy balanced"
         ),
         "{all:?}"
     );
@@ -92,7 +92,7 @@ fn what_was_decided_and_changed_is_on_record_for_the_person_alone() {
             "person",
             json!("a"),
             "changed",
-            "autonomy ask -> edits"
+            "autonomy balanced -> edits"
         ),
         "{all:?}"
     );
@@ -552,7 +552,9 @@ fn a_bot_prepares_drafts_and_only_the_person_settles_them() {
     );
     assert_eq!(entry(&rig, &id)["body"]["state"], "sent");
 
-    // Discarding is for good, and twice is once.
+    // Discarding is for good, and twice is once. Each draft is made a moment
+    // after the one before: they are listed by when they were made.
+    rig.advance(1);
     let second = rig.ok(
         "draft.create",
         json!({"kind": "post", "body": "Hello, world", "caller": a}),
@@ -598,6 +600,7 @@ fn a_bot_prepares_drafts_and_only_the_person_settles_them() {
         rig.ask("draft.send", json!({"id": "d-none"})),
         Err("not_found".into())
     );
+    rig.advance(1);
     let risky = rig.ok(
         "draft.create",
         json!({"kind": "email", "body": format!("The key is {}", token()), "caller": a}),
