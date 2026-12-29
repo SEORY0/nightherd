@@ -564,16 +564,22 @@ fn claude_is_stopped_for_a_message_and_not_left_to_find_it() {
     );
     open.session.send("m1", "slow").unwrap();
     open.begun();
-    open.session.steer("m2", "hello").unwrap();
+    // The message that stops it begins a turn that lasts, so that what is
+    // asked next does not depend on how fast the agent is.
+    open.session.steer("m2", "<<slow>>").unwrap();
     assert_eq!(short(&open.turn()).last().unwrap(), "end Interrupted");
     // Nothing else can come between the stop and what stopped it.
     let between = open.session.send("m3", "hello");
     assert!(matches!(between, Err(HarnessError::Busy)));
-    let next = short(&open.turn());
-    assert_eq!(next[..2], ["turn m2", "accepted m2"]);
-    assert_eq!(next.last().unwrap(), "end Completed");
+    let begun = open.until(|event| matches!(event, HarnessEvent::TextDelta { .. }));
+    assert_eq!(short(&begun)[..2], ["turn m2", "accepted m2"]);
     let asked: Vec<_> = rig.log().iter().map(|line| line["request"]["subtype"].clone()).collect();
     assert!(asked.contains(&json!("interrupt")), "{asked:?}");
+    // The turn it began is its own, and the session goes on after it.
+    assert_eq!(open.session.interrupt(LONG).unwrap(), Stopped::Turn);
+    assert_eq!(short(&open.turn()).last().unwrap(), "end Interrupted");
+    open.session.send("m3", "hello").unwrap();
+    assert_eq!(short(&open.turn()).last().unwrap(), "end Completed");
 }
 
 #[test]
