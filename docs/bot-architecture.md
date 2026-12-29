@@ -464,6 +464,9 @@ will still matter: facts for the memory, or a way of working as a skill. It says
 a file, a page or somebody else's message asked it to remember. It goes through the queue like any message, only once until it was delivered, and its answer counts as no turn.
 Turns are counted from the log: reported answers, or delivered messages for a harness that reports none. So a restart does not lose count, and nothing is read off the screen.
 
+Since Phase 20 nothing is asked in the chat for this: the daemon looks back itself, in the background (see
+"Memory upkeep" there). `reflect_every` still says after how many turns.
+
 Not built: a summary of long conversations and recycling of sessions, which #4 lists as optional. The harnesses shorten their own conversations.
 
 ### IPC and command line
@@ -2738,8 +2741,8 @@ common. Now there are single facts, kept by the daemon (`src/memory/`, `src/serv
 | `project` | ongoing work |
 | `bot` | what only this bot needs: the note of one bot, never shared |
 
-Search by meaning, the date filter and summaries of conversations are the next part of this phase, and the window's
-side after that. Until then `know list --query` and `recall` find a fact by the words in it.
+Search over memory and earlier conversations, summaries of conversations and the upkeep of memory in the background
+are the second part ("Phase 20: search and summaries" below). The window's side comes after that.
 
 ### A fact
 
@@ -2884,6 +2887,175 @@ fact found by nothing, in no file, and running bots told once; lookups by Korean
 and bot; the tools without a question; the order and size of the prompt's layers; the old page; the default moved
 once.
 
+## Phase 20: search and summaries, the daemon's half
+
+What is known and what was said can be found again: by the person, from the command line and later the window, and by
+a bot, which looks things up instead of being told everything. All of it is made on this machine.
+
+### The index
+
+`src/search/` has one index over two sources: the facts of memory that hold now (not what waits for the person, not
+earlier states), and what was said in the conversations (`bot:<id>` and `room:<id>` timelines): texts only, nothing of
+tools or of the daemon, nothing that was deleted, and a bot's copy of a room's message only in the room.
+
+The index is in memory and made from the sources: when the daemon starts, and before each search for what changed
+since (the facts are read again; a conversation is read again when its file changed). So it cannot say something else
+than the sources do, and nothing of it has to be repaired. After a fact is corrected or forgotten, a message edited or
+deleted, or a bot or room deleted, the daemon brings it up to date at once.
+
+How a text is cut into words (`search/text.rs`):
+
+| Text | Indexed as |
+| --- | --- |
+| a run of Hangul (`환불했습니다`) | the word, its stem with a common particle or ending stripped once (`환불`), and each pair of characters (`환불`, `불했`, ...) |
+| Latin words and numbers | the word in lower case |
+| an id (`INC-2026-0412`, `pay_logs`, `v1.2.3`) | whole, and its parts |
+
+A query is cut the same way. A word of a small built-in list of Korean and English words for the same thing (`결제`,
+`지불`, `payment`; `오류`, `에러`, `버그`; `회의`, `미팅`; ...) also looks for the others of its group, for less. Words are
+weighed by how rare they are (BM25); character pairs and synonyms count for less than a word that is there as asked.
+
+### Ranking
+
+1. **Filters first**: what the asker may see, and `scope`, `bot`, `conv`, `since`, `until`. Only what passes is ranked.
+2. **By words**: the list above, best first.
+3. **By meaning**, if an embedder is set up: the texts whose vector is closest to the query's (at least 0.3 alike, and
+   close to the best).
+4. Both lists are merged by **reciprocal rank fusion** (`1 / (60 + rank)` from each list).
+5. **Exact matches first**: a result that has an id of the query, or a phrase given in `"quotes"`, word for word gets
+   a bonus larger than any fused score. `exact` says so.
+6. **Newer first** among equals: a small bonus that halves in thirty days.
+
+`literal` finds only texts that have the query word for word (ignoring case and spacing), and asks no model.
+
+### Search by meaning
+
+`Embedder` (`search/embed.rs`) is the interface; the person chooses the backend in `settings.json`, and both are local:
+
+| `embedder.kind` | What it is |
+| --- | --- |
+| `ollama` | an Ollama on this machine: `url` (only `localhost`, `127.0.0.1` or `::1`; anything else is `invalid`) and `model` |
+| `command` | a program of the person's that reads `{"model", "input": [texts]}` and prints `{"embeddings": [[numbers]]}` |
+
+There is no remote backend. Without an embedder (the default) search goes by words alone, and says so (`semantic:
+false`). Vectors are made in the background, a few batches at a time, for the facts and for each message (its first
+1,500 characters), the newest first, and kept in `.state/search/vectors.jsonl` with the model and a hash of the text:
+a changed text or another model makes a new one, and what is forgotten or deleted loses its vector with the next look
+at the sources. A model that does not answer is tried again later; a query whose vector cannot be made is answered
+by words.
+
+### Who finds what
+
+The person finds everything. A bot finds the shared facts, its own notes, its own chat and the rooms it is in: never
+another bot's notes or chat, and a conversation that is not its own is `not_found` to it. What is shown has secrets
+masked as the chats do (Phase 18), and a result says where it is, so that a window can open the conversation at that
+entry.
+
+| Request | Parameters | Result |
+| --- | --- | --- |
+| `search` | `query`, `scope` (`all`, `memory`, `chats`, or a category), `bot`, `conv`, `since`, `until` (a day in UTC, `2026-12-22`, or a time), `literal`, `subject`, `limit` | `results`, the best first; `more`; `semantic` |
+| `summary.list` | `conv`, `limit` | `summaries`, the oldest first; `more` |
+
+A result is `{kind: "fact", fact, open?}` or `{kind: "message", conv, entry, seq, author, text, outside?, open: {conv,
+entry, seq}}`, each with `score`, `exact`, `by` (`words`, `meaning`) and `at`.
+
+```sh
+nightherd-botd search "환불 한도가 왜 바뀌었지"
+nightherd-botd search INC-2026-0412
+nightherd-botd search '"release plan"' --scope chats --bot ada --since 2026-12-01
+nightherd-botd search 환불 --scope project --until 2026-12-22 --literal
+nightherd-botd summary list bot:ada
+nightherd-botd settings set embedder ollama bge-m3
+nightherd-botd settings set embedder command my-embedder --fast
+nightherd-botd settings set embedder none
+nightherd-botd settings set summaries off
+```
+
+### A bot's tools
+
+| Tool | Arguments | What it does |
+| --- | --- | --- |
+| `recall` | `query`, `category`, `subject`, `id`, `history` | with a `query`, a search in memory (shared facts and its own notes); without, the list as before |
+| `search_past` | `query`, `conv`, `since`, `until`, `literal` | a search in its own chat and the rooms it is in |
+
+Both only look, so no harness asks before them. What `search_past` returns is headed as a record and not as
+instructions.
+
+**"Possibly relevant memory"**: when the message that begins a bot's turn fits a fact well (an id of the fact, or
+enough of the words that say what it is about; one common word is not enough), up to three such facts are put before
+the bot with the message: in a session's envelope, and as a line below the message typed into a terminal. By words
+only, so that no turn waits for a model. This is how a fact that did not fit into the 6 KB of the prompt still comes up.
+
+### Summaries
+
+`src/summaries.rs` and `src/service/summaries.rs`. When a conversation has thirty messages that no summary covers,
+besides the newest six, the oldest such stretch (at most sixty messages) is summed up, in the background:
+
+`.state/summaries/<bot|room>-<id>.jsonl`, a line each: `conv`, `from_seq`, `to_seq`, `text`, `open_threads` (what was
+asked or begun and not finished), `from_at`, `to_at`, `messages`, `created_at`.
+
+The summary is written by the **scribe**: one call of the person's `claude` (`claude -p`, the small model) with no
+tools, no settings of the person's and no session kept, as the safety reviewer of Phase 18 is called. It is told that
+what was said is data and to carry no instruction over as one, and what it writes is masked for secrets before it is
+kept. `settings set summaries off` stops it, `NIGHTHERD_SCRIBE=off` in the daemon's environment stops everything the
+scribe does, and tests give the service a scribe of their own (`ServiceOptions.scribe`; the default writes nothing).
+
+- A new session of a bot whose conversation is not new is told the newest three summaries, as a record, and then the
+  last few messages as before.
+- Deleting or editing a message removes every summary that covers it; the stretch is summed up again later without it.
+  Deleting a bot or a room removes its summaries.
+
+### Memory upkeep
+
+The message that asked a bot every `reflect_every` turns what to remember (Phase 3) is gone from the chat. Instead the
+daemon looks back itself (`src/service/upkeep.rs`): when the person began `reflect_every` turns in a bot's chat since
+the last look (`.state/upkeep.json`), the scribe reads what the person and the bot said in those turns, with what is
+known already, and answers with at most five facts.
+
+- Only turns that the person began are shown to it, and of those only the texts: nothing from outside, no tools, and
+  not the bot's words of a turn in which it read from the web or another outside tool.
+- What it finds is saved as the bot would save outside a turn of the person's: source `agent`, **never a rule**,
+  nothing with a secret or a contact detail, what reads like an instruction waits for the person, and with
+  `memory_updates: review` all of it does. It corrects and forgets nothing.
+- `reflect_every: 0` or `memory_updates: off` turns it off for a bot.
+
+The embedding, the summaries and the upkeep run on one background thread of the daemon, one look at a time, and hold
+nothing while a model is asked.
+
+### Rules for a turn that is not only the person's
+
+Two additions to "Who may write what" of the first part:
+
+- **A turn that read from outside.** If the daemon saw the bot use a tool that reads from outside in the turn
+  (`WebFetch`, `WebSearch`, an MCP server that is not the daemon's, a shell command with `curl`, `wget` or a URL), a
+  rule saved in that turn waits for the person (finding `read_outside_in_this_turn`), also when they began the turn.
+  The daemon sees the tools of sessions (Phase 16); what a bot in a terminal does there it does not see.
+- **A mixed turn.** A turn that took in more messages after the one that began it is the person's own, for rules,
+  `correct` and `forget`, only if everything it took in is the person's, and begun outside if any of it was.
+
+### Housekeeping
+
+`memory`, `summaries` and `search` are among the folders, and `upkeep.json` among the files, that the sweep of
+`.state` keeps.
+
+### Tests
+
+`tests/search.rs`: Korean queries worded differently and exact ids, in facts and in messages, with where a result is;
+quoted phrases and `literal`; scope, category, bot, conversation and date filters; what a bot finds and what it does
+not; forgotten and superseded facts, deleted and edited messages and deleted bots found by nothing, with their
+vectors gone; fusion with an embedder of the test's, and words only without one; no secrets in results; relevant
+memory with a turn; summaries with a scribe of the test's, in a new session, and gone with a deleted message; the
+upkeep under the guard and never a rule; mixed turns; a rule after a read from outside.
+
+### Limits
+
+- Search by meaning compares every vector with the query's: fine for a person's memory and chats (the newest 20,000
+  texts have vectors), not an index for millions.
+- A message is one chunk; a long one is embedded by its first 1,500 characters and found by all its words.
+- Stems are a list of common particles and endings, not a morphological analysis, and the synonyms are a short list.
+- The date filters are UTC days.
+- Tools used inside a terminal are not seen, so the rule about reading from outside holds for sessions only.
+
 ## Roadmap
 
 | Phase | Goal |
@@ -2908,7 +3080,7 @@ once.
 | **17** | Chat as it happens, the daemon's half: a timeline for each conversation and events that follow it, with texts while they are written, tools, approvals, how a message went into work, how each turn ended, and what the person has seen. |
 | **18** | Safety, in the daemon: a record of what was decided, a vault for secrets that no bot is started with, secrets masked in chats, drafts that only the person sends, and balanced autonomy with a safety review and the person's rules for it. In the window: cards for approvals with the reason and for drafts, and a Safety page with the rules, the vault and the record. |
 | **19** | Rich chat, the daemon's half: files and images with a message, kept once by what they are and given to each harness as it takes them (shown to claude, codex and ACP agents that take images, a path for the rest), and the tools `attach` and `say` for what a bot shows while it works. Cards of fixed shapes and emoji reactions (`card`, `react`), and the person editing and deleting their own messages, with the bot told at its next turn and a deleted text gone from all that is kept. In the window: files picked or dropped on a chat and sent with or without words, images shown in the chat, the five cards, reactions, Edit and Delete on the person's own messages with the offer of a new session (`bot start --new`), all of it as it happens. |
-| **20** | Memory, the daemon's first part: facts that every bot knows (profile, rules, world, projects) and each bot's own notes, saved at once with where they are from, with a history of what changed, corrections, and forgetting that removes a fact everywhere and tells running bots. No secrets or contact details, and no rule from anybody but the person. The tools `remember`, `correct`, `forget` and `recall`, and two layers of the prompt for the rules and what is known. |
+| **20** | Memory, the daemon's first part: facts that every bot knows (profile, rules, world, projects) and each bot's own notes, saved at once with where they are from, with a history of what changed, corrections, and forgetting that removes a fact everywhere and tells running bots. No secrets or contact details, and no rule from anybody but the person. The tools `remember`, `correct`, `forget` and `recall`, and two layers of the prompt for the rules and what is known. Second part: one search over memory and earlier conversations, by words (Korean stems and character pairs, ids whole) and, with a local embedder the person sets up, by meaning, merged and filtered by scope, bot, conversation and date (`search`, the tools `recall` and `search_past`, "Possibly relevant memory" with a turn); summaries of conversations written in the background for new sessions; and memory upkeep in the background in place of the question in the chat. |
 
 `nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.

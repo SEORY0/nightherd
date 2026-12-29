@@ -540,6 +540,13 @@ impl Timeline {
         Ok(())
     }
 
+    /// How long the conversation's file is and when it last changed: for
+    /// what is derived from it (see `search`), to know whether to read it again.
+    pub fn stamp(&self, conv: &str) -> (u64, Option<std::time::SystemTime>) {
+        let known = self.path(conv).and_then(fs::metadata);
+        known.map_or((0, None), |known| (known.len(), known.modified().ok()))
+    }
+
     /// Whether the conversation has a file.
     pub fn exists(&self, conv: &str) -> bool {
         self.path(conv).is_ok_and(|path| path.exists())

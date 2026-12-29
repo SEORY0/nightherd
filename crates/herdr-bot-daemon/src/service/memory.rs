@@ -14,6 +14,12 @@
 //! - Correcting and forgetting are done at the person's word: in a turn
 //!   they began.
 //!
+//! A turn that took in more than the message that began it is the person's
+//! only if all of it is theirs. And where the daemon saw the bot read from
+//! the web or another outside tool in a turn of the person's, a standing
+//! rule saved in that turn waits for the person: the bot may have it from
+//! what it read.
+//!
 //! Nobody's memory takes a secret or a contact detail (see `memory::guarded`).
 //! The audit record says who saved, corrected or forgot which fact, by its
 //! id and never by its words.
@@ -40,13 +46,13 @@ const DEFAULT_FACTS: usize = 100;
 
 /// Who asks for something of memory.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Actor {
+pub(super) enum Actor {
     Person,
     Bot(String),
 }
 
 impl Actor {
-    fn bot(&self) -> Option<&str> {
+    pub(super) fn bot(&self) -> Option<&str> {
         match self {
             Actor::Person => None,
             Actor::Bot(bot) => Some(bot),
@@ -63,28 +69,61 @@ impl Actor {
 }
 
 /// What the daemon knows of the turn a bot is at.
-struct Turn {
+pub(super) struct Turn {
     /// Somebody outside may have begun it.
-    outside: bool,
+    pub(super) outside: bool,
     /// The person began it themselves.
-    person: bool,
-    conv: Option<String>,
-    entry: Option<String>,
+    pub(super) person: bool,
+    pub(super) conv: Option<String>,
+    pub(super) entry: Option<String>,
+    /// The message that began it, if the daemon sent it.
+    pub(super) began: Option<String>,
+}
+
+/// The guard's word for a rule that waits because the bot read from outside
+/// in the turn it saved it in.
+const READ_OUTSIDE: &str = "read_outside_in_this_turn";
+
+/// Whether a tool takes in what somebody else wrote: the web, a command that
+/// fetches from it, or a tool of an MCP server that is not the daemon's own.
+pub(super) fn reads_outside(name: &str, input: &Value) -> bool {
+    let name = name.to_lowercase();
+    if name.contains("herdr") || name.contains("nightherd") {
+        return false;
+    }
+    let web = ["webfetch", "websearch", "web_fetch", "web_search", "fetch", "browser", "web"];
+    if name.starts_with("mcp__") || name.starts_with("mcp:") || web.iter().any(|web| name == *web || name.starts_with(&format!("{web}."))) {
+        return true;
+    }
+    // A shell: what the command line says.
+    let given = match input {
+        Value::String(text) => text.clone(),
+        input => input["command"].as_str().or(input["cmd"].as_str()).map_or_else(|| input.to_string(), str::to_owned),
+    };
+    let given = given.to_lowercase();
+    let fetches = |program: &str| {
+        given.match_indices(program).any(|(at, _)| {
+            let before = given[..at].chars().next_back();
+            let after = given[at + program.len()..].chars().next();
+            before.is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '-') && after.is_none_or(|c| c.is_whitespace())
+        })
+    };
+    given.contains("http://") || given.contains("https://") || ["curl", "wget", "lynx", "w3m", "aria2c", "gh"].into_iter().any(fetches)
 }
 
 /// A fact somebody wants to save.
-struct Wanted {
-    category: Category,
-    text: String,
-    subject: Option<String>,
-    kind: Option<String>,
-    replaces: Option<String>,
+pub(super) struct Wanted {
+    pub(super) category: Category,
+    pub(super) text: String,
+    pub(super) subject: Option<String>,
+    pub(super) kind: Option<String>,
+    pub(super) replaces: Option<String>,
     /// Where it is from, if not from the person.
-    outside: Option<String>,
+    pub(super) outside: Option<String>,
     /// The bot says it checked it.
-    verified: bool,
+    pub(super) verified: bool,
     /// Whose note it is, for the category `bot`.
-    notes_of: Option<String>,
+    pub(super) notes_of: Option<String>,
 }
 
 fn not_allowed(message: impl Into<String>) -> ServiceError {
@@ -117,6 +156,7 @@ fn turn_of(store: &Store, bot: &str) -> Turn {
             person: true,
             conv: Some(bot_conv(bot)),
             entry: None,
+            began: None,
         };
     };
     let person = match message.kind {
@@ -144,6 +184,7 @@ fn turn_of(store: &Store, bot: &str) -> Turn {
         person: person && !outside,
         conv: Some(conv),
         entry: Some(entry),
+        began: Some(message.message_id.clone()),
     }
 }
 
@@ -163,7 +204,7 @@ impl Service {
     /// subagent has no memory of its own to write. `as_bot` makes the person
     /// act as the bot they name, with only what that bot may do: a tool run
     /// for a bot is the bot's.
-    fn memory_actor(&self, params: &Params, op: &str) -> Result<Actor, ServiceError> {
+    pub(super) fn memory_actor(&self, params: &Params, op: &str) -> Result<Actor, ServiceError> {
         let named = params.optional::<String>("bot")?;
         match self.owner(params)? {
             Some((TASK_LABEL, id)) => {
@@ -184,6 +225,42 @@ impl Service {
         }
     }
 
+    /// The message that began the turn of the bot's session or terminal, if
+    /// that turn took in more since. Asked before the store is held.
+    fn mixed_first(&self, actor: &Actor) -> Option<String> {
+        let bot = actor.bot()?;
+        self.session_mixed(bot).or_else(|| self.terminal_mixed(bot))
+    }
+
+    /// The turn `bot` is at. `mixed` is what [`Service::mixed_first`] said.
+    /// A turn that took in more than what began it is the person's own only
+    /// if everything it took in is theirs, and begun outside if any of it was.
+    fn turn_at(&self, store: &Store, bot: &str, mixed: Option<String>) -> Turn {
+        let mut turn = turn_of(store, bot);
+        let Some(first) = mixed.map(Some).or_else(|| store.mixed_turn(bot)) else {
+            return turn;
+        };
+        let taken = first.map(|first| store.taken_since(bot, &first)).unwrap_or_default();
+        let own = |message: &crate::store::Message| match message.kind {
+            Kind::Message | Kind::Choice => true,
+            Kind::Room => message.from == USER,
+            _ => false,
+        };
+        turn.outside |= taken.iter().any(|(_, outside)| *outside);
+        // What was typed in around the daemon is nobody's that it knows.
+        turn.person = !turn.outside && !taken.is_empty() && taken.iter().all(|(message, _)| own(message));
+        turn
+    }
+
+    /// Whether the daemon saw the bot read from outside in this turn.
+    fn read_outside(&self, bot: &str, turn: &Turn) -> bool {
+        let Some(began) = &turn.began else {
+            return false;
+        };
+        let tools = self.tools_of_turn(bot, began);
+        tools.iter().any(|(name, input)| reads_outside(name, input))
+    }
+
     /// A bot's settings, if it may write to memory at all.
     fn memory_writer(&self, bot: &str) -> Result<BotConfig, ServiceError> {
         let config = registry::load(&self.home, bot)?;
@@ -202,9 +279,10 @@ impl Service {
         store: &Store,
         bot: &str,
         doing: &str,
+        mixed: Option<String>,
     ) -> Result<(), ServiceError> {
         let config = self.memory_writer(bot)?;
-        let turn = turn_of(store, bot);
+        let turn = self.turn_at(store, bot, mixed);
         let why = if turn.outside {
             format!(
                 "this turn may have been begun from outside, and such a turn changes nothing in memory. Nothing was {doing}"
@@ -340,6 +418,12 @@ impl Service {
 
     /// Saves one fact for `actor`, by what `actor` may save.
     fn remember(&self, actor: &Actor, wanted: Wanted) -> Result<Saved, ServiceError> {
+        self.remember_in(actor, wanted, None)
+    }
+
+    /// The same, in `turn` instead of the one the bot is at: for what the
+    /// daemon saves for a bot outside its turns (see `upkeep`).
+    pub(super) fn remember_in(&self, actor: &Actor, wanted: Wanted, turn: Option<Turn>) -> Result<Saved, ServiceError> {
         let scope = match (wanted.category, &wanted.notes_of) {
             (Category::Bot, Some(bot)) => Scope::Bot(bot.clone()),
             (Category::Bot, None) => return Err(invalid("say whose note it is, with bot")),
@@ -361,6 +445,7 @@ impl Service {
             origin,
         ];
         let findings = memory::guarded(&parts.into_iter().flatten().collect::<Vec<_>>())?;
+        let mixed = self.mixed_first(actor);
         let mut store = self.store();
         if let Scope::Bot(bot) = &scope {
             self.memory_moved_or_said(&mut store, bot);
@@ -386,7 +471,10 @@ impl Service {
             }
             Actor::Bot(bot) => {
                 let config = self.memory_writer(bot)?;
-                let turn = turn_of(&store, bot);
+                let turn = match turn {
+                    Some(turn) => turn,
+                    None => self.turn_at(&store, bot, mixed),
+                };
                 if turn.outside {
                     return refuse(
                         "this turn may have been begun from outside (a messenger, or work that came from one), and such a turn \
@@ -426,10 +514,16 @@ impl Service {
                 let source = Source {
                     kind,
                     by: Some(bot.clone()),
-                    conv: turn.conv,
-                    entry: turn.entry,
+                    conv: turn.conv.clone(),
+                    entry: turn.entry.clone(),
                     origin: origin.map(str::to_owned),
                 };
+                // A rule in a turn in which it read from outside: it may have
+                // it from there, so the person looks first.
+                let mut findings = findings;
+                if rule && self.read_outside(bot, &turn) {
+                    findings.push(guard::Finding { risk: Risk::Injection, rule: READ_OUTSIDE.into(), line: 1 });
+                }
                 let waits = config.memory_updates == MemoryUpdates::Review
                     || guard::has(&findings, Risk::Injection);
                 (source, waits, findings)
@@ -537,6 +631,7 @@ impl Service {
             kind: field("kind")?,
             category: params.optional("category")?,
         };
+        let mixed = self.mixed_first(&actor);
         let store = self.store();
         let fact = memory::find(&self.home, &id)?.ok_or_else(|| no_fact(&id))?;
         let said = [
@@ -549,7 +644,7 @@ impl Service {
             if !visible(&fact, bot) {
                 return Err(no_fact(&id));
             }
-            self.at_the_persons_word(&store, bot, "corrected")?;
+            self.at_the_persons_word(&store, bot, "corrected", mixed)?;
             let refuse = |why: &str| {
                 self.audited(
                     &actor.word(),
@@ -573,6 +668,7 @@ impl Service {
         }
         let fact = memory::correct(&self.home, &id, correction, self.now())?;
         drop(store);
+        self.search_refresh();
         self.audited(
             &actor.word(),
             actor.bot(),
@@ -597,13 +693,14 @@ impl Service {
 
     /// Takes the fact out of everything the daemon keeps of memory.
     fn forgotten(&self, actor: &Actor, id: &str) -> Result<Vec<Fact>, ServiceError> {
+        let mixed = self.mixed_first(actor);
         let mut store = self.store();
         let fact = memory::find(&self.home, id)?.ok_or_else(|| no_fact(id))?;
         if let Actor::Bot(bot) = actor {
             if !visible(&fact, bot) {
                 return Err(no_fact(id));
             }
-            self.at_the_persons_word(&store, bot, "forgotten")?;
+            self.at_the_persons_word(&store, bot, "forgotten", mixed)?;
         }
         let gone = memory::forget(&self.home, id)?;
         // A note that was a line of the bot's page before: the page as it
@@ -634,6 +731,8 @@ impl Service {
             }
         }
         drop(store);
+        // And out of the search, with the vector that was made of it.
+        self.search_refresh();
         let summary = format!(
             "forgot {id} ({}, {}) and {} earlier states",
             fact.category.word(),
@@ -958,7 +1057,7 @@ impl Service {
 
 /// An answer with facts in it, with anything that looks like a secret
 /// hidden: none is saved, but the shared file is the person's to edit.
-fn shown(mut answer: Value) -> Reply {
+pub(super) fn shown(mut answer: Value) -> Reply {
     guard::mask_value(&mut answer);
     Ok(answer)
 }

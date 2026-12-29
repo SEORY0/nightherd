@@ -184,9 +184,9 @@ fn the_last_words_are_what_somebody_said() {
     rig.ok("bot.reply", json!({"bot": "a", "text": format!("Red. {}", "긴 ".repeat(200))}));
     let said = last(&rig, "a");
     assert!(said["text"].as_str().unwrap().starts_with("Red. 긴 긴") && said["text"].as_str().unwrap().ends_with('…'), "{said}");
-    // What it answers to the question what is worth remembering is not for lists.
-    assert!(rig.deliver("a", &a).contains("remember"));
-    rig.ok("bot.reply", json!({"bot": "a", "text": "Nothing to keep."}));
+    // Nothing is asked in the chat about what is worth remembering any more:
+    // that is looked at in the background, so the last words stay.
+    assert_eq!(rig.ok("queue.list", json!({"bot": "a"}))["messages"], json!([]));
     assert_eq!(last(&rig, "a"), said);
     rig.restart();
     assert_eq!(last(&rig, "a"), said);

@@ -192,7 +192,7 @@ impl Service {
     }
 
     /// Every conversation there is.
-    fn convs(&self) -> Vec<String> {
+    pub(super) fn convs(&self) -> Vec<String> {
         let bots = registry::list(&self.home).map(|(bots, _)| bots);
         let mut convs: Vec<String> = bots.unwrap_or_default().iter().map(|bot| bot_conv(&bot.id)).collect();
         convs.extend(self.store().rooms.list().map(|room| room_conv(&room.id)));

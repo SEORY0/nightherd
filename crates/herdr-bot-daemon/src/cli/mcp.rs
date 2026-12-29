@@ -110,7 +110,7 @@ mod tests {
         assert_eq!(list["id"], "x");
         let names: Vec<_> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         let known = [
-            "task", "start_coding", "check_subagent", "stop_subagent", "stop_all", "list_bots", "ask_bot", "ask_person", "remember", "correct", "forget", "recall", "propose_routine",
+            "task", "start_coding", "check_subagent", "stop_subagent", "stop_all", "list_bots", "ask_bot", "ask_person", "remember", "correct", "forget", "recall", "search_past", "propose_routine",
             "list_routines", "list_channels", "post_to_channel", "draft", "say", "attach", "card", "react", "read_skill", "propose_skill",
         ];
         assert_eq!(names, known);

@@ -950,6 +950,26 @@ impl Store {
         began.map(|message| (message, self.is_from_outside(message)))
     }
 
+    /// The message that began the bot's present turn as its harness named it,
+    /// if something else was typed in since: a turn that is no longer only
+    /// what began it. The message is None when the daemon did not send it.
+    pub fn mixed_turn(&self, bot: &str) -> Option<Option<String>> {
+        let log = self.logs.get(bot)?;
+        let turn = log.turn.as_ref().filter(|turn| !log.turn_over && turn.mixed)?;
+        Some(turn.message_id.clone())
+    }
+
+    /// Everything that the bot was given from the message `first` on, each
+    /// with whether somebody outside may have begun it: what a turn that
+    /// took in more than one message is made of. Nothing when `first` is
+    /// not a message that the bot has read.
+    pub fn taken_since(&self, bot: &str, first: &str) -> Vec<(&Message, bool)> {
+        let Some(log) = self.logs.get(bot) else { return Vec::new() };
+        let Some(began) = log.typed().find(|m| m.message_id == first) else { return Vec::new() };
+        let taken = log.typed().filter(|m| m.kind != Kind::Notice && m.updated_at >= began.updated_at);
+        taken.map(|message| (message, self.is_from_outside(message))).collect()
+    }
+
     /// The turn that an answer the bot hands in itself belongs to: the one its
     /// harness named, or else the one the last message typed in began.
     pub fn turn_now(&self, bot: &str) -> Option<Turn> {

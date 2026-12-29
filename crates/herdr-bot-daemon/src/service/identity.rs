@@ -28,7 +28,7 @@ use crate::ipc::{Peer, Request};
 /// What a bot may ask at the endpoint of its session, and the parameter that
 /// says who acts there: it is always the bot. Everything else is the person's,
 /// or the daemon's own.
-const BOT_OPS: [(&str, Option<&str>); 49] = [
+const BOT_OPS: [(&str, Option<&str>); 51] = [
     ("ping", None),
     ("whoami", None),
     // What it answered.
@@ -56,7 +56,7 @@ const BOT_OPS: [(&str, Option<&str>); 49] = [
     ("routine.propose", Some("bot")),
     ("routine.list", Some("bot")),
     ("memory.propose", Some("bot")),
-    // `remember`, `correct`, `forget` and `recall`: the shared facts and its
+    // `remember`, `correct`, `forget`, `recall` and `search_past`: the shared facts and its
     // own notes, by what its turn allows (see `service::memory`). Accepting
     // a fact that waits is the person's.
     ("know.save", Some("bot")),
@@ -64,6 +64,9 @@ const BOT_OPS: [(&str, Option<&str>); 49] = [
     ("know.forget", Some("bot")),
     ("know.history", Some("bot")),
     ("know.list", Some("bot")),
+    // What it may find is narrowed down to what is its own (see `service::search`).
+    ("search", Some("bot")),
+    ("summary.list", Some("bot")),
     ("channel.links", Some("bot")),
     ("channel.send", Some("bot")),
     ("skill.show", Some("bot")),

@@ -30,6 +30,27 @@ What your assistants know
   know accept <id>          let a fact count that waited for you (forget turns
                             it down)
                             (text - reads standard input)
+
+Search
+  search <query> [--scope all|memory|chats|<category>] [--bot <id>]
+         [--conv bot:<id>|room:<id>] [--since <day or time>] [--until <day or time>]
+         [--literal] [--limit <n>]
+                            what is known and what was said in earlier
+                            conversations, the best match first: by its words,
+                            also when the query is worded differently, and by
+                            its meaning if an embedder is set up (see settings).
+                            An id or a phrase in \"quotes\" is found word for
+                            word and comes first; --literal finds only that.
+                            --scope: only memory, only chats, or one category
+                            of memory. --bot: what that bot saved, said or was
+                            told. --since and --until take 2026-12-22 (UTC) or
+                            2026-12-22T09:00:00Z. Each result says where it is:
+                            a fact's id, or the conversation and the entry
+  summary list <conv> [--limit <n>]
+                            what earlier stretches of a conversation were about
+                            and what was left open in them, the oldest first.
+                            Written in the background; a new session of a bot is
+                            told the newest of them
 ";
 
 pub(super) fn run(context: &mut Context, action: &str, args: Vec<String>) -> Result<()> {
@@ -134,6 +155,75 @@ pub(super) fn run(context: &mut Context, action: &str, args: Vec<String>) -> Res
         }
         "" => usage("know needs a subcommand"),
         _ => usage(format!("unknown command \"know {action}\"")),
+    }
+}
+
+/// `search`: one search over memory and earlier conversations.
+pub(super) fn search(context: &mut Context, args: Vec<String>) -> Result<()> {
+    let values = ["scope", "bot", "conv", "since", "until", "limit"];
+    let ([query], args) = plain(context, args, ["query"], &values, &["literal"])?;
+    let mut request = Request::new("search").with("query", query);
+    for name in ["scope", "bot", "conv", "since", "until"] {
+        request = request.with(name, args.value(name));
+    }
+    if args.switch("literal") {
+        request = request.with("literal", true);
+    }
+    let request = by_caller(numbers(request, &args, &[("limit", "limit")])?);
+    context.show(&request, |body| {
+        let mut lines: Vec<String> = items(&body["results"]).map(result_line).collect();
+        if let Some(more) = body["more"].as_u64().filter(|more| *more > 0) {
+            lines.push(format!("({more} more: see --limit, or narrow it down)"));
+        }
+        or_else(lines, "nothing found")
+    })
+}
+
+/// One result in a line: a fact as `know list` has it, or what was said
+/// with where and when.
+fn result_line(found: &Value) -> String {
+    let exact = if found["exact"] == true { "\t(word for word)" } else { "" };
+    if found["kind"] == "fact" {
+        return format!("fact\t{}{exact}", fact_line(&found["fact"]));
+    }
+    let outside = if found["outside"] == true { " (from outside)" } else { "" };
+    format!(
+        "said\t{}\t{}\t{}\t{}{outside}\t{}{exact}",
+        word(&found["conv"]),
+        word(&found["entry"]),
+        word(&found["at"]),
+        word(&found["author"]),
+        word(&found["text"]).replace('\n', " ")
+    )
+}
+
+/// `summary list`: what earlier stretches of a conversation were about.
+pub(super) fn summary(context: &mut Context, action: &str, args: Vec<String>) -> Result<()> {
+    match action {
+        "list" => {
+            let ([conv], args) = plain(context, args, ["conv"], &["limit"], &[])?;
+            let request = Request::new("summary.list").with("conv", conv);
+            let request = by_caller(numbers(request, &args, &[("limit", "limit")])?);
+            context.show(&request, |body| {
+                let lines = items(&body["summaries"]).map(|summary| {
+                    let mut line = format!(
+                        "{}-{}\t{} to {}\t{}",
+                        summary["from_seq"],
+                        summary["to_seq"],
+                        word(&summary["from_at"]),
+                        word(&summary["to_at"]),
+                        word(&summary["text"])
+                    );
+                    for open in items(&summary["open_threads"]) {
+                        line.push_str(&format!("\n  open: {}", word(open)));
+                    }
+                    line
+                });
+                or_else(lines.collect(), "nothing was summed up yet")
+            })
+        }
+        "" => usage("summary needs a subcommand"),
+        _ => usage(format!("unknown command \"summary {action}\"")),
     }
 }
 

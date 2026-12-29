@@ -69,8 +69,8 @@ const GUIDE: [(&[&str], &str); 14] = [
         "work with the person's other assistants.",
     ),
     (
-        &["remember", "correct", "forget", "recall"],
-        "keep, fix, remove and look up what is known about the person and the world around them.",
+        &["remember", "correct", "forget", "recall", "search_past"],
+        "keep, fix, remove and look up what is known about the person and the world around them, and search earlier conversations.",
     ),
     (
         &["propose_routine", "list_routines"],
@@ -313,8 +313,8 @@ mod tests {
             ..bot("claude")
         };
         let quiet = tool_guide(&quiet, "botd");
-        assert!(!quiet.contains("remember") && quiet.contains("- recall: "), "{quiet}");
-        assert!(by_harness.contains("- remember / correct / forget / recall: "), "{by_harness}");
+        assert!(!quiet.contains("remember") && quiet.contains("- recall / search_past: "), "{quiet}");
+        assert!(by_harness.contains("- remember / correct / forget / recall / search_past: "), "{by_harness}");
     }
 
     #[test]

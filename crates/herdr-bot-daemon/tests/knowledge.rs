@@ -27,7 +27,7 @@ fn persona_memory_and_skills_come_back_after_a_restart() {
     let at = launch.argv.iter().position(|a| a == "--append-system-prompt-file").unwrap();
     let told = std::fs::read_to_string(&launch.argv[at + 1]).unwrap();
     // Its memory is single notes now, told with their ids (see tests/memory.rs).
-    for part in ["You are Ada", "Your own notes:\n- [f-1] Answers in Korean.", "- diff: Read a diff well", "skill show a <name>", "- remember / correct / forget / recall:"] {
+    for part in ["You are Ada", "Your own notes:\n- [f-1] Answers in Korean.", "- diff: Read a diff well", "skill show a <name>", "- remember / correct / forget / recall / search_past:"] {
         assert!(told.contains(part), "{part}: {told}");
     }
     // On demand means that the skill itself is not in there.
@@ -182,36 +182,43 @@ fn a_bots_terminal_cannot_accept_its_own_proposals() {
 }
 
 #[test]
-fn after_enough_turns_the_bot_is_asked_once_what_to_remember() {
-    let mut rig = Rig::new();
-    let t = rig.bot("a", json!({"reflect_every": 3}));
+fn after_enough_turns_what_is_worth_remembering_is_looked_at_in_the_background() {
+    let (mut rig, scribe) = Rig::with_scribe();
+    let t = rig.bot("a", json!({"reflect_every": 3, "memory_updates": "auto"}));
     let turn = |rig: &Rig, n: u32| {
+        rig.advance(5_000);
         rig.say("a", &t, &format!("m{n}"));
         rig.ok("bot.reply", json!({"bot": "a", "text": format!("r{n}")}));
     };
     let queued = |rig: &Rig| rig.ok("queue.list", json!({"bot": "a"}))["messages"].as_array().unwrap().len();
+    let known = |rig: &Rig| rig.ok("know.list", json!({"bot": "a", "scope": "all"}))["facts"].as_array().unwrap().len();
     turn(&rig, 1);
     turn(&rig, 2);
-    assert_eq!(queued(&rig), 0);
+    assert_eq!((rig.service().memory_upkeep(), scribe.asked().len()), (0, 0));
     turn(&rig, 3);
-    assert_eq!(queued(&rig), 1);
-    // Not again while it waits, and a restart does not lose count.
-    rig.ok("bot.reply", json!({"bot": "a", "text": "typed in the terminal"}));
+    // Nothing is typed into the chat for it, as it once was.
+    assert_eq!(queued(&rig), 0);
+    scribe.answer(r#"{"facts":[{"category":"project","text":"The launch moved to March."}]}"#);
+    assert_eq!(rig.service().memory_upkeep(), 1);
+    let (_, input) = scribe.asked().remove(0);
+    assert!(input.contains("m1") && input.contains("r3"), "{input}");
+    assert_eq!((queued(&rig), known(&rig)), (0, 1));
+    // Not again until as many turns more, and a restart does not lose count.
     rig.restart();
-    assert_eq!(queued(&rig), 1);
-    let asked = rig.deliver("a", &t);
-    assert!(asked.starts_with("[herdr memory check] 3 turns"), "{asked}");
-    rig.ok("bot.reply", json!({"bot": "a", "text": "Nothing."}));
     turn(&rig, 4);
     turn(&rig, 5);
-    assert_eq!(queued(&rig), 0); // the answer to the question was no turn
+    assert_eq!((rig.service().memory_upkeep(), scribe.asked().len()), (0, 1));
     turn(&rig, 6);
-    assert_eq!(queued(&rig), 1);
+    scribe.answer(r#"{"facts":[]}"#);
+    assert_eq!((rig.service().memory_upkeep(), scribe.asked().len()), (0, 2));
+    let (_, input) = scribe.asked().remove(1);
+    assert!(input.contains("m6") && !input.contains("m3") && input.contains("The launch moved to March."), "{input}");
 
     let never = rig.bot("b", json!({"reflect_every": 0}));
     let off = rig.bot("c", json!({"reflect_every": 1, "memory_updates": "off"}));
     rig.say("b", &never, "hi");
     rig.say("c", &off, "hi");
+    assert_eq!((rig.service().memory_upkeep(), scribe.asked().len()), (0, 2));
     assert_eq!(rig.ok("queue.list", json!({"bot": "b"}))["messages"], json!([]));
     assert_eq!(rig.ok("queue.list", json!({"bot": "c"}))["messages"], json!([]));
 }

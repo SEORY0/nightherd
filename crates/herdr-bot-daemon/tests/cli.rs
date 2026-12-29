@@ -159,6 +159,33 @@ fn files_from_the_command_line() {
 }
 
 #[test]
+fn search_and_summaries_from_the_command_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    text(home, &["bot", "create", "ada"]);
+    text(home, &["know", "save", "project", "결제 오류 INC-2026-0412 는 환불 한도 설정 때문이었다."]);
+    text(home, &["send", "ada", "환불 한도를 올려 줘"]);
+    // A fact by its id, word for word, and what was said with where it is.
+    let found = text(home, &["search", "inc-2026-0412"]);
+    assert!(found.starts_with("fact\tf-1\t") && found.trim_end().ends_with("\t(word for word)"), "{found}");
+    let said = text(home, &["search", "환불 한도", "--scope", "chats"]);
+    assert!(said.starts_with("said\tbot:ada\tm-") && said.contains("\tuser\t환불 한도를 올려 줘"), "{said}");
+    assert_eq!(text(home, &["search", "환불", "--scope", "memory", "--since", "2100-01-01"]), "nothing found\n");
+    assert_eq!(text(home, &["search", "지불 에러", "--literal"]), "nothing found\n");
+    let listed = json(home, &["search", "지불 에러", "--bot", "ada", "--limit", "1"]);
+    assert_eq!((&listed["results"], &listed["semantic"]), (&serde_json::json!([]), &serde_json::json!(false)), "{listed}");
+    assert_eq!(json(home, &["search", "환불", "--since", "soon"])["code"], "invalid");
+    // Nothing is summed up yet.
+    assert_eq!(json(home, &["summary", "list", "bot:ada"])["summaries"], serde_json::json!([]));
+    // What search goes by, and whether summaries are written, are settings.
+    assert!(text(home, &["settings", "set", "embedder", "ollama", "bge-m3"]).contains("\nembedder: ollama bge-m3 at http://127.0.0.1:11434\n"));
+    assert_eq!(json(home, &["settings", "set", "embedder", "ollama", "bge-m3", "https://example.com"])["code"], "invalid");
+    assert!(text(home, &["settings", "set", "embedder", "none"]).contains("\nembedder: none (search goes by words)\n"));
+    assert!(text(home, &["settings", "set", "summaries", "off"]).ends_with("summaries: off\n"));
+    assert!(text(home, &["settings", "set", "summaries", "on"]).ends_with("summaries: on\n"));
+}
+
+#[test]
 fn memory_and_skills_from_the_command_line() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
@@ -641,8 +668,8 @@ fn how_far_a_bot_goes_and_the_look_at_everything_from_the_command_line() {
     text(home, &["settings", "set", "coding-agent", "grok"]);
     text(home, &["settings", "set", "coding-autonomy", "edits"]);
     let shown = text(home, &["settings", "set", "projects", dir, "/nowhere"]);
-    assert!(shown.ends_with(&format!("primary: ada\ncoding-agent: grok\nprojects: {dir}\n          /nowhere\ncoding-autonomy: edits\ncoding-packs: none\ncoding-cloud: off\n")), "{shown}");
-    assert!(text(home, &["settings", "set", "coding-cloud", "on"]).ends_with("coding-cloud: on\n"));
+    assert!(shown.ends_with(&format!("primary: ada\ncoding-agent: grok\nprojects: {dir}\n          /nowhere\ncoding-autonomy: edits\ncoding-packs: none\ncoding-cloud: off\nembedder: none (search goes by words)\nsummaries: on\n")), "{shown}");
+    assert!(text(home, &["settings", "set", "coding-cloud", "on"]).contains("\ncoding-cloud: on\n"));
     assert_eq!(json(home, &["settings", "set", "coding-cloud", "perhaps"])["code"], "usage");
     assert!(text(home, &["bot", "list"]).contains("the main bot"));
     assert_eq!(json(home, &["settings", "set", "projects", home.to_str().unwrap()])["code"], "invalid");

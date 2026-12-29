@@ -74,7 +74,9 @@ Bots
                             at once; review: each fact waits for you, and it
                             corrects and forgets nothing itself; off: it saves
                             nothing
-      --reflect-every <n>   ask it after so many turns what is worth remembering
+      --reflect-every <n>   after so many turns that you began, the daemon looks
+                            back at them in the background and saves what is
+                            worth remembering, without a word in the chat
                             (default 20; 0: never)
       --about <text>        what it is for, in a line: for lists and the main bot
       --color <color>       teal, or #rrggbb: what it is shown in
@@ -488,6 +490,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
         "soul",
         "memory",
         "know",
+        "summary",
         "skill",
         "change",
         "library",
@@ -549,6 +552,8 @@ fn run(mut args: Vec<String>) -> Result<()> {
         ("room", "history") => room_history(context, args),
         ("soul" | "memory" | "skill" | "change", _) => knowledge::run(context, &command, &action, args),
         ("know", _) => memory::run(context, &action, args),
+        ("search", _) => memory::search(context, args),
+        ("summary", _) => memory::summary(context, &action, args),
         ("harness", _) => harness::run(context, &action, args),
         ("library", _) => library::run(context, &action, args),
         ("task", _) => tasks::run(context, &action, args),

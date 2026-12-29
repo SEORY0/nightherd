@@ -906,13 +906,24 @@ fn facts_are_looked_up_by_words_ids_and_where_they_belong() {
         Err("invalid".into())
     );
 
-    // The tool for it says what was found in lines a bot can use.
+    // The tool for it says what was found in lines a bot can use. With words
+    // to look for it is a search: the fact with both words comes first and one
+    // with only some of them after it.
     let request = catalog::request("recall", &json!({"query": "결제 메일"}), "a").unwrap();
+    assert_eq!(request.op, "search");
     let said = catalog::said("recall", &rig.ok(&request.op, json!(request.params)), "a");
     assert_eq!(
         said,
-        "f-1\tworld\t민지는 결제 팀 PM이고 메신저보다 메일을 선호한다.\tabout minji"
+        "f-1\tworld\t민지는 결제 팀 PM이고 메신저보다 메일을 선호한다.\tabout minji\n\
+         f-2\tproject\t결제 오류 INC-2026-0412 는 환불 한도 설정 때문이었다.\tabout refunds"
     );
+    // The list itself still wants every word, as it did.
+    assert_eq!(
+        found(json!({"query": "결제 메일"}))["facts"].as_array().unwrap().len(),
+        1
+    );
+    // Without words it is the list.
+    assert_eq!(catalog::request("recall", &json!({}), "a").unwrap().op, "know.list");
     let nothing = catalog::request("recall", &json!({"query": "없는 말"}), "a").unwrap();
     assert_eq!(
         catalog::said("recall", &rig.ok(&nothing.op, json!(nothing.params)), "a"),
@@ -1053,7 +1064,7 @@ fn the_tools_are_the_bots_own_and_need_no_question() {
     rig.ok("bot.update", json!({"id": "a", "memory_updates": "off"}));
     let guide = told(&rig, "a");
     assert!(
-        guide.contains("\n- recall: ") && !guide.contains("remember /"),
+        guide.contains("\n- recall / search_past: ") && !guide.contains("remember /"),
         "{guide}"
     );
     person_says(&rig, "a", &a, "Remember this");
@@ -1086,7 +1097,7 @@ fn the_prompt_has_the_rules_first_and_about_six_kilobytes_of_memory() {
     assert!(bare.contains("## Remembering\n- Save lasting facts as soon as you learn them, without asking, with remember."), "{bare}");
     assert!(
         bare.contains(
-            "- remember / correct / forget / recall: keep, fix, remove and look up what is known"
+            "- remember / correct / forget / recall / search_past: keep, fix, remove and look up what is known"
         ),
         "{bare}"
     );

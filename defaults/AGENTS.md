@@ -1315,6 +1315,18 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   `nightherd-botd bot update <id> --memory-updates review` makes all that a bot saves wait like that, `off` stops
   it saving, `auto` is the default. A bot's old `MEMORY.md` became its notes, a line each (the page as it was is
   `MEMORY.md.bak` beside it); `memory show <bot>` still prints them as a page.
+  `nightherd-botd search <query>` finds what is known and what was said in earlier conversations, the best match
+  first: also when worded differently, and an id or a phrase in "quotes" word for word (`--literal` for only that).
+  `--scope memory|chats|<category>`, `--bot <id>`, `--conv bot:<id>|room:<id>`, `--since` and `--until` (a day such
+  as `2026-12-22`, UTC) narrow it down; each result names the fact, or the conversation and entry. A bot has
+  `recall` for memory and `search_past` for its own chat and the rooms it is in, and never finds another bot's.
+  Search goes by words unless the person sets up a model on their own machine for search by meaning:
+  `nightherd-botd settings set embedder ollama <model> [<url>]` or `embedder command <program>` (`embedder none`
+  to stop); it is kept with the daemon's settings in the bots' home, and nothing is sent anywhere else. Long conversations are
+  summed up in the background (`nightherd-botd summary list bot:<id>`), and a bot's new session is told the newest
+  summaries; `settings set summaries off` stops that. Now and then the daemon also looks back at
+  a chat and saves facts worth keeping, under the same rules as a bot and never a rule (`bot update <id>
+  --reflect-every <turns>`, 0 for never); nothing is asked in the chat for it.
   What a bot asks with answers to pick from is a card in its chat (`nightherd-botd choice list` has those that
   wait). Answering is the person's: leave it to them.
   `nightherd-botd timeline bot:<id>` (or `room:<id>`) shows a conversation as a chat does: each text, the tools a

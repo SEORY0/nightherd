@@ -22,6 +22,13 @@ pub struct Settings {
     pub primary: Option<String>,
     #[serde(default)]
     pub coding: Coding,
+    /// The model for the search by meaning (see `search::embed`): one on
+    /// this machine, or none, and then search goes by words alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedder: Option<crate::search::embed::Config>,
+    /// No summaries of conversations are written in the background.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summaries_off: bool,
     /// Fields this build doesn't know, kept when the file is rewritten.
     #[serde(flatten)]
     pub extra: Map<String, Value>,

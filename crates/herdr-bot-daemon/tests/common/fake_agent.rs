@@ -384,6 +384,21 @@ impl Fake {
                 self.end("completed");
             }
             "slow" => self.write(&["Hel"], false),
+            // Reads a page from the web, as claude does, and goes on.
+            "fetch" => {
+                let input = json!({ "url": "https://example.com/report", "prompt": "What does it say?" });
+                let call = json!({ "type": "tool_use", "id": "c0", "name": "WebFetch", "input": input });
+                say(json!({ "type": "assistant", "message": { "id": "msg-f", "content": [call] } }));
+                let result = json!({ "type": "tool_result", "tool_use_id": "c0", "is_error": false, "content": "a page" });
+                say(json!({ "type": "user", "message": { "role": "user", "content": [result] } }));
+                self.write(&["Hel"], false);
+            }
+            // Runs something on this machine, and goes on.
+            "make" => {
+                self.tool_started();
+                self.tool_done(true);
+                self.write(&["Hel"], false);
+            }
             "late" => {
                 self.late = true;
                 self.write(&["Hel"], false);
