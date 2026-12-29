@@ -9,6 +9,7 @@ import { captions } from "./head.js";
 import { avatar, brief, card, chevron, colorOf, dropdown, entry, flip, folderName, herd, label, link, lit, pill, plate, round, tilde, toggle, until } from "./look.js";
 import { outcome } from "./routines.js";
 import { reviewNote } from "./safety.js";
+import { Meaning } from "./search.js";
 import { TASK_WORDS, isOpen, taskColor } from "./subagents.js";
 import { structured } from "./transcript.js";
 
@@ -70,6 +71,20 @@ export function autonomy(host, ui, t, bot, where) {
   return dropdown(ui, t, host.menus, id, trigger, autonomies(host, bot), { width: 320 });
 }
 
+/**
+ * How a bot saves what is worth remembering: each way with its name and what it means. Since facts are shared between
+ * bots it saves by itself unless the person says otherwise; a daemon from before (`bot.pending_facts` is not known to it)
+ * lets each change wait, and says so.
+ */
+export function remembering(bot) {
+  const facts = bot.pending_facts !== undefined;
+  return [
+    ["auto", "By itself", facts ? "It saves what is worth remembering at once and says so in a word. You correct or forget it under Memory. The usual way" : "It adds to its memory by itself"],
+    ["review", "After you agree", facts ? "Each fact waits for you under Memory, and it corrects and forgets nothing itself" : "Each change to its memory waits for you. The usual way"],
+    ["off", "Nothing", facts ? "It saves nothing, and only looks things up" : "It changes nothing about its memory"],
+  ];
+}
+
 const shown = (stack) => stack?.active ?? stack?.children?.[0]?.id ?? null;
 const TABS = { about: "Activity", library: "Library", memory: "Memory", changes: "Changes", files: "Files" };
 /** The files need the room more than the picture does. */
@@ -97,7 +112,7 @@ export class PanelTabs {
       const child = mine ? "home-details" : `home-${key}`;
       if (shown(body) !== child) app.run("layout.select", { stack: "home-panel-body", child });
     };
-    const count = { memory: bot?.pending_changes ?? 0 };
+    const count = { memory: (bot?.pending_changes ?? 0) + (bot?.pending_facts ?? 0) };
     const tabs = h_flex().id("bots-names").flex_none().max_w_full().px(6).gap(1).items_center().overflow_x_scroll().role("tab_list").children(Object.entries(TABS).map(([key, name]) => {
       const on = tab === key || (key === "about" && tab === "jobs");
       return h_flex().id(`bots-beside-${key}`).flex_none().h(28).px(8).gap(5).items_center().rounded(14).role("tab").text_size(12.5)
@@ -244,6 +259,7 @@ export class SetupPage extends Beside {
   constructor(host, ui, bot) {
     super(host, ui, bot);
     this.editing = null; // the field under the person's hands
+    this.meaning = new Meaning(host); // whether search goes by meaning, which is set for all bots
     this.fields = {};
     for (const [key, placeholder] of [["name", "Name"], ["about", "What it is for, in a line"], ["model", "The harness's default"]]) {
       const field = this.fields[key] = ui.InputState.new({ placeholder });
@@ -251,6 +267,9 @@ export class SetupPage extends Beside {
       field.on("blur", (_e, cx) => { if (this.editing === key) this.keep(cx); });
     }
   }
+
+  // The rest is in the look that the parts share.
+  async load() { await this.meaning.load(); }
 
   edit(key, cx) {
     this.editing = key;
@@ -323,6 +342,14 @@ export class SetupPage extends Beside {
     const own = !apart && (Boolean(bot.reply_tools) || Boolean(bot.command) || !(["claude", "codex"].includes(bot.harness) || known?.terminal?.mcp_config_option));
     const tools = h_flex().flex_1().min_w(0).gap(9).items_center().child(div().flex_1().min_w(0).text_size(12).line_height("17px").text_color(t.dim).child("Runs the tools it names in its answers, for a program that has none"))
       .child(toggle(this.ui, t, "bots-setup-reply-tools", Boolean(bot.reply_tools), "Tools from its answers", (_e, cx) => this.update(cx, [bot.reply_tools ? "--no-reply-tools" : "--reply-tools"]), { color, off: host.doing.has(`bot:${bot.id}`) }));
+    // What it saves by itself, and whether the daemon looks back at its chat for more. A daemon from before asks the bot in its chat instead.
+    const facts = bot.pending_facts !== undefined, saves = remembering(bot), how = saves.find(([key]) => key === bot.memory_updates) ?? saves[facts ? 0 : 1], every = bot.reflect_every ?? 0;
+    const remembers = dropdown(this.ui, t, host.menus, "bots-setup-memory", pill(this.ui, t, "bots-setup-memory", { icon: I("archive"), label: how[1], more: true, tip: "Whether it saves what is worth remembering", onClick: (_e, cx) => flip(host.menus, "bots-setup-memory", cx) }),
+      saves.map(([key, name, note]) => ({ key, label: name, note, on: key === how[0], pick: (cx) => { if (key !== how[0]) this.update(cx, ["--memory-updates", key]); } })), { width: 300 });
+    const looks = h_flex().flex_1().min_w(0).gap(9).items_center()
+      .child(div().flex_1().min_w(0).text_size(12).line_height("17px").text_color(t.dim).child(facts ? `Every ${every || 20} turns the daemon looks back for more to remember, in the background` : "Now and then it is asked in its chat what is worth remembering"))
+      .child(toggle(this.ui, t, "bots-setup-reflect", every > 0, "Looks back at the chat for what to remember", (_e, cx) => this.update(cx, ["--reflect-every", every > 0 ? "0" : "20"]), { color, off: host.doing.has(`bot:${bot.id}`) || how[0] === "off" }));
+    const meaning = this.meaning.view(this.ui, t, "setup");
     return this.frame(`bots-setup-${bot.id}`)
       .child(this.section(t, "Who it is", [], plate(this.ui, t)
         .child(this.line(t, "Name", this.text(t, "name", bot.name)))
@@ -339,6 +366,11 @@ export class SetupPage extends Beside {
           .when(!bot.command, (el) => el.child(this.text(t, "model", bot.model || "default model", !bot.model)))))
         .child(this.line(t, "Runs in", driver))
         .when(own, (el) => el.child(this.line(t, "Tools", tools))), ...this.stale(t, bot)))
+      .when(bot.memory_updates !== undefined, (el) => el.child(this.section(t, "Memory", [link(this.ui, t, "bots-setup-memory-open", "What it knows", (_e, cx) => host.see(bot.id, "memory", cx))], plate(this.ui, t)
+        .child(this.line(t, "Saves", remembers))
+        .child(div().id("bots-setup-memory-note").px(12).pb(9).text_size(12).line_height("17px").text_color(t.muted).child(`${how[2]}.${facts ? " What it learns about you, your rules, people and projects is known to every bot; its own notes stay its own." : ""}`))
+        .child(this.line(t, "Looks back", looks)))))
+      .when(Boolean(meaning), (el) => el.child(this.section(t, "Search, for all bots", [link(this.ui, t, "bots-setup-search-open", "Search", (_e, cx) => host.go({ kind: "page", id: "search" }, cx))], meaning)))
       .when(coding.length > 0, (el) => el.child(this.section(t, "Coding work, for all bots", [], plate(this.ui, t).children(coding))))
       .child(h_flex().id("bots-setup-notes").flex_none().px(11).gap(7).items_center().tooltip(bot.directory).child(svg(I("file-text")).size(12).flex_none().text_color(t.dim))
         .child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(`@${bot.id} · notes in ${brief(bot.directory, user, 24)}`)));

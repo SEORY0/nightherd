@@ -25,9 +25,9 @@ pub const MAX_REPLY_BYTES: usize = 100_000;
 
 /// Tools of ours that no harness need ask for: they only look, ask another bot, or suggest what the person then
 /// decides about. Without this, a bot stands still at its first look into a skill while nobody is there.
-const HARMLESS: [&str; 18] = [
-    "ask_bot", "ask_person", "attach", "card", "check_subagent", "draft", "list_bots", "list_channels", "list_routines", "post_to_channel", "propose_routine", "propose_skill",
-    "react", "read_skill", "remember", "reply", "say", STOP_ALL,
+const HARMLESS: [&str; 22] = [
+    "ask_bot", "ask_person", "attach", "card", "check_subagent", "correct", "draft", "forget", "list_bots", "list_channels", "list_routines", "post_to_channel",
+    "propose_routine", "propose_skill", "react", "read_skill", "recall", "remember", "reply", "say", "search_past", STOP_ALL,
 ];
 /// Ends the bot's own work, and nothing else: no harness need ask for it.
 const STOP_ALL: &str = "stop_all";
@@ -188,15 +188,19 @@ fn rules(tool: &str, dir: &Path, what: &str) -> Vec<String> {
 /// bots read through the daemon (`history`, `timeline`) and never as files,
 /// the files of all chats (`blobs`): a bot is given its own under `inbox`,
 /// and what each bot is still to be told of edits and reactions (`since`),
-/// which the daemon says to it with its next turn.
+/// which the daemon says to it with its next turn. The notes of all bots
+/// (`memory`), the summaries of all chats (`summaries`) and what the search
+/// keeps of them (`search`) are read through the daemon too, which knows
+/// whose they are.
 /// Not among them, since a bot is told to read there: `context`, `library`
 /// and `inbox`.
-pub const KEPT_FOLDERS: [&str; 15] = [
+pub const KEPT_FOLDERS: [&str; 18] = [
     "vault", "secrets", "ep", "channels", "sessions", "harness", "messages", "rooms", "timeline", "changes", "tasks", "routines",
-    "terminals", "blobs", "since",
+    "terminals", "blobs", "since", "memory", "summaries", "search",
 ];
 /// And its own files there.
-pub const KEPT_FILES: [&str; 7] = ["audit.jsonl", "audit.1.jsonl", "drafts.jsonl", "settings.json", "work.jsonl", "refused.jsonl", "lock"];
+pub const KEPT_FILES: [&str; 8] =
+    ["audit.jsonl", "audit.1.jsonl", "drafts.jsonl", "settings.json", "work.jsonl", "refused.jsonl", "lock", "upkeep.json"];
 
 /// claude's rules that keep its tools for files away from all of that, and
 /// from the daemon's control endpoint. A rule that denies wins over one that

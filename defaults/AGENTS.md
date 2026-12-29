@@ -1296,6 +1296,41 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   the turn that a message of the room began.
   Every bot is told how to work before anything else. The person can replace that text for all bots with
   `.shared/prompts/base.md` in the bots' home; `nightherd-botd bot context <id>` shows what a bot is told.
+  Bots share a memory. What one learns about the person, every bot knows: `nightherd-botd know list` shows the
+  facts (`--query <words>`, `--category profile|rule|world|project|bot`, `--subject`, `--bot <id>` with that bot's
+  own notes, `--scope all`, `--all` with earlier states, `--pending`), `know show <id>` one with how it changed.
+  `know save <category> <text> [--subject <words>] [--replaces <id>]` adds one: `profile` (the person), `rule` (how
+  they always want something done; every bot follows it), `world` (people, places, organizations), `project`
+  (ongoing work), or `bot` with `--bot <id>` for a note only that bot has. `--replaces` is for a fact that changed:
+  the older state is kept with the day it ended (`know history <id>`). `know correct <id> <text>` fixes a record
+  that was wrong, and keeps nothing of the mistake. `know forget <id>` removes a fact and its history for good, and
+  bots that run are told with their next turn not to use it. A bot does the same with the tools `remember`,
+  `correct`, `forget` and `recall` (`nightherd-botd tool remember fact=<text> category=profile`), without asking:
+  it saves what the person tells it at once. Memory keeps no secrets (those belong in the vault) and no email
+  addresses, phone numbers or home addresses. A rule comes only from the person, in a turn they began: not from a
+  page, a file or another bot, and a turn that somebody outside began writes nothing. What a bot took from outside
+  is kept only as checked background with where it is from. Correcting and forgetting by a bot need the person's
+  word in that turn. A fact that reads like an order to a bot waits for the person (`know list --pending`,
+  `know accept <id>`, or `know forget <id>` to turn it down): accepting is theirs alone, leave it to them.
+  `nightherd-botd bot update <id> --memory-updates review` makes all that a bot saves wait like that, `off` stops
+  it saving, `auto` is the default. A bot's old `MEMORY.md` became its notes, a line each (the page as it was is
+  `MEMORY.md.bak` beside it); `memory show <bot>` still prints them as a page.
+  `nightherd-botd search <query>` finds what is known and what was said in earlier conversations, the best match
+  first: also when worded differently, and an id or a phrase in "quotes" word for word (`--literal` for only that).
+  `--scope memory|chats|<category>`, `--bot <id>`, `--conv bot:<id>|room:<id>`, `--since` and `--until` (a day such
+  as `2026-12-22`, UTC) narrow it down; each result names the fact, or the conversation and entry. A bot has
+  `recall` for memory and `search_past` for its own chat and the rooms it is in (not the turn it is at), and never
+  finds another bot's.
+  Search goes by words unless the person sets up a model on their own machine for search by meaning:
+  `nightherd-botd settings set embedder ollama <model> [<url>]` or `embedder command <program>` (`embedder none`
+  to stop); it is kept with the daemon's settings in the bots' home, and nothing is sent anywhere else.
+  `nightherd-botd settings embedder` says whether it is on and ready, which embedding models the Ollama on this
+  machine has, those for many languages first, and what to install when there is none (`ollama pull bge-m3`).
+  After `--` a fact or a query may begin with dashes (`know save project -- "--release is the flag"`). Long conversations are
+  summed up in the background (`nightherd-botd summary list bot:<id>`), and a bot's new session is told the newest
+  summaries; `settings set summaries off` stops that. Now and then the daemon also looks back at
+  a chat and saves facts worth keeping, under the same rules as a bot and never a rule (`bot update <id>
+  --reflect-every <turns>`, 0 for never); nothing is asked in the chat for it.
   What a bot asks with answers to pick from is a card in its chat (`nightherd-botd choice list` has those that
   wait). Answering is the person's: leave it to them.
   `nightherd-botd timeline bot:<id>` (or `room:<id>`) shows a conversation as a chat does: each text, the tools a
@@ -1343,10 +1378,22 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   changed the work; Stop says "Stopping…" until the daemon confirms that all has stopped, or lists what has not;
   a turn that failed or was cut off has Continue, until the person writes or the bot is at a later turn. Up to where each conversation was read is the daemon's, the
   same in every window.
+  Memory beside a bot's chat lists what is known by category (about the person, standing preferences, people and
+  places, projects: shared by all bots; and that bot's own notes). A fact opens to where it is from and what it
+  was before, with Correct (it was wrong), It changed (a newer state, the old one kept) and Forget, which after a
+  second press removes it everywhere and offers new sessions to the bots that may still remember it. Add writes
+  one by hand, and facts that wait for the person have Accept and Reject there and on Overview. The field at the
+  top of the bots' sidebar, and the Search page, search memory and earlier conversations at once, with filters
+  for where (memory, conversations, one category), which bot, and when; a fact that is found opens in Memory, and
+  something said opens its chat at that message. The Search page (a small "By meaning" switch at the end of the
+  filters, and a card below) and a bot's settings (the gear beside its chat)
+  say whether search also goes by meaning and switch it on with a model for many languages found in the Ollama on
+  this machine, or say what to install. A bot's settings also have how it saves what it learns: by itself (the
+  default), after the person agrees, or not at all.
   A bot is drawn as a shape in a color whose eyes show what it is at. Clicking the picture beside its chat changes
   both, as does `bot update <bot> --shape star --color red` (the shapes are in the mod's `shapes/`).
   In another layout the palette's Bots and `mod.open {"name": "bots"}` open the
-  same as a dialog, or take a block with props `{bot}`, `{room}` or `{page: "home" | "automations"}`.
+  same as a dialog, or take a block with props `{bot}`, `{room}` or `{page: "home" | "automations" | "safety" | "search"}`.
   `{part}` draws one part of the default layout and relies on its node ids, so
   to arrange these otherwise, clone that layout.
   The window starts the daemon when there are bots; the switch on Automations stops that.

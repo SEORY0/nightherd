@@ -1,7 +1,8 @@
 //! What a bot is told at its next turn about earlier messages: that the
 //! person edited or deleted one that the bot had read, or reacted 👎 to
-//! something the bot said. None of these begins a turn; they stand in the
-//! context of the next one ("Since last turn: ...").
+//! something the bot said; and that a fact was taken out of memory (see
+//! `memory`), which the bot is not to use any more. None of these begins a
+//! turn; they stand in the context of the next one ("Since last turn: ...").
 //!
 //! `<home>/.state/since/<bot>.jsonl` has one line for each thing still to be
 //! told. A line names the entry it is about and never what was said: the
@@ -29,7 +30,13 @@ pub enum What {
     Deleted,
     /// The person reacted 👎 to something the bot said or showed.
     Disliked,
+    /// A fact was forgotten. `conv` is [`MEMORY`] and `entry` the fact's id:
+    /// what it said is gone, and is not kept here either.
+    Forgotten,
 }
+
+/// What a note about memory has for its conversation.
+pub const MEMORY: &str = "memory";
 
 /// One thing to tell.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

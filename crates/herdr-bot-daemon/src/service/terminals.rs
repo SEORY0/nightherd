@@ -618,7 +618,6 @@ impl Service {
         let mut store = self.store();
         store.reply(&config.id, new, self.now())?;
         self.bring_answers(&mut store);
-        self.reflect(&mut store, config)?;
         Ok(())
     }
 
@@ -715,6 +714,13 @@ impl Service {
     }
 
     /// The message that began the turn the daemon follows in the bot's terminal.
+    /// The message that began the turn in the bot's terminal, if more was
+    /// typed into that turn since.
+    pub(super) fn terminal_mixed(&self, bot: &str) -> Option<String> {
+        let turn = self.tracked(bot).turn.filter(|turn| turn.mixed)?;
+        Some(turn.message_id)
+    }
+
     pub(super) fn terminal_turn(&self, bot: &str) -> Option<String> {
         self.tracked(bot).turn.map(|turn| turn.message_id)
     }

@@ -30,6 +30,21 @@ Background
                             whether bots may send work in those folders to a cloud
                             session of Claude Code, which goes on while this
                             machine is off
+  settings set embedder none | ollama <model> [<url>] | command <program> [<argument>...]
+                            the model for searching by meaning, on this machine:
+                            an Ollama (default http://127.0.0.1:11434) or a
+                            program of yours that reads {\"model\", \"input\": [texts]}
+                            and prints {\"embeddings\": [[numbers]]}. Never a
+                            service elsewhere. none (default): search goes by
+                            words, with common Korean paraphrases
+  settings embedder [--url <url>]
+                            whether search goes by meaning, and what there is
+                            on this machine to turn that on with: the embedding
+                            models of the Ollama here, those for many languages
+                            first, and what to install when there is none
+  settings set summaries <on|off>
+                            whether summaries of conversations are written in the
+                            background (default on)
   autostart on              start the daemon when you log in, and again if it ends
       [--print]             only print what the system would be told
   autostart off             (a running daemon goes on)
@@ -60,6 +75,15 @@ pub(super) fn activity(context: &mut Context, args: Vec<String>) -> Result<()> {
     })
 }
 
+/// The model for the search by meaning, in a line.
+fn embedder_line(embedder: &Value) -> String {
+    match embedder["kind"].as_str() {
+        Some("ollama") => format!("ollama {} at {}", word(&embedder["model"]), word(&embedder["url"])),
+        Some("command") => format!("command {}", items(&embedder["command"]).map(word).collect::<Vec<_>>().join(" ")),
+        _ => "none (search goes by words)".into(),
+    }
+}
+
 fn activity_line(item: &Value) -> String {
     let words = ["at", "kind", "bot", "state", "title", "text"].map(|key| item[key].as_str().unwrap_or_default());
     words.into_iter().filter(|word| !word.is_empty()).collect::<Vec<_>>().join("\t")
@@ -78,6 +102,8 @@ pub(super) fn settings(context: &mut Context, action: &str, args: Vec<String>) -
             ("coding-autonomy", word(&coding["autonomy"])),
             ("coding-packs", or_else(items(&coding["packs"]).map(word).collect(), "none").replace('\n', ", ")),
             ("coding-cloud", if coding["cloud"] == true { "on" } else { "off" }.into()),
+            ("embedder", embedder_line(&settings["embedder"])),
+            ("summaries", if settings["summaries_off"] == true { "off" } else { "on" }.into()),
         ];
         lines.map(|(name, value)| format!("{name}: {value}")).join("\n")
     };
@@ -104,7 +130,33 @@ pub(super) fn settings(context: &mut Context, action: &str, args: Vec<String>) -
                 };
                 return context.show(&by_caller(request), shown);
             }
+            // The embedder is a kind and what that kind needs.
+            if args.first().is_some_and(|name| name == "embedder") {
+                let mut args = Args::parse(args, &[], &[])?;
+                context.json |= args.switch("json");
+                args.positional.extend(args.rest.take().unwrap_or_default());
+                let words: Vec<&str> = args.positional[1..].iter().map(String::as_str).collect();
+                let embedder = match words.as_slice() {
+                    ["none"] => Value::Null,
+                    ["ollama", model] => json!({ "kind": "ollama", "model": model, "url": "http://127.0.0.1:11434" }),
+                    ["ollama", model, url] => json!({ "kind": "ollama", "model": model, "url": url }),
+                    ["command", program, more @ ..] => {
+                        let command: Vec<&str> = [*program].into_iter().chain(more.iter().copied()).collect();
+                        json!({ "kind": "command", "command": command })
+                    }
+                    _ => return usage("settings set embedder needs none, ollama <model> [<url>], or command <program> [<argument>...]"),
+                };
+                return context.show(&by_caller(Request::new("settings.update").with("embedder", embedder)), shown);
+            }
             let ([name, value], _) = plain(context, args, ["name", "value"], &[], &[])?;
+            if name == "summaries" {
+                let on = match value.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return usage("settings set summaries needs on or off"),
+                };
+                return context.show(&by_caller(Request::new("settings.update").with("summaries", on)), shown);
+            }
             if name == "coding-cloud" {
                 let on = match value.as_str() {
                     "on" => true,
@@ -118,9 +170,34 @@ pub(super) fn settings(context: &mut Context, action: &str, args: Vec<String>) -
                 "primary" => ("primary", Some(value).filter(|value| value != "none")),
                 "coding-agent" => ("coding_agent", Some(value).filter(|value| value != "none")),
                 "coding-autonomy" => ("coding_autonomy", Some(value)),
-                _ => return usage(format!("unknown setting {name:?}; there are keep-awake, primary, coding-agent, projects, coding-autonomy, coding-packs and coding-cloud")),
+                _ => return usage(format!("unknown setting {name:?}; there are keep-awake, primary, coding-agent, projects, coding-autonomy, coding-packs, coding-cloud, embedder and summaries")),
             };
             context.show(&by_caller(Request::new("settings.update").with(param, value)), shown)
+        }
+        "embedder" => {
+            let (_, args) = plain(context, args, [], &["url"], &[])?;
+            let request = Request::new("embedder.status").with("url", args.value("url"));
+            context.show(&by_caller(request), |body| {
+                let ollama = &body["ollama"];
+                let names = |list: &Value| or_else(items(list).map(word).collect(), "none").replace('\n', ", ");
+                let state = match (body["on"] == true, &body["ready"]) {
+                    (false, _) => "off (search goes by words)".to_owned(),
+                    (true, Value::Bool(false)) => format!("on, but not ready: {}", embedder_line(&body["embedder"])),
+                    (true, _) => format!("on: {}", embedder_line(&body["embedder"])),
+                };
+                let mut lines = vec![
+                    format!("search by meaning: {state}"),
+                    format!("ollama at {}: {}", word(&ollama["url"]), if ollama["running"] == true { "runs" } else { "does not answer" }),
+                    format!("embedding models: {}", names(&ollama["models"])),
+                    format!("for many languages: {}", names(&ollama["multilingual"])),
+                    format!("vectors: {} of {} texts", body["vectors"], body["texts"]),
+                ];
+                if let Some(model) = body["suggested"]["model"].as_str().filter(|_| body["on"] != true) {
+                    lines.push(format!("turn it on with: nightherd-botd settings set embedder ollama {model}"));
+                }
+                lines.extend(["problem", "needs"].iter().filter_map(|key| body[*key].as_str().map(str::to_owned)));
+                lines.join("\n")
+            })
         }
         "" => usage("settings needs a subcommand"),
         _ => usage(format!("unknown command \"settings {action}\"")),

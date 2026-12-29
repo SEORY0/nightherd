@@ -6,7 +6,7 @@ import { logo, mainBot, setMain, worker } from "./coding.js";
 import { WIDE, ago, avatar, card, desk, dropdown, entry, flip, folderName, label, link, lit, pill, plate, round, tilde, unbreak, until } from "./look.js";
 import { oneLine, outcome } from "./routines.js";
 import { draftCard, draftOf } from "./safety.js";
-import { subjectName } from "./memory.js";
+import { categoryName, subjectName } from "./memory.js";
 import { taskColor, TASK_WORDS } from "./subagents.js";
 import { structured } from "./transcript.js";
 
@@ -40,6 +40,7 @@ export function needs({ waiting = [], bots = [], agents = [], approvals = [], st
 export function deed(one) {
   if (one.kind === "change") return `Changed ${subjectName(one.title ?? "")}`;
   if (one.kind === "outgoing") return `Posted in ${one.title}`;
+  if (one.kind === "fact") return `Remembered · ${categoryName(one.title ?? "")}`;
   const title = one.title ?? "A routine that is gone";
   return one.state === "failed" ? `${title} failed` : one.nothing_new ? `${title}: nothing new` : title;
 }
@@ -187,12 +188,13 @@ export class HomePage {
       outgoing: [one.state === "waiting" ? `${name} wants to post in ${one.title}` : `A post of ${name} did not reach ${one.title}`, one.text],
       draft: [`${name} prepared ${one.title || `a ${one.draft_kind ?? "draft"}`}${one.target ? ` for ${one.target}` : ""}`, one.text],
       choice: [`${name} asks`, one.text],
+      fact: [one.bot ? `${name} wants to remember this · ${categoryName(one.title ?? "", { name })}` : `A fact waits for you · ${categoryName(one.title ?? "")}`, one.text],
       approval: [`${name} wants to use ${one.title || "a tool"}`, one.text],
       task: [job?.coding ? `${worker(host, job)} needs you for ${name}` : `A subagent of ${name} needs you`, one.title],
       terminal: [`${name} needs you`, one.title],
       agent: [`${name} needs you`, [one.title, one.where].filter(Boolean).join(" · ")],
     }[one.kind] ?? [name, one.title];
-    const id = one.id, busy = host.doing.has(`need:${id}`);
+    const id = one.id, busy = host.doing.has(`need:${id}`), keeper = one.bot ?? host.bots[0]?.id ?? null;
     const tell = (args) => (_e, cx) => host.act(cx, `need:${id}`, async () => { await host.botd(args); await host.overview(); });
     const button = (key, label, onClick, primary = false) => host.button(t, `bots-need-${key}-${id}`, label, onClick, { primary, off: busy });
     // A yes or a no that the daemon passes on: to the harness of a session, or as keys into a terminal.
@@ -202,6 +204,8 @@ export class HomePage {
       routine: () => [button("look", "Look", (_e, cx) => host.go({ kind: "page", id: "automations" }, cx)), button("yes", "Turn on", tell(["routine", "approve", id]), true)],
       outgoing: () => [button("look", "Look", (_e, cx) => host.go({ kind: "bot", id: one.bot }, cx))],
       draft: () => [button("look", "Look", (_e, cx) => host.go({ kind: "bot", id: one.bot }, cx), true)],
+      // It read like an instruction to a bot, or the bot saves only what the person agreed to.
+      fact: () => [...(keeper ? [button("look", "Look", (_e, cx) => host.see(keeper, "memory", cx))] : []), button("no", "Reject", tell(["know", "forget", id])), button("yes", "Accept", tell(["know", "accept", id]), true)],
       choice: () => [button("answer", "Answer", (_e, cx) => host.go({ kind: "bot", id: one.bot, asked: id }, cx), true)],
       task: () => [button("open", "Open", () => host.openTerminal(one.terminal ?? host.taskTerminal(id)?.address), true)],
       approval: () => decides,

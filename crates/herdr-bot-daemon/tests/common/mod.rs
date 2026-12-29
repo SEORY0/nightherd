@@ -1,14 +1,17 @@
 //! A service over a scratch home and a core in memory, with a clock tests move.
 #![allow(dead_code)]
 
+use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use herdr_bot_daemon::core::Status;
 use herdr_bot_daemon::core::memory::MemoryCore;
+use herdr_bot_daemon::search::embed::Embedder;
 use herdr_bot_daemon::service::RetryPolicy;
+use herdr_bot_daemon::summaries::{Nobody, Scribe};
 use herdr_bot_daemon::{BotHome, Request, Service, ServiceOptions};
 use serde_json::{Value, json};
 
@@ -41,11 +44,53 @@ pub fn as_read(typed: &str) -> String {
     format!("{before}{}{after}", text.trim_end())
 }
 
+/// A scribe of the tests: it answers what it was told to, in that order,
+/// and keeps what it was asked. With nothing left to answer it fails.
+#[derive(Default)]
+pub struct Scripted {
+    pub answers: Mutex<VecDeque<String>>,
+    /// The instructions and the input of each question.
+    pub asked: Mutex<Vec<(String, String)>>,
+    /// What happens once while it writes its next answer, if a test says so.
+    pub during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Scripted {
+    pub fn answer(&self, text: impl Into<String>) {
+        self.answers.lock().unwrap().push_back(text.into());
+    }
+
+    /// Has `happen` take place while the next answer is written.
+    pub fn during(&self, happen: impl FnOnce() + Send + 'static) {
+        *self.during.lock().unwrap() = Some(Box::new(happen));
+    }
+
+    pub fn asked(&self) -> Vec<(String, String)> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl Scribe for Scripted {
+    fn write(&self, instructions: &str, input: &str) -> std::io::Result<String> {
+        self.asked.lock().unwrap().push((instructions.to_owned(), input.to_owned()));
+        let during = self.during.lock().unwrap().take();
+        if let Some(during) = during {
+            during();
+        }
+        let answer = self.answers.lock().unwrap().pop_front();
+        answer.ok_or_else(|| std::io::Error::other("nothing to answer"))
+    }
+}
+
 pub struct Rig {
     pub tmp: tempfile::TempDir,
     pub core: Arc<MemoryCore>,
     pub clock: Arc<AtomicU64>,
     pub service: Option<Arc<Service>>,
+    /// Who writes summaries and looks back for memory: nobody unless a test says so.
+    pub scribe: Option<Arc<Scripted>>,
+    /// What search goes by besides words: nothing unless a test says so.
+    pub embedder: Option<Arc<dyn Embedder>>,
 }
 
 impl Rig {
@@ -56,9 +101,20 @@ impl Rig {
             // 2026-12-22T00:00:00Z
             clock: Arc::new(AtomicU64::new(1_797_897_600_000)),
             service: None,
+            scribe: None,
+            embedder: None,
         };
         rig.restart();
         rig
+    }
+
+    /// One whose background work is written by a scribe of the test's.
+    pub fn with_scribe() -> (Self, Arc<Scripted>) {
+        let mut rig = Self::new();
+        let scribe = Arc::new(Scripted::default());
+        rig.scribe = Some(scribe.clone());
+        rig.restart();
+        (rig, scribe)
     }
 
     pub fn home(&self) -> BotHome {
@@ -80,6 +136,11 @@ impl Rig {
             // The tests' GitHub is a folder.
             cloud_remote: Box::new(|url| std::path::Path::new(url).is_dir()),
             harnesses: in_terminals(),
+            scribe: match &self.scribe {
+                Some(scribe) => scribe.clone(),
+                None => Arc::new(Nobody),
+            },
+            embedder: self.embedder.clone(),
             ..Default::default()
         }
     }

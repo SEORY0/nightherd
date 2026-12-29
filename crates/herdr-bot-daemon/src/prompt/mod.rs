@@ -9,8 +9,8 @@
 //! the system prompt, as instructions of a thread, with the first prompt, or
 //! as a file the bot is told to read (see `context` and `service::sessions`).
 //!
-//! Nothing the daemon does for a bot writes below `.shared`, so the person's
-//! text is theirs alone.
+//! Nothing the daemon does for a bot writes below `.shared/prompts`, so the
+//! person's text is theirs alone.
 
 use std::fs;
 use std::io;
@@ -68,7 +68,10 @@ const GUIDE: [(&[&str], &str); 14] = [
         &["ask_bot", "list_bots"],
         "work with the person's other assistants.",
     ),
-    (&["remember"], "suggest a lasting fact for your memory."),
+    (
+        &["remember", "correct", "forget", "recall", "search_past"],
+        "keep, fix, remove and look up what is known about the person and the world around them, and search earlier conversations.",
+    ),
     (
         &["propose_routine", "list_routines"],
         "suggest and look at recurring or timed work.",
@@ -176,7 +179,9 @@ pub fn tool_guide(config: &BotConfig, command: &str, reach: Reach) -> String {
     let has = |name: &str| {
         let known = catalog::find(name).is_some();
         let allowed = access != Access::Blocks || replies::in_blocks(name);
-        known && allowed && (name != "remember" || config.memory_updates != MemoryUpdates::Off)
+        // A bot that keeps no memory still looks things up.
+        let writes = ["remember", "correct", "forget"].contains(&name);
+        known && allowed && !(writes && config.memory_updates == MemoryUpdates::Off)
     };
     let how = match access {
         Access::Mcp => {
@@ -307,7 +312,9 @@ mod tests {
             memory_updates: MemoryUpdates::Off,
             ..bot("claude")
         };
-        assert!(!tool_guide(&quiet, "botd").contains("remember"));
+        let quiet = tool_guide(&quiet, "botd");
+        assert!(!quiet.contains("remember") && quiet.contains("- recall / search_past: "), "{quiet}");
+        assert!(by_harness.contains("- remember / correct / forget / recall / search_past: "), "{by_harness}");
     }
 
     #[test]
@@ -370,10 +377,13 @@ mod tests {
         assert!(BASE.contains("stop_all"));
         // The safety review and drafts are there since Phase 18.
         assert!(BASE.contains("safety review") && BASE.contains("with draft"));
+        // Memory that is saved at once, corrected and forgotten since Phase 20.
+        assert!(BASE.contains("Save lasting facts as soon as you learn them, without asking, with remember."));
+        assert!(BASE.contains("save that as a standing rule") && BASE.contains("with recall"));
         // Attachments since Phase 19, and cards and reactions with them.
         assert!(BASE.contains("go into the chat as attachments"));
         assert!(BASE.contains("Use a card when") && BASE.contains("React with an emoji only when"));
-        for later in ["vault", "connector", "browser"] {
+        for later in ["vault", "connector", "browser", "search_past"] {
             assert!(!BASE.contains(later), "{later}");
         }
         let path = base_path(&home);

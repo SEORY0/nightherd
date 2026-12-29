@@ -159,6 +159,46 @@ fn files_from_the_command_line() {
 }
 
 #[test]
+fn search_and_summaries_from_the_command_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    text(home, &["bot", "create", "ada"]);
+    text(home, &["know", "save", "project", "결제 오류 INC-2026-0412 는 환불 한도 설정 때문이었다."]);
+    text(home, &["send", "ada", "환불 한도를 올려 줘"]);
+    // A fact by its id, word for word, and what was said with where it is.
+    let found = text(home, &["search", "inc-2026-0412"]);
+    assert!(found.starts_with("fact\tf-1\t") && found.trim_end().ends_with("\t(word for word)"), "{found}");
+    let said = text(home, &["search", "환불 한도", "--scope", "chats"]);
+    assert!(said.starts_with("said\tbot:ada\tm-") && said.contains("\tuser\t환불 한도를 올려 줘"), "{said}");
+    assert_eq!(text(home, &["search", "환불", "--scope", "memory", "--since", "2100-01-01"]), "nothing found\n");
+    assert_eq!(text(home, &["search", "지불 에러", "--literal"]), "nothing found\n");
+    let listed = json(home, &["search", "지불 에러", "--bot", "ada", "--limit", "1"]);
+    assert_eq!((&listed["results"], &listed["semantic"]), (&serde_json::json!([]), &serde_json::json!(false)), "{listed}");
+    assert_eq!(json(home, &["search", "환불", "--since", "soon"])["code"], "invalid");
+    // Nothing is summed up yet.
+    assert_eq!(json(home, &["summary", "list", "bot:ada"])["summaries"], serde_json::json!([]));
+    // What search goes by, and whether summaries are written, are settings.
+    assert!(text(home, &["settings", "set", "embedder", "ollama", "bge-m3"]).contains("\nembedder: ollama bge-m3 at http://127.0.0.1:11434\n"));
+    assert_eq!(json(home, &["settings", "set", "embedder", "ollama", "bge-m3", "https://example.com"])["code"], "invalid");
+    assert!(text(home, &["settings", "set", "embedder", "none"]).contains("\nembedder: none (search goes by words)\n"));
+    // After -- a fact or a query may begin with dashes.
+    let dashed = json(home, &["know", "save", "project", "--", "--release is the flag of the launch script"]);
+    assert_eq!(dashed["fact"]["text"], "--release is the flag of the launch script", "{dashed}");
+    let found = json(home, &["search", "--scope", "memory", "--", "--release"]);
+    assert_eq!(found["results"][0]["fact"]["id"], dashed["fact"]["id"], "{found}");
+    let fixed = json(home, &["know", "correct", dashed["fact"]["id"].as_str().unwrap(), "--", "--fast is the flag of the launch script"]);
+    assert_eq!(fixed["fact"]["text"], "--fast is the flag of the launch script");
+    assert_eq!(json(home, &["know", "forget", dashed["fact"]["id"].as_str().unwrap()])["ok"], true);
+    // What there is to turn it on with: asked of this machine only, here where nothing listens.
+    let nobody = format!("http://{}", std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap());
+    let status = text(home, &["settings", "embedder", "--url", &nobody]);
+    assert!(status.starts_with("search by meaning: off (search goes by words)\n") && status.contains("does not answer") && status.contains("ollama pull bge-m3"), "{status}");
+    assert_eq!(json(home, &["settings", "embedder", "--url", "http://example.com"])["code"], "invalid");
+    assert!(text(home, &["settings", "set", "summaries", "off"]).ends_with("summaries: off\n"));
+    assert!(text(home, &["settings", "set", "summaries", "on"]).ends_with("summaries: on\n"));
+}
+
+#[test]
 fn memory_and_skills_from_the_command_line() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
@@ -183,9 +223,13 @@ fn memory_and_skills_from_the_command_line() {
     assert_eq!(text(home, &["skill", "list", "ada"]), "diff\tRead a diff\n");
     assert!(text(home, &["skill", "show", "ada", "diff"]).contains("Look."));
     assert!(text(home, &["bot", "context", "ada"]).contains("You are Ada."));
-    text(home, &["change", "undo", "ada", "memory"]);
+    // The note is a fact now, and is forgotten as one.
+    let note = json(home, &["memory", "show", "ada"])["facts"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(text(home, &["know", "forget", &note]), format!("forgot {note}\n"));
     assert_eq!(text(home, &["memory", "show", "ada"]), "(empty)\n");
-    assert_eq!(json(home, &["memory", "propose", "ada", "password: hunter2hunter2"])["code"], "refused");
+    assert_eq!(json(home, &["memory", "propose", "ada", "--add", "password: hunter2hunter2"])["code"], "refused");
+    // A whole page is no longer taken from a bot.
+    assert_eq!(json(home, &["memory", "propose", "ada", "a page"])["code"], "invalid");
     for wrong in [&["memory", "write", "ada"][..], &["skill", "write", "ada", "x"], &["change", "undo", "ada"], &["soul"], &["skill", "eat", "ada"]] {
         assert_eq!(run(home, wrong).status.code(), Some(2), "{wrong:?}");
     }
@@ -622,7 +666,9 @@ fn how_far_a_bot_goes_and_the_look_at_everything_from_the_command_line() {
     assert!(look.starts_with("ada\tada\tuser: Read the logs\n") && look.contains("\nwaits for you\t") && look.contains("\troutine\tada\tCI\tLook at CI"), "{look}");
     assert_eq!(text(home, &["activity"]), "nothing yet\n");
     text(home, &["memory", "propose", "ada", "--add", "CI is slow", "--summary", "CI"]);
-    assert_eq!(json(home, &["activity", "--bot", "ada", "--limit", "5"])["activity"], json!([]));
+    // What it saves by itself is told as done. Before Phase 20 it waited for the person.
+    let done = json(home, &["activity", "--bot", "ada", "--limit", "5"])["activity"].clone();
+    assert_eq!((done.as_array().unwrap().len(), &done[0]["kind"], &done[0]["text"]), (1, &json!("fact"), &json!("CI is slow")));
 
     assert!(text(home, &["settings", "show"]).starts_with("keep-awake: off\nprimary: none\ncoding-agent: none"));
     assert_eq!(json(home, &["settings", "set", "volume", "11"])["code"], "usage");
@@ -635,8 +681,8 @@ fn how_far_a_bot_goes_and_the_look_at_everything_from_the_command_line() {
     text(home, &["settings", "set", "coding-agent", "grok"]);
     text(home, &["settings", "set", "coding-autonomy", "edits"]);
     let shown = text(home, &["settings", "set", "projects", dir, "/nowhere"]);
-    assert!(shown.ends_with(&format!("primary: ada\ncoding-agent: grok\nprojects: {dir}\n          /nowhere\ncoding-autonomy: edits\ncoding-packs: none\ncoding-cloud: off\n")), "{shown}");
-    assert!(text(home, &["settings", "set", "coding-cloud", "on"]).ends_with("coding-cloud: on\n"));
+    assert!(shown.ends_with(&format!("primary: ada\ncoding-agent: grok\nprojects: {dir}\n          /nowhere\ncoding-autonomy: edits\ncoding-packs: none\ncoding-cloud: off\nembedder: none (search goes by words)\nsummaries: on\n")), "{shown}");
+    assert!(text(home, &["settings", "set", "coding-cloud", "on"]).contains("\ncoding-cloud: on\n"));
     assert_eq!(json(home, &["settings", "set", "coding-cloud", "perhaps"])["code"], "usage");
     assert!(text(home, &["bot", "list"]).contains("the main bot"));
     assert_eq!(json(home, &["settings", "set", "projects", home.to_str().unwrap()])["code"], "invalid");
@@ -875,7 +921,7 @@ fn a_bot_runs_the_daemons_tools_from_its_shell() {
     assert_eq!(serde_json::from_slice::<Value>(&also.stdout).unwrap(), listed);
 
     // With words, with JSON, and with JSON from standard input.
-    assert_eq!(text(home, &["tool", "remember", "fact=Likes tea = green", "--bot", "ada"]), "Remembered.\n");
+    assert_eq!(text(home, &["tool", "remember", "fact=Likes tea = green", "--bot", "ada"]), "Remembered as f-1.\n");
     assert_eq!(json(home, &["memory", "show", "ada"])["text"], "- Likes tea = green\n");
     assert_eq!(text(home, &["tool", "list_bots", "--bot", "ada"]), "bob\tname: bob; is for: finds papers\n");
     let asked = text(home, &["tool", "ask_bot", "--json", r#"{"bot":"bob","question":"Anything new?"}"#, "--bot=ada"]);
@@ -886,7 +932,7 @@ fn a_bot_runs_the_daemons_tools_from_its_shell() {
     piped.args(["tool", "remember", "--json", "-", "--bot", "ada"]).stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut piped = piped.spawn().unwrap();
     piped.stdin.take().unwrap().write_all(br#"{"fact": "--json"}"#).unwrap();
-    assert_eq!(piped.wait_with_output().unwrap().stdout, b"Remembered.\n");
+    assert_eq!(piped.wait_with_output().unwrap().stdout, b"Remembered as f-2.\n");
     let shown = json(home, &["tool", "list_bots", "--bot", "ada"]);
     assert_eq!((&shown["tool"], &shown["result"]["bots"][1]["id"]), (&json!("list_bots"), &json!("bob")));
     assert!(shown["text"].as_str().unwrap().starts_with("bob\t"));
@@ -918,7 +964,7 @@ fn a_bot_runs_the_daemons_tools_from_its_shell() {
 
     // The same through a daemon, which sees for itself that this is no bot's process.
     let _daemon = Daemon::start(home);
-    assert_eq!(text(home, &["tool", "remember", "fact=Daily", "--bot", "ada"]), "Remembered.\n");
+    assert_eq!(text(home, &["tool", "remember", "fact=Daily", "--bot", "ada"]), "Remembered as f-3.\n");
     // And what is the person's alone is still theirs there.
     assert!(text(home, &["bot", "update", "ada", "--about", "x"]).starts_with("updated ada"));
     text(home, &["soul", "write", "ada", "You are Ada."]);

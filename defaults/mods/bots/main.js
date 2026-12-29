@@ -3,7 +3,7 @@
 // passes on what the person does. A bot's status comes live from its terminal,
 // which carries the label herdr.bot=<id>, or from the daemon for a bot that runs
 // without one (`driver` structured or acp): that one has a session there.
-// Props: { bot }, { room } or { page } ("home", "automations") opens one;
+// Props: { bot }, { room } or { page } ("home", "automations", "safety", "search") opens one;
 // { command } names another nightherd-botd. Narrow (a sidebar), the list and
 // what it opens take turns.
 // { part } draws one part of the default layout instead. That has two views,
@@ -33,6 +33,7 @@ import { LibraryPage, beginWith, chosen, insert, naming, repertoire } from "./li
 import { avatar, brief, card, dropdown, edge, flip, herd, legible, line, lit, pill, plate, round, toggle, unbreak, under } from "./look.js";
 import { MemoryPage } from "./memory.js";
 import { RoutinesPage, notification } from "./routines.js";
+import { SearchPage } from "./search.js";
 import { SafetyPage, handOver, has, heldFor, nameFor, named } from "./safety.js";
 import { SideFoot, SideList, SideTop } from "./side.js";
 import { everyone, lookout } from "./store.js";
@@ -53,7 +54,7 @@ const FACES = { top: SideTop, side: SideList, foot: SideFoot, head: Head, tabs: 
 const START = { kind: "page", id: "home", t: 0 };
 // `autonomy`: null until the person chooses, which is what the daemon gives a new bot by itself.
 const BLANK = { harness: "claude", members: [], host: null, folder: null, autonomy: null, main: false, packs: ["everyday"], shape: null, color: null };
-const PAGES = { home: ["Overview", "mods/bots/home.svg"], automations: ["Automations", "mods/workspace-chrome/clock.svg"], safety: ["Safety", "mods/workspace-chrome/circle-check.svg"] };
+const PAGES = { home: ["Overview", "mods/bots/home.svg"], automations: ["Automations", "mods/workspace-chrome/clock.svg"], safety: ["Safety", "mods/workspace-chrome/circle-check.svg"], search: ["Search", "mods/workspace-chrome/search.svg"] };
 const keyOf = (at) => `${at.kind}:${at.id}`;
 const SLACK = 16; // the padding under the last line, which showing it leaves out
 /** What a bot did before this window began is no news. */
@@ -119,6 +120,7 @@ export default class Bots extends View {
     this.pictures = new Map(); // by blob: where the window's copy of an image is, in the app's folder; false where there is none
     this.editing = null; // the message of the person's own that is being changed: { key, entry, was, state, held }
     this.deleting = null; // the message that one more press deletes
+    this.sought = null; // the message that a search led to: { key, entry }
     this.forgets = new Map(); // by chat: what the person changed or took back after a bot had read it: { what, bots }
     this.heldName = InputState.new({ placeholder: "github.token" });
     this.heldName.on("change", (_e, cx) => cx.notify());
@@ -174,7 +176,7 @@ export default class Bots extends View {
     const Part = FACES[this.part];
     this.face = Part ? new Part(this, UI) : null;
     this.talk = Part ? null : new Chat(this, UI);
-    this.pages = !this.part || this.part === "page" ? { home: new HomePage(this, UI), automations: new AutomationsPage(this, UI), safety: new SafetyPage(this, UI) } : null;
+    this.pages = !this.part || this.part === "page" ? { home: new HomePage(this, UI), automations: new AutomationsPage(this, UI), safety: new SafetyPage(this, UI), search: new SearchPage(this, UI) } : null;
     this.place = null; // the one of them that the person opened
     if (!this.selected) this.page = this.pages?.home ?? null;
     this.leads = Boolean(p.overlay && !p.command && this.node(HOME));
@@ -366,11 +368,18 @@ export default class Bots extends View {
     if (this.part === "panel" && at.kind !== "page") this.beside(cx);
     if (this.pages) {
       if (at.kind !== "page") {
+        // In the dialog a bot's page is where its chat is: what was found is in the chat.
+        if (at.found && !this.part) this.page = null;
         this.show({ kind: at.kind, id: at.id }, cx);
         // Not again for a window that opens later with what was shown last.
         const now = Date.now() - at.t < 10000;
         if (at.skill && now) this.write(beginWith(this.composer.value(), at.skill), cx);
         if (at.asked && now) this.reveal(at.asked, cx);
+        // What a search found, or where a fact is from: the chat opens at that message.
+        if (at.found && now) {
+          this.sought = { key: keyOf(at), entry: at.found };
+          this.reveal(at.found, cx, (one) => this.isSought(one));
+        }
       }
       else if (at.id === "new-bot" || at.id === "new-room") this.openForm(at.id.slice(4), cx, at.main);
       else if (at.id === "channels") this.showChannels(cx);
@@ -809,9 +818,9 @@ export default class Bots extends View {
     cx.spawn(async (cx) => { await this.converse(); cx.notify(); });
   }
 
-  /** Brings a question in the open chat into sight, however much was said since. */
-  reveal(id, cx) {
-    const key = this.selected && keyOf(this.selected), place = () => this.log?.items.findIndex((one) => one.choice?.id === id) ?? -1;
+  /** Brings a question in the open chat into sight, however much was said since; with `is`, the message that it tells. */
+  reveal(id, cx, is = (one) => one.choice?.id === id) {
+    const key = this.selected && keyOf(this.selected), place = () => this.log?.items.findIndex(is) ?? -1;
     cx.spawn(async (cx) => {
       for (let looks = 0; looks < 20 && place() < 0 && this.shows(key) && this.log?.more !== false; looks++) {
         if (this.log) this.limit += PAGE;
@@ -823,6 +832,12 @@ export default class Bots extends View {
       this.talk?.look(cx);
       cx.notify();
     });
+  }
+
+  /** Whether a message of the open chat is the one that a search, or a fact's source, led here for. */
+  isSought(one) {
+    const { sought } = this;
+    return Boolean(sought && this.selected && sought.key === keyOf(this.selected) && [one.entry, one.id, `m-${one.message_id ?? one.id}`].includes(sought.entry));
   }
 
   /** To the last message, and to stay there. */
@@ -844,7 +859,7 @@ export default class Bots extends View {
     this.peeking = false;
     toEnd(this.scroll);
     this.notice = null;
-    this.editing = this.deleting = null;
+    this.editing = this.deleting = this.sought = null;
     this.limit = PAGE;
     this.composer.set_value(at ? this.drafts.get(keyOf(at)) ?? "" : "");
     this.page = at ? null : this.pages?.home ?? null;
@@ -1643,7 +1658,7 @@ export default class Bots extends View {
       }),
       this.button(t, "bots-terminal", "Terminal", () => this.openTerminal(terminal.address)),
     ] : [this.button(t, "bots-start", starting ? "Starting…" : "Start", (_e, cx) => this.startBot(bot.id, cx), { off: starting })];
-    const waiting = bot.pending_changes ?? 0, tasks = this.tasks.filter((task) => task.bot === bot.id);
+    const waiting = (bot.pending_changes ?? 0) + (bot.pending_facts ?? 0), tasks = this.tasks.filter((task) => task.bot === bot.id);
     const tab = (name, label, Page) => this.chip(t, `bots-tab-${name}`, label,
       (_e, cx) => { if (!(this.page instanceof Page)) this.turn(new Page(this, UI, bot.id), cx); }, this.page instanceof Page);
     const tabs = h_flex().flex_none().flex_wrap().px(14).pb(9).gap(6).border_b(1).border_color(t.hover)
@@ -1807,7 +1822,16 @@ export default class Bots extends View {
     this.top = top;
     const frame = v_flex().id(`bots-${this.part}`).size_full().min_h(0).bg(t.background).text_color(t.foreground)
       .on_size_change((size, cx) => { this.size = size; cx.notify(); });
-    if (this.part === "panel") return frame.children(this.page ? [this.page.view(t)] : []).child(this.noticeView(t));
+    if (this.part === "panel") {
+      // A fact that a search led to shows in the memory beside the chat: that is read again for it.
+      const fact = shared("bots.fact");
+      if (fact && fact.t !== this.factAt && !checking()) {
+        this.factAt = fact.t;
+        this.read = 0;
+        cx.timer.after(0, (cx) => this.tick(cx, false));
+      }
+      return frame.children(this.page ? [this.page.view(t)] : []).child(this.noticeView(t));
+    }
     const bot = this.selected?.kind === "bot" ? this.selected.id : null, peeking = Boolean(bot) && shared("bots.peek") === bot && !structured(this.item(this.selected));
     if (peeking !== this.peeking) {
       Object.assign(this, { peeking, screen: null });

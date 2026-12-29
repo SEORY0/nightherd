@@ -59,7 +59,7 @@ impl Service {
 
     /// Keeps something for the bot's next turn. Not being able to costs the
     /// bot a line of context, and never what the person did.
-    fn noted(&self, bot: &str, what: since::What, conv: &str, entry: &str, at: &str) {
+    pub(super) fn noted(&self, bot: &str, what: since::What, conv: &str, entry: &str, at: &str) {
         let _notes = self.rich.notes.lock().unwrap();
         let mut notes = since::load(&self.home, bot);
         let note = Note {
@@ -105,6 +105,12 @@ impl Service {
             json!(format!("{start}{more}")).to_string()
         };
         match note.what {
+            // What it said is gone: the bot knows it by the id it was shown with.
+            since::What::Forgotten => Some(format!(
+                "the fact {} was taken out of memory at the person's wish: do not use or repeat what it said, also where you \
+                 still see it in what you were told before",
+                note.entry
+            )),
             since::What::Deleted => Some(format!(
                 "{place}the person deleted the message they sent at {sent}: leave it out of account"
             )),
@@ -193,6 +199,15 @@ impl Service {
             Some(told) => format!("\n[nightherd] Since last turn: {told}"),
             None => String::new(),
         }
+    }
+
+    /// The person changed or deleted what they said: what was derived from
+    /// it goes or follows. The summaries that cover it are removed, and the
+    /// search reads the conversation anew, so that neither still has what
+    /// the message said. Never called with the store held.
+    fn said_changed(&self, conv: &str, entry: &str) {
+        self.summaries_forget(conv, entry);
+        self.search_refresh();
     }
 
     // Cards
@@ -465,6 +480,7 @@ impl Service {
             }
             drop(store);
             self.room_changed(room, &id, json!({ "text": text, "edited": true }), EDITED);
+            self.said_changed(&conv, &message_entry(&id));
             for bot in &told {
                 let at = &message.created_at;
                 self.noted(bot, since::What::Edited, &conv, &message_entry(&id), at);
@@ -484,6 +500,7 @@ impl Service {
         let read = was_read(message.state);
         let edited = store.edit(bot, &id, text, now)?;
         drop(store);
+        self.said_changed(&conv, &message_entry(&id));
         if read {
             let at = &edited.created_at;
             self.noted(bot, since::What::Edited, &conv, &message_entry(&id), at);
@@ -533,6 +550,7 @@ impl Service {
             store.unquote(room, |text| rooms::unquoted(text, USER, &at))?;
             drop(store);
             self.room_changed(room, &id, json!({ "deleted": true }), DELETED);
+            self.said_changed(&conv, &message_entry(&id));
             for bot in &told {
                 self.noted(bot, since::What::Deleted, &conv, &message_entry(&id), &at);
             }
@@ -550,6 +568,7 @@ impl Service {
         };
         let id = message.message_id.clone();
         let entry = message_entry(&id);
+        self.said_changed(&conv, &entry);
         let told = read.is_some_and(was_read);
         match told {
             true => self.noted(

@@ -124,6 +124,12 @@ impl Request {
                 | "task.stop"
                 | "soul.write"
                 | "memory.write"
+                | "know.save"
+                | "know.correct"
+                | "know.forget"
+                | "know.history"
+                | "know.list"
+                | "know.accept"
                 | "skill.write"
                 | "skill.delete"
                 | "change.approve"
@@ -222,6 +228,7 @@ fn open_when_free(
             awake: Some(keep_awake()),
             vault: crate::vault::Choice::Auto,
             reviewer: crate::review::installed(),
+            scribe: crate::summaries::installed(),
             ..Default::default()
         };
         match Service::open(home, core.clone(), options) {

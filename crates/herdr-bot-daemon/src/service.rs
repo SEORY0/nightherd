@@ -49,16 +49,20 @@ mod cloud;
 mod drafts;
 mod identity;
 mod knowledge;
+mod memory;
 mod overview;
 mod questions;
 mod review;
 mod rich;
 mod routines;
 mod safety;
+mod search;
 mod sessions;
 mod stops;
 mod subagents;
+mod summaries;
 mod terminals;
+mod upkeep;
 
 use channels::{Lines, Turned};
 use questions::Asking;
@@ -98,6 +102,9 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(60);
 /// How often it looks whether something works, and how long the machine then stays awake.
 const AWAKE_LOOK_MS: u64 = 15_000;
 const AWAKE_REST_MS: u64 = 90_000;
+/// How often the work that waits for a model is looked at: summaries,
+/// memory upkeep, and the vectors of the search.
+const BACKGROUND_LOOK_MS: u64 = 60_000;
 /// How long a message of the person to a bot at work waits for a delivery to
 /// that bot which is under way, before it is left to the daemon's next look.
 const STEER_WAIT: Duration = Duration::from_secs(8);
@@ -177,6 +184,14 @@ pub struct ServiceOptions {
     /// otherwise, so that nothing which opens a service by the way, such as a
     /// test, ever calls a model. The daemon that serves says which.
     pub reviewer: Arc<dyn crate::review::Reviewer>,
+    /// The model that writes summaries of conversations and looks back at
+    /// turns for what is worth remembering (see `summaries`). Nobody unless
+    /// said otherwise, so that nothing which opens a service by the way,
+    /// such as a test, ever calls a model. The daemon that serves says which.
+    pub scribe: Arc<dyn crate::summaries::Scribe>,
+    /// The model for the search by meaning, in place of the one in the
+    /// person's settings. Tests put a stand-in here.
+    pub embedder: Option<Arc<dyn crate::search::embed::Embedder>>,
 }
 
 pub type Harnesses = Box<
@@ -211,6 +226,8 @@ impl Default for ServiceOptions {
             terminal: TerminalTimes::default(),
             vault: crate::vault::Choice::Only(crate::vault::Backend::File),
             reviewer: Arc::new(crate::review::AskOnly),
+            scribe: Arc::new(crate::summaries::Nobody),
+            embedder: None,
         }
     }
 }
@@ -365,6 +382,19 @@ pub struct Service {
     audit: crate::audit::Audit,
     /// Where secrets are kept.
     vault: crate::vault::Vault,
+    /// The index over memory and the chats (see `search`).
+    search: crate::search::Search,
+    /// The conversations in which a background job found nothing to do, as
+    /// their files were then (see `Service::looked`).
+    looked: Mutex<HashMap<String, (u64, Option<std::time::SystemTime>)>>,
+    /// Whether the background work is under way, and when it was last begun.
+    background: AtomicBool,
+    background_looked_ms: AtomicU64,
+    /// How many times a fact was forgotten since the daemon started: what
+    /// memory upkeep looks at to see that nothing was while it read.
+    forgets: AtomicU64,
+    /// Held while `upkeep.json` is read, changed and written.
+    upkeep_marks: Mutex<()>,
 }
 
 impl Service {
@@ -425,6 +455,12 @@ impl Service {
             chat: chat::Chat::default(),
             shown: attachments::Shown::default(),
             rich: rich::Rich::default(),
+            search: crate::search::Search::new(home),
+            looked: Mutex::default(),
+            background: AtomicBool::new(false),
+            background_looked_ms: AtomicU64::new(0),
+            forgets: AtomicU64::new(0),
+            upkeep_marks: Mutex::default(),
         };
         // Deliveries of room messages that a crash kept from being queued.
         {
@@ -435,6 +471,7 @@ impl Service {
         }
         service.safety_recover();
         service.autonomy_recover();
+        service.memory_recover();
         service.sessions_recover();
         service.stops_recover();
         Ok(service)
@@ -519,9 +556,18 @@ impl Service {
             "context.show" => self.context_show(params),
             "soul.show" => self.page_show(params, Subject::Soul),
             "soul.write" => self.page_write(params, Subject::Soul),
-            "memory.show" => self.page_show(params, Subject::Memory),
-            "memory.write" => self.page_write(params, Subject::Memory),
+            "memory.show" => self.memory_show(params),
+            "memory.write" => self.memory_write(params),
             "memory.propose" => self.memory_propose(params),
+            "know.save" => self.know_save(params),
+            "know.correct" => self.know_correct(params),
+            "know.forget" => self.know_forget(params),
+            "know.history" => self.know_history(params),
+            "know.list" => self.know_list(params),
+            "know.accept" => self.know_accept(params),
+            "search" => self.search(params),
+            "embedder.status" => self.embedder_status(params),
+            "summary.list" => self.summary_list(params),
             "skill.list" => self.skill_list(params),
             "skill.show" => self.skill_show(params),
             "skill.write" => self.skill_write(params),
@@ -648,7 +694,7 @@ impl Service {
 
     /// Fields left out stay; null clears `primary` and `coding_agent`.
     fn settings_update(&self, params: Params) -> Reply {
-        params.only(&["keep_awake", "primary", "coding_agent", "coding_autonomy", "projects", "coding_packs", "coding_cloud", "caller"])?;
+        params.only(&["keep_awake", "primary", "coding_agent", "coding_autonomy", "projects", "coding_packs", "coding_cloud", "embedder", "summaries", "caller"])?;
         self.person_only(&params)?;
         let _store = self.store();
         let mut settings = Settings::load(&self.home)?;
@@ -677,6 +723,21 @@ impl Service {
         if let Some(packs) = params.optional::<Vec<String>>("coding_packs")? {
             library::check(&packs, &settings.coding.packs, true)?;
             settings.coding.packs = packs;
+        }
+        // The model for the search by meaning: on this machine, or none.
+        if params.has("embedder") {
+            let embedder = params.optional::<crate::search::embed::Config>("embedder")?;
+            if let Some(embedder) = &embedder {
+                embedder.validate()?;
+            }
+            // Vectors are made from the daemon's next look on, not a minute later.
+            if embedder.is_some() {
+                self.background_soon();
+            }
+            settings.embedder = embedder;
+        }
+        if let Some(on) = params.optional::<bool>("summaries")? {
+            settings.summaries_off = !on;
         }
         settings.coding.validate(self.home.root())?;
         settings.save(&self.home)?;
@@ -804,6 +865,7 @@ impl Service {
             bot["message_count"] = json!(store.message_count(&config.id));
             bot["last"] = json!(store.last_said(&config.id));
             bot["pending_changes"] = json!(store.changes.pending(&config.id));
+            bot["pending_facts"] = json!(self.pending_facts(&config.id));
             bot["open_choices"] = json!(store.open(&config.id).count());
             let proposed = store.routines.of(&config.id).filter(|r| r.state == RoutineState::Proposed);
             bot["proposed_routines"] = json!(proposed.count());
@@ -820,6 +882,7 @@ impl Service {
         bot["queue"] = json!(store.counts(Some(&id)));
         bot["message_count"] = json!(store.message_count(&id));
         bot["pending_changes"] = json!(store.changes.pending(&id));
+        bot["pending_facts"] = json!(self.pending_facts(&id));
         bot["open_choices"] = json!(store.open(&id).count());
         Ok(json!({ "bot": bot }))
     }
@@ -1016,10 +1079,17 @@ impl Service {
             self.bring_answer(&mut store, &question, Err("the bot was deleted".into()))?;
         }
         store.remove_bot(&id, self.now())?;
+        // What was summed up of its chat goes with the chat.
+        if let Err(e) = crate::summaries::forget_conv(&self.home, &crate::timeline::bot_conv(&id)) {
+            eprintln!("nightherd-botd: cannot remove the summaries of {id}: {e}");
+        }
         registry::empty_trash(&self.home, &id)?;
         replies::forget(&self.home, &id);
         context::forget(&self.home, &id);
         self.forget_terminal(&id);
+        drop(store);
+        // And what the search has of its chat and its notes.
+        self.search_refresh();
         Ok(json!({ "deleted": id, "killed_terminal": killed }))
     }
 
@@ -1299,7 +1369,6 @@ impl Service {
         let new = NewReply { id, text, failed, turn, by_routine: false, screen: false, shows: Default::default(), via };
         let (id, new) = store.reply(&bot, new, self.now())?;
         self.bring_answers(&mut store);
-        self.reflect(&mut store, &config)?;
         Ok(json!({ "bot": bot, "message_id": id, "duplicate": !new }))
     }
 
@@ -1551,6 +1620,12 @@ impl Service {
         store.channels.forget(&Reader::Room(id.clone()), self.now())?;
         store.rooms.delete(&id)?;
         store.timeline.remove(&crate::timeline::room_conv(&id))?;
+        drop(store);
+        // What was summed up of it, and what the search has of it.
+        if let Err(e) = crate::summaries::forget_conv(&self.home, &crate::timeline::room_conv(&id)) {
+            eprintln!("nightherd-botd: cannot remove the summaries of the room {id}: {e}");
+        }
+        self.search_refresh();
         Ok(json!({ "deleted": id }))
     }
 
@@ -1926,6 +2001,10 @@ impl Service {
         text += &self.attachments_typed(bot, &message);
         // And what happened to earlier messages since its last turn.
         text += &self.since_typed(bot, &message.message_id);
+        // And what is known that fits it.
+        if matches!(message.kind, Kind::Message | Kind::Room | Kind::Choice | Kind::Dm | Kind::Question) {
+            text += &self.relevant_typed(bot, &message.text);
+        }
         // What is too long to type is put into a file, and the file is named.
         let typed = match self.typed_for(&config, &terminal, &message, text, &mark(&message)) {
             Ok(typed) => typed,
@@ -1956,7 +2035,6 @@ impl Service {
                 } else if says_redirected {
                     self.steered(bot, &message.message_id, "redirected");
                 }
-                self.reflect(&mut self.store(), &config)?;
             }
             Err(CoreError::Failed(error)) => {
                 self.fail(&message, &error, 0)?;
@@ -2092,6 +2170,7 @@ impl Service {
             self.channels_all();
             self.answers_all();
             self.work_tend();
+            self.background_tend();
             let waiting = self.store().pending_bots();
             for bot in waiting {
                 if self.flushing.taken(&bot) {
@@ -2127,6 +2206,41 @@ impl Service {
         };
         for bot in ready {
             self.deliver_apart(bot);
+        }
+    }
+
+    /// Has the background work begin at the daemon's next look instead of
+    /// after the usual wait: the person set a model for the search by
+    /// meaning, or a round made vectors and more are missing. Only a mark,
+    /// so that whoever asks does not wait for the work.
+    pub(crate) fn background_soon(&self) {
+        self.background_looked_ms.store(0, Ordering::Relaxed);
+    }
+
+    /// The work that waits for a model, on a thread of its own and one at a
+    /// time: the vectors of the search, summaries of conversations, and
+    /// looking back at turns for what is worth remembering. No delivery
+    /// waits for any of it.
+    fn background_tend(self: &Arc<Self>) {
+        let now = self.now();
+        let last = self.background_looked_ms.load(Ordering::Relaxed);
+        if now < last.saturating_add(BACKGROUND_LOOK_MS) && last != 0 {
+            return;
+        }
+        if self.background.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.background_looked_ms.store(now.max(1), Ordering::Relaxed);
+        let service = Arc::clone(self);
+        let work = thread::Builder::new().name("nightherd-botd-background".into()).spawn(move || {
+            service.search_embed();
+            service.summaries_tend();
+            service.memory_upkeep();
+            service.background.store(false, Ordering::Relaxed);
+        });
+        if let Err(e) = work {
+            self.background.store(false, Ordering::Relaxed);
+            eprintln!("nightherd-botd: cannot start the background work: {e}");
         }
     }
 
@@ -2242,6 +2356,8 @@ fn apply_settings(config: &mut BotConfig, params: &Params) -> Result<(), Service
     }
     if let Some(updates) = params.optional("memory_updates")? {
         config.memory_updates = updates;
+        // Said now: a `review` from here on is meant (see `memory_recover`).
+        config.memory_settled = true;
     }
     if let Some(turns) = params.optional("reflect_every")? {
         config.reflect_every = turns;

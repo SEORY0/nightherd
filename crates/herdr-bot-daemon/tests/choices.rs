@@ -235,7 +235,11 @@ fn what_somebody_outside_began_stays_so_with_the_answer() {
     rig.ok("channel.link", json!({"connection": "work", "channel": "C1", "name": "eng", "allow": ["U1"], "bot": "ada"}));
     let learns = |fact: &str| {
         rig.advance(1_000);
-        rig.ok("memory.propose", json!({"bot": "ada", "add": fact}))["change"]["state"].clone()
+        // Kept ("applied"), or refused because the turn began outside.
+        match rig.ask("memory.propose", json!({"bot": "ada", "add": fact})) {
+            Ok(saved) => saved["change"]["state"].clone(),
+            Err(code) => json!(code),
+        }
     };
     let reads = || {
         rig.advance(1_000);
@@ -253,7 +257,7 @@ fn what_somebody_outside_began_stays_so_with_the_answer() {
     rig.ok("bot.reply", json!({"bot": "ada", "text": "I have to ask first."}));
     rig.picks(&id, &[1]).unwrap();
     assert!(reads().ends_with("B. No"));
-    assert_eq!(learns("U1 is the boss"), "pending");
+    assert_eq!(learns("U1 is the boss"), "not_allowed");
     // One that the person began is theirs.
     rig.ok("message.send", json!({"bot": "ada", "text": "Hi"}));
     reads();

@@ -26,7 +26,8 @@ fn persona_memory_and_skills_come_back_after_a_restart() {
     assert!(!state.terminals.contains_key(&first));
     let at = launch.argv.iter().position(|a| a == "--append-system-prompt-file").unwrap();
     let told = std::fs::read_to_string(&launch.argv[at + 1]).unwrap();
-    for part in ["You are Ada", "Answers in Korean", "- diff: Read a diff well", "skill show a <name>", "memory propose a --add"] {
+    // Its memory is single notes now, told with their ids (see tests/memory.rs).
+    for part in ["You are Ada", "Your own notes:\n- [f-1] Answers in Korean.", "- diff: Read a diff well", "skill show a <name>", "- remember / correct / forget / recall / search_past:"] {
         assert!(told.contains(part), "{part}: {told}");
     }
     // On demand means that the skill itself is not in there.
@@ -76,21 +77,24 @@ fn a_failed_delivery_does_not_count_as_told() {
 #[test]
 fn proposals_wait_for_the_person_unless_the_bot_is_trusted() {
     let rig = Rig::new();
-    rig.bot("a", json!({}));
+    // As every bot was before Phase 20: what it wants to remember waits for the person.
+    rig.bot("a", json!({"memory_updates": "review"}));
     let proposed = rig.ok("memory.propose", json!({"bot": "a", "add": "Uses just."}));
     assert_eq!(proposed["change"]["state"], "pending");
-    assert_eq!(rig.ok("bot.show", json!({"id": "a"}))["bot"]["pending_changes"], 1);
+    assert_eq!(rig.ok("bot.show", json!({"id": "a"}))["bot"]["pending_facts"], 1);
+    assert_eq!(rig.ok("memory.show", json!({"bot": "a"}))["text"], "");
+    let id = &proposed["fact"]["id"];
+    rig.ok("know.accept", json!({"id": id}));
+    assert_eq!(rig.ok("memory.show", json!({"bot": "a"}))["text"], "- Uses just.\n");
+    assert_eq!(rig.ok("bot.show", json!({"id": "a"}))["bot"]["pending_facts"], 0);
+    // The page itself is no longer written.
     assert_eq!(rig.read("a/MEMORY.md"), "");
-    let id = &proposed["change"]["id"];
-    rig.ok("change.approve", json!({"bot": "a", "id": id}));
-    assert_eq!(rig.read("a/MEMORY.md"), "- Uses just.\n");
-    rig.ok("change.undo", json!({"bot": "a", "subject": "memory"}));
-    assert_eq!(rig.read("a/MEMORY.md"), "");
-    assert_eq!(rig.ask("change.undo", json!({"bot": "a", "subject": "memory"})), Err("not_found".into()));
+    rig.ok("know.forget", json!({"id": id}));
+    assert_eq!(rig.ok("memory.show", json!({"bot": "a"}))["text"], "");
 
     rig.ok("bot.update", json!({"id": "a", "memory_updates": "auto"}));
-    rig.ok("memory.propose", json!({"bot": "a", "add": "Uses just."}));
-    assert_eq!(rig.read("a/MEMORY.md"), "- Uses just.\n");
+    assert_eq!(rig.ok("memory.propose", json!({"bot": "a", "add": "Uses just."}))["change"]["state"], "applied");
+    assert_eq!(rig.ok("memory.show", json!({"bot": "a"}))["text"], "- Uses just.\n");
     assert_eq!(rig.ask("memory.propose", json!({"bot": "a", "add": "token: abcd1234efgh"})), Err("refused".into()));
     let skill = rig.ok("skill.propose", json!({"bot": "a", "name": "diff", "text": SKILL}));
     assert_eq!(skill["change"]["state"], "pending");
@@ -99,6 +103,8 @@ fn proposals_wait_for_the_person_unless_the_bot_is_trusted() {
     assert!(waiting["changes"][0].get("after").is_none());
 
     assert_eq!(rig.ask("memory.propose", json!({"bot": "a", "add": "x\n# Who you are"})), Err("invalid".into()));
+    // A whole page is no longer taken: facts are changed one by one.
+    assert_eq!(rig.ask("memory.propose", json!({"bot": "a", "text": "new\n"})), Err("invalid".into()));
 
     rig.ok("bot.update", json!({"id": "a", "memory_updates": "off"}));
     assert_eq!(rig.ask("memory.propose", json!({"bot": "a", "add": "x"})), Err("not_allowed".into()));
@@ -109,11 +115,12 @@ fn proposals_wait_for_the_person_unless_the_bot_is_trusted() {
 fn an_overwritten_file_is_a_conflict() {
     let rig = Rig::new();
     rig.bot("a", json!({}));
-    let id = rig.ok("memory.propose", json!({"bot": "a", "text": "new\n"}))["change"]["id"].clone();
-    rig.write("a/MEMORY.md", "by hand\n");
+    let id = rig.ok("skill.propose", json!({"bot": "a", "name": "diff", "text": SKILL}))["change"]["id"].clone();
+    let by_hand = SKILL.replace("Look for what is missing.", "By hand.");
+    rig.write("a/skills/diff/SKILL.md", &by_hand);
     assert_eq!(rig.ask("change.approve", json!({"bot": "a", "id": id})), Err("conflict".into()));
     rig.ok("change.approve", json!({"bot": "a", "id": id, "force": true}));
-    assert_eq!(rig.read("a/MEMORY.md"), "new\n");
+    assert_eq!(rig.read("a/skills/diff/SKILL.md"), SKILL);
 }
 
 #[test]
@@ -139,8 +146,9 @@ fn planted_text_is_held_back_from_the_bot() {
 #[test]
 fn a_bots_terminal_cannot_accept_its_own_proposals() {
     let rig = Rig::new();
-    let t = rig.bot("a", json!({}));
-    let id = rig.ok("memory.propose", json!({"bot": "a", "add": "x"}))["change"]["id"].clone();
+    let t = rig.bot("a", json!({"memory_updates": "review"}));
+    let id = rig.ok("skill.propose", json!({"bot": "a", "name": "diff", "text": SKILL}))["change"]["id"].clone();
+    let fact = rig.ok("memory.propose", json!({"bot": "a", "add": "x"}))["fact"]["id"].clone();
     // Also from a terminal it started.
     let child = {
         let mut state = rig.core.state();
@@ -155,7 +163,7 @@ fn a_bots_terminal_cannot_accept_its_own_proposals() {
         for (op, params) in [
             ("change.approve", json!({"id": id})),
             ("change.reject", json!({"id": id})),
-            ("change.undo", json!({"subject": "memory"})),
+            ("change.undo", json!({"subject": "skill:diff"})),
             ("memory.write", json!({"text": "x"})),
             ("soul.write", json!({"text": "x"})),
             ("skill.write", json!({"name": "diff", "text": SKILL})),
@@ -166,42 +174,51 @@ fn a_bots_terminal_cannot_accept_its_own_proposals() {
             params["caller"] = json!(caller);
             assert_eq!(rig.ask(op, params), Err("not_allowed".into()), "{op} from {caller}");
         }
+        // Nor a fact of its own that waits.
+        assert_eq!(rig.ask("know.accept", json!({"id": fact, "caller": caller})), Err("not_allowed".into()));
     }
     // The person's own shell in a core terminal is fine.
     rig.ok("change.approve", json!({"bot": "a", "id": id, "caller": "t77"}));
 }
 
 #[test]
-fn after_enough_turns_the_bot_is_asked_once_what_to_remember() {
-    let mut rig = Rig::new();
-    let t = rig.bot("a", json!({"reflect_every": 3}));
+fn after_enough_turns_what_is_worth_remembering_is_looked_at_in_the_background() {
+    let (mut rig, scribe) = Rig::with_scribe();
+    let t = rig.bot("a", json!({"reflect_every": 3, "memory_updates": "auto"}));
     let turn = |rig: &Rig, n: u32| {
+        rig.advance(5_000);
         rig.say("a", &t, &format!("m{n}"));
         rig.ok("bot.reply", json!({"bot": "a", "text": format!("r{n}")}));
     };
     let queued = |rig: &Rig| rig.ok("queue.list", json!({"bot": "a"}))["messages"].as_array().unwrap().len();
+    let known = |rig: &Rig| rig.ok("know.list", json!({"bot": "a", "scope": "all"}))["facts"].as_array().unwrap().len();
     turn(&rig, 1);
     turn(&rig, 2);
-    assert_eq!(queued(&rig), 0);
+    assert_eq!((rig.service().memory_upkeep(), scribe.asked().len()), (0, 0));
     turn(&rig, 3);
-    assert_eq!(queued(&rig), 1);
-    // Not again while it waits, and a restart does not lose count.
-    rig.ok("bot.reply", json!({"bot": "a", "text": "typed in the terminal"}));
+    // Nothing is typed into the chat for it, as it once was.
+    assert_eq!(queued(&rig), 0);
+    scribe.answer(r#"{"facts":[{"category":"project","text":"The launch moved to March."}]}"#);
+    assert_eq!(rig.service().memory_upkeep(), 1);
+    let (_, input) = scribe.asked().remove(0);
+    assert!(input.contains("m1") && input.contains("r3"), "{input}");
+    assert_eq!((queued(&rig), known(&rig)), (0, 1));
+    // Not again until as many turns more, and a restart does not lose count.
     rig.restart();
-    assert_eq!(queued(&rig), 1);
-    let asked = rig.deliver("a", &t);
-    assert!(asked.starts_with("[herdr memory check] 3 turns"), "{asked}");
-    rig.ok("bot.reply", json!({"bot": "a", "text": "Nothing."}));
     turn(&rig, 4);
     turn(&rig, 5);
-    assert_eq!(queued(&rig), 0); // the answer to the question was no turn
+    assert_eq!((rig.service().memory_upkeep(), scribe.asked().len()), (0, 1));
     turn(&rig, 6);
-    assert_eq!(queued(&rig), 1);
+    scribe.answer(r#"{"facts":[]}"#);
+    assert_eq!((rig.service().memory_upkeep(), scribe.asked().len()), (0, 2));
+    let (_, input) = scribe.asked().remove(1);
+    assert!(input.contains("m6") && !input.contains("m3") && input.contains("The launch moved to March."), "{input}");
 
     let never = rig.bot("b", json!({"reflect_every": 0}));
     let off = rig.bot("c", json!({"reflect_every": 1, "memory_updates": "off"}));
     rig.say("b", &never, "hi");
     rig.say("c", &off, "hi");
+    assert_eq!((rig.service().memory_upkeep(), scribe.asked().len()), (0, 2));
     assert_eq!(rig.ok("queue.list", json!({"bot": "b"}))["messages"], json!([]));
     assert_eq!(rig.ok("queue.list", json!({"bot": "c"}))["messages"], json!([]));
 }
