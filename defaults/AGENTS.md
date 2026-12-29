@@ -1226,6 +1226,10 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   Skills come with the app in packs (`everyday`, `grok-build`, `pstack`; `nightherd-botd library list`): the person
   switches them on for a bot in the Library beside its chat (`bot update <bot> --packs`), and for coding work with
   `settings set coding-packs`. A message to a bot that begins with `/<skill>` has it use that one.
+  `nightherd-botd harness list` has the agent programs the bots' daemon knows and how far each was tried.
+  The person can add one as `.shared/harnesses/<id>.json` in the bots' home, such as
+  `{"name": "Mine", "argv": ["mine"], "structured": {"protocol": "acp", "argv": ["mine", "acp"]}}`.
+  Bots do not run on these yet: `bot create --harness` takes what `nightherd-botd --help` says.
   What a bot asks with answers to pick from is a card in its chat (`nightherd-botd choice list` has those that
   wait). Answering is the person's: leave it to them.
   A bot is drawn as a shape in a color whose eyes show what it is at. Clicking the picture beside its chat changes

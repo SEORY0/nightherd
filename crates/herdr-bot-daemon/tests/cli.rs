@@ -120,6 +120,27 @@ fn tools(home: &Path, bot: &str, calls: &[(&str, Value)]) -> Vec<(String, bool)>
 }
 
 #[test]
+fn harnesses_from_the_command_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let added = home.join(".shared").join("harnesses");
+    std::fs::create_dir_all(&added).unwrap();
+    std::fs::write(added.join("mine.json"), r#"{"name":"Mine","argv":["mine"]}"#).unwrap();
+    std::fs::write(added.join("bad.json"), "{}").unwrap();
+    let list = text(home, &["harness", "list"]);
+    for line in ["claude\tClaude Code\tclaude-stream-json\tlive\n", "amp\tAmp\tterminal\tunverified\n", "\nmine\tMine\tterminal\tunverified\n", "\nbad\tcannot be used: "] {
+        assert!(list.contains(line), "{line:?} in {list}");
+    }
+    let body = json(home, &["harness", "list"]);
+    assert_eq!(body["harnesses"][0]["capabilities"]["steer"], "native");
+    assert_eq!(body["harnesses"].as_array().unwrap().last().unwrap()["capabilities"], Value::Null);
+    assert_eq!(body["problems"][0]["id"], "bad");
+    for wrong in [&["harness"][..], &["harness", "list", "claude"], &["harness", "eat"]] {
+        assert_eq!(run(home, wrong).status.code(), Some(2), "{wrong:?}");
+    }
+}
+
+#[test]
 fn the_library_from_the_command_line_and_over_mcp() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();

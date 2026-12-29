@@ -18,6 +18,7 @@ use herdr_bot_daemon::{BotHome, Request, Response, Service, VERSION, autostart, 
 mod background;
 mod choices;
 mod knowledge;
+mod harness;
 mod library;
 mod mcp;
 mod channels;
@@ -335,7 +336,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
     if ["help", "--help", "-h"].contains(&command.as_str())
         || args.iter().take_while(|a| *a != "--").any(asks_help)
     {
-        out(&HELP.replace("%MORE%", &format!("{}\n{}\n{}\n{}\n{}\n{}\n{}\n", choices::HELP, knowledge::HELP, library::HELP, tasks::HELP, routines::HELP, channels::HELP, background::HELP)));
+        out(&HELP.replace("%MORE%", &format!("{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n", choices::HELP, knowledge::HELP, library::HELP, harness::HELP, tasks::HELP, routines::HELP, channels::HELP, background::HELP)));
         return Ok(());
     }
     if ["version", "--version", "-V"].contains(&command.as_str()) {
@@ -358,7 +359,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
         json,
         direct: Cell::new(false),
     };
-    let group = ["bot", "choice", "queue", "room", "core", "soul", "memory", "skill", "change", "library", "task", "routine", "channel", "settings", "autostart"].contains(&command.as_str());
+    let group = ["bot", "choice", "queue", "room", "core", "soul", "memory", "skill", "change", "library", "harness", "task", "routine", "channel", "settings", "autostart"].contains(&command.as_str());
     let action = if group && !args.is_empty() { args.remove(0) } else { String::new() };
     let context = &mut context;
     match (command.as_str(), action.as_str()) {
@@ -393,6 +394,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
         ("room", "send") => room_send(context, args),
         ("room", "history") => room_history(context, args),
         ("soul" | "memory" | "skill" | "change", _) => knowledge::run(context, &command, &action, args),
+        ("harness", _) => harness::run(context, &action, args),
         ("library", _) => library::run(context, &action, args),
         ("task", _) => tasks::run(context, &action, args),
         ("routine", _) => routines::run(context, &action, args),

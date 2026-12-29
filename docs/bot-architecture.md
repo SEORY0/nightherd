@@ -51,6 +51,8 @@ $HERDR_BOT_HOME/
   <id>/
     bot.json            settings (the truth about which bots exist)
     SOUL.md  MEMORY.md  skills/
+  .shared/              what all bots have in common; no bot id begins with a dot
+    harnesses/<id>.json agent programs that the person added (Phase 16)
   .state/               the daemon's own; the dot keeps it apart from bot ids
     lock                held by the one process that owns the store
     messages/<id>.jsonl one bot's transcript and queue
@@ -1298,6 +1300,84 @@ A question has 2 to 6 answers to pick from, and a bot at most 8 open questions; 
 - A question that is still open is told once more after the daemon was started again.
 - The real `claude` (2.1.357) and `codex` (0.179.0) were tried with a stand-in for their model. When a real model chooses to ask was not.
 
+## Phase 16: harnesses
+
+A bot runs on an agent program, its harness. In a terminal the daemon can only type into it and look at the screen. Many of these programs also have a protocol: they say what they do while
+they do it, ask for approvals in a way that can be answered from elsewhere, and can be stopped for certain. `src/harness/` has the parts for that.
+
+**So far these are parts only.** The registry, the adapters and `harness list` are there. The delivery of messages does not use them yet, so bots run in terminals as before.
+
+### The registry
+
+`src/harness/registry.rs` has every program of `defaults/programs.json` that can be started, with its command in a terminal, its protocol if it has one, and how far that was tried:
+
+| Level | Meaning | Which |
+| --- | --- | --- |
+| `live` | real turns with a real account | `claude` (2.1.355) |
+| `protocol-only` | the real program, without an account | `codex` (0.180.0) and `opencode` (1.19.6) with a stand-in for their model; `gemini` (0.74.1) only up to its first turn, which fails without a key |
+| `simulated` | only a stand-in for the program | `grok` |
+| `unverified` | only its command is known | the others |
+
+What the person adds is in `.shared/harnesses/<id>.json`. The file's name is the id, and one that comes with the app cannot be replaced.
+
+```json
+{
+  "name": "Mine",
+  "argv": ["mine"],
+  "structured": { "protocol": "acp", "argv": ["mine", "acp"], "sign_in": ["cached_token"] },
+  "terminal": { "stop_keys": ["esc"], "resume_args": ["--resume", "{session}"], "ready": "^> " }
+}
+```
+
+- Only `argv` is needed. `protocol` is `acp`, `claude-stream-json` or `codex-app-server`. `sign_in` has ACP's ways to sign in that need nobody, the first choice first.
+- `terminal` can also have `mcp_config_option`, `steer_while_working`, `approval_keys` (`allow` and `deny`) and `reply_hook` (`claude` or `codex`).
+- An added harness is always `unverified`. A file that cannot be used is listed under `problems` and hides no other.
+
+### Sessions
+
+An adapter opens a `Session`: a conversation with a harness in a process of its own. What happens arrives as `HarnessEvent`s, the same for all. Each turn that starts also ends, once.
+
+| | `claude.rs` | `codex.rs` | `acp.rs` |
+| --- | --- | --- | --- |
+| Runs | `claude -p` with `stream-json` both ways | `codex app-server` | `<agent> acp` or the like |
+| System prompt | `--append-system-prompt-file` | `developerInstructions` | in front of the first message |
+| Tools | `--mcp-config`, a private file | `config` of the thread | `mcpServers` of the session |
+| Approvals | `--permission-prompt-tool stdio` | requests of the server | `session/request_permission` |
+| A message while it works | taken in after the tool in use | `turn/steer` | stops the turn and begins one |
+| Stop | `interrupt`, and `stop_task` for the background | `turn/interrupt` | `session/cancel` |
+| Go on later | `--resume` | `thread/resume` | `session/resume`, else `session/load` |
+
+- `interrupt` returns only once the work has stopped. What does not stop in time is ended with all it started, and the session can be resumed.
+- An approval is for the one request. It is never given for a session, also where the harness offers that.
+- `autonomy` means the same as in a terminal (Phase 8). An ACP agent asks less only if it has a mode for that. A mode that approves everything is never chosen.
+- `claude -p` does not ask whether a folder is trusted, so it runs with the person's own settings (`--setting-sources user`) and only the MCP servers it is given (`--strict-mcp-config`). Settings,
+  hooks and servers of a project do not apply.
+- What a harness asks of the daemon that nobody here knows is refused, so that it does not wait forever.
+
+A harness never outlives the daemon. On Unix it has a process group, and a small shell beside it ends that group and what was started outside of it if the daemon is killed. On Windows it is a job object.
+
+### Trying them
+
+`tests/harness.rs` puts all three through the same checks, against stand-ins for the programs. The same with an installed one, which may cost something:
+
+```sh
+TRY_HARNESS=claude TRY_MODEL=haiku cargo test -p herdr-bot-daemon --test harness -- --ignored --nocapture
+```
+
+### IPC and command line
+
+| Command | Op | Parameters | Answer |
+| --- | --- | --- | --- |
+| `harness list` | `harness.list` | | `harnesses`: `id`, `name`, `argv`, `structured`, `verified`, `terminal`, `built_in`, and `capabilities` at best; `problems` |
+
+### Limits
+
+- Only Linux was tried. For Windows it is compiled, and for macOS not even that.
+- claude looks at a message between tools. While it only writes, the message waits until the answer is finished and then begins a turn. To redirect it at once, interrupt first.
+- If a harness ends by itself, something it had started in a process group of its own can stay. When the daemon ends it, that is found and ended too, unless its parent had ended before.
+- What codex runs in the background after a turn cannot be seen or stopped alone: that is only in its experimental protocol. Closing the session ends it.
+- An ACP agent that cannot allow something just once cannot be allowed it here.
+
 ## Roadmap
 
 | Phase | Goal |
@@ -1318,6 +1398,7 @@ A question has 2 to 6 answers to pick from, and a bot at most 8 open questions; 
 | **13** | A calm look: talking to bots has a view of its own, and all of it is made of the same few shapes. |
 | **14** | Coding work in cloud sessions of Claude Code, which go on while the machine is off. |
 | **15** | Questions with answers to pick from: a card in the chat instead of a dialog in a terminal, and the answer as a message. |
+| **16** | Harnesses: one way to run Claude Code, Codex and ACP agents without a terminal. So far the registry and the adapters; bots still run in terminals. |
 
 `nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.

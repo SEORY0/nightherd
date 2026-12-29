@@ -21,6 +21,7 @@ use crate::channels::store::Reader;
 use crate::config::{Autonomy, BotConfig, CODING_AGENTS, CONFIG_VERSION, RESERVED_LABELS};
 use crate::context;
 use crate::core::{BOT_LABEL, CoreClient, CoreError, Launch, SEEN_LABEL, Status, TASK_LABEL, Terminal, is_bare_shell};
+use crate::harness;
 use crate::ipc::{Endpoint, Request, Response};
 use crate::library;
 use crate::paths::BotHome;
@@ -379,6 +380,7 @@ impl Service {
             "skill.write" => self.skill_write(params),
             "skill.propose" => self.skill_propose(params),
             "skill.delete" => self.skill_delete(params),
+            "harness.list" => self.harness_list(params),
             "library.list" => self.library_list(params),
             "library.show" => self.library_show(params),
             "change.list" => self.change_list(params),
@@ -569,6 +571,21 @@ impl Service {
         store.finish_deletion(&config.id, self.now())?;
         let config = registry::create(&self.home, config, self.now())?;
         Ok(json!({ "bot": self.bot_json(&config)? }))
+    }
+
+    /// Each with what its adapter can do at best, if it has one.
+    fn harness_list(&self, params: Params) -> Reply {
+        params.only(&[])?;
+        let (known, problems) = harness::registry::list(&self.home)?;
+        let harnesses: Vec<_> = known
+            .iter()
+            .map(|known| {
+                let mut harness = json!(known);
+                harness["capabilities"] = json!(known.adapter().map(|adapter| adapter.capabilities()));
+                harness
+            })
+            .collect();
+        Ok(json!({ "harnesses": harnesses, "problems": problems }))
     }
 
     fn bot_list(&self) -> Reply {

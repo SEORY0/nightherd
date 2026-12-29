@@ -597,7 +597,7 @@ impl Store {
 
     /// Whether a message may come from somebody outside (see `channels`), also
     /// through other bots and jobs.
-    fn from_outside(&self, message: &Message) -> bool {
+    fn is_from_outside(&self, message: &Message) -> bool {
         match message.kind {
             Kind::Channel => true,
             Kind::Room => message.client_id.as_ref().is_some_and(|key| self.rooms.from_outside(key)),
@@ -608,14 +608,14 @@ impl Store {
 
     /// Whether what the bot does now may.
     pub fn outside(&self, bot: &str) -> bool {
-        self.began(bot).is_some_and(|message| self.from_outside(message))
+        self.began(bot).is_some_and(|message| self.is_from_outside(message))
     }
 
     /// Whether anything did since the bot last looked back at its turns.
     pub fn outside_lately(&self, bot: &str) -> bool {
         let Some(log) = self.logs.get(bot) else { return false };
         let last = log.typed().filter(|m| m.kind == Kind::Reflection).map(|m| &m.updated_at).max();
-        log.typed().any(|m| Some(&m.updated_at) > last && self.from_outside(m))
+        log.typed().any(|m| Some(&m.updated_at) > last && self.is_from_outside(m))
     }
 
     /// What leads to the bot's present turn, as far as the daemon began it.
@@ -626,7 +626,7 @@ impl Store {
             Kind::Task => self.tasks.find(&began.from).map_or(0, |task| task.chain + 1),
             _ => began.trail.map_or(0, |trail| trail.chain),
         };
-        Trail { chain, outside: self.from_outside(began) }
+        Trail { chain, outside: self.is_from_outside(began) }
     }
 
     /// Questions between bots that the asking one was told nothing of yet.
