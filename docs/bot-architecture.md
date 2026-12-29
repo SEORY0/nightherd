@@ -2752,7 +2752,7 @@ One line of JSON each; a file is written whole and in one step.
 
 | Field | Meaning |
 | --- | --- |
-| `id` | `f-<n>`, from `.state/memory/next`. A number is never given twice, also after a fact was forgotten |
+| `id` | `f-<n>`, from `.state/memory/next`. A number is never given twice, also after a fact was forgotten. If the count is lost it is made anew from the ids there are, and before a forgetting, so that the forgotten id still counts |
 | `scope` | `shared` or `bot:<id>` |
 | `category`, `text` | as above; a text has at most 1,200 bytes |
 | `subject`, `kind` | optional: what or who it is about (`minji`, `launch`), and what kind of thing that is (`person`) |
@@ -2827,7 +2827,7 @@ its words. The same goes for what the person saves by hand and for lines of an o
 | `know.accept` | `id` | `fact`, `replaced` |
 
 `memory.show` still answers with a page for those who ask for one: the bot's notes, a line each, and `facts`.
-`memory.write` (the person's) adds the lines that are new and forgets those that are gone. `memory.propose` takes
+`memory.write` (the person's) adds the lines that are new and forgets those that are gone. A line that differs from a note only in spacing or case is that note with the new wording (`changed` beside `added` and `removed`). `memory.propose` takes
 `add` as a note of the bot's, and answers with `fact` and a `change` shaped as before; a whole new page (`text`) is
 `invalid`. `bot.show` and `bot.list` have `pending_facts`, and `overview` has facts that wait (`waiting`) and those
 bots saved (`activity`) as items of kind `fact`.
@@ -2878,7 +2878,8 @@ The first time a bot's context is put together, each line of a `MEMORY.md` that 
 that bot (source `file`). Lines that memory does not keep (a secret, contact details) are left out, and those the
 guard has findings for wait for the person. The page is kept as it was in `MEMORY.md.bak` beside it, then emptied,
 with a change on record from `[nightherd]` that says how many lines went where. Done once: a page that somebody
-writes later is taken in the same way and added to the backup.
+writes later is taken in the same way and added to the backup. Forgetting a note first finishes a move that was
+cut short before the page was emptied, so that the page does not bring the note back.
 
 ### Tests
 
@@ -3042,10 +3043,11 @@ known already, and answers with at most five facts.
   nothing with a secret or a contact detail, what reads like an instruction waits for the person, and with
   `memory_updates: review` all of it does. It corrects and forgets nothing.
 - `reflect_every: 0` or `memory_updates: off` turns it off for a bot.
-- What changes while the scribe reads is not saved. Each fact is written with the store held, after a look that
-  nothing was forgotten since the look began (a count of forgettings) and that every message the scribe was shown is
-  still there with the same text; otherwise the facts of that look are dropped, and the chat is looked at again from
-  what is left.
+- What changes while the scribe reads is not saved. The facts of one look are written in one go with the store
+  held, after a look that nothing was forgotten since the look began (a count of forgettings) and that every message
+  the scribe was shown is still there with the same text; otherwise none of them is saved, and the chat is looked at
+  again from what is left. A forgetting, a deletion and an edit hold the store too, so none of them falls between two
+  facts of one look.
 - Forgetting a fact moves the mark in `upkeep.json` past what was said so far: in the bot's chat for one of its
   notes, in every bot's chat for a shared fact. So a later look does not bring the fact back from what was said
   before. Only how far is kept, never a word of the fact; what else was said in those turns is not looked at either.
@@ -3068,6 +3070,7 @@ Two additions to "Who may write what" of the first part:
 - **A turn that read from outside.** If the daemon saw the bot use a tool that reads from outside in the turn
   (`WebFetch`, `WebSearch`, an MCP server that is not the daemon's own, which is `mcp__herdr__…` and no other name with `herdr` in it, a shell command with `curl`, `wget` or a URL), a
   rule saved in that turn waits for the person (finding `read_outside_in_this_turn`), also when they began the turn.
+  A correction cannot wait, so in such a turn a bot's `know.correct` of a rule, or of a fact into a rule, is refused.
   The daemon sees the tools of sessions (Phase 16); what a bot in a terminal does there it does not see.
 - **A mixed turn.** A turn that took in more messages after the one that began it is the person's own, for rules,
   `correct` and `forget`, only if everything it took in is the person's, and begun outside if any of it was.

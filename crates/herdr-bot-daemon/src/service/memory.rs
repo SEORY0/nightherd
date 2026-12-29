@@ -43,10 +43,6 @@ use crate::time;
 use crate::timeline::{bot_conv, message_entry, room_conv};
 
 const DEFAULT_FACTS: usize = 100;
-/// The code of the error for a fact that was not saved because what it was
-/// read from changed meanwhile.
-pub(super) const STALE: &str = "stale";
-
 /// Who asks for something of memory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Actor {
@@ -321,13 +317,14 @@ impl Service {
 
     /// Before a bot corrects or forgets: only at the person's word, which is
     /// a turn they began, and not while each of its changes waits for them.
+    /// Returns that turn.
     fn at_the_persons_word(
         &self,
         store: &Store,
         bot: &str,
         doing: &str,
         mixed: Option<String>,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<Turn, ServiceError> {
         let config = self.memory_writer(bot)?;
         let turn = self.turn_at(store, bot, mixed);
         let why = if turn.outside {
@@ -343,7 +340,7 @@ impl Service {
                 "the person looks at each change to this bot's memory themselves: nothing was {doing}. Tell them what you would change"
             )
         } else {
-            return Ok(());
+            return Ok(turn);
         };
         self.audited(
             &format!("bot:{bot}"),
@@ -465,20 +462,23 @@ impl Service {
 
     /// Saves one fact for `actor`, by what `actor` may save.
     fn remember(&self, actor: &Actor, wanted: Wanted) -> Result<Saved, ServiceError> {
-        self.remember_in(actor, wanted, None, None)
+        let mixed = self.mixed_first(actor);
+        let mut store = self.store();
+        self.remember_held(&mut store, actor, wanted, None, mixed)
     }
 
-    /// The same, in `turn` instead of the one the bot is at: for what the
-    /// daemon saves for a bot outside its turns (see `upkeep`). `still` is
-    /// asked with the store held, just before the fact is written: if it
-    /// says no, what the fact was read from is no longer so, and nothing is
-    /// saved (`stale`).
-    pub(super) fn remember_in(
+    /// The same with the store held by the caller, and in `turn` instead of
+    /// the one the bot is at: for what the daemon saves for a bot outside
+    /// its turns (see `upkeep`), which checks what it read and saves all of
+    /// one look without letting the store go in between. `mixed` is what
+    /// [`Service::mixed_first`] said, asked before the store was held.
+    pub(super) fn remember_held(
         &self,
+        store: &mut Store,
         actor: &Actor,
         wanted: Wanted,
         turn: Option<Turn>,
-        still: Option<&dyn Fn() -> bool>,
+        mixed: Option<String>,
     ) -> Result<Saved, ServiceError> {
         let scope = match (wanted.category, &wanted.notes_of) {
             (Category::Bot, Some(bot)) => Scope::Bot(bot.clone()),
@@ -501,10 +501,8 @@ impl Service {
             origin,
         ];
         let findings = memory::guarded(&parts.into_iter().flatten().collect::<Vec<_>>())?;
-        let mixed = self.mixed_first(actor);
-        let mut store = self.store();
         if let Scope::Bot(bot) = &scope {
-            self.memory_moved_or_said(&mut store, bot);
+            self.memory_moved_or_said(store, bot);
         }
         let refuse = |why: String| {
             let bot = actor.bot();
@@ -529,7 +527,7 @@ impl Service {
                 let config = self.memory_writer(bot)?;
                 let turn = match turn {
                     Some(turn) => turn,
-                    None => self.turn_at(&store, bot, mixed),
+                    None => self.turn_at(store, bot, mixed),
                 };
                 if turn.outside {
                     return refuse(
@@ -596,11 +594,7 @@ impl Service {
             findings,
             replaces: wanted.replaces,
         };
-        if still.is_some_and(|still| !still()) {
-            return Err(ServiceError::new(STALE, "what this was read from has changed since"));
-        }
         let saved = memory::add(&self.home, new, self.now())?;
-        drop(store);
         if !saved.known {
             let fact = &saved.fact;
             let waits = if fact.pending {
@@ -707,7 +701,7 @@ impl Service {
             if !visible(&fact, bot) {
                 return Err(no_fact(&id));
             }
-            self.at_the_persons_word(&store, bot, "corrected", mixed)?;
+            let turn = self.at_the_persons_word(&store, bot, "corrected", mixed)?;
             let refuse = |why: &str| {
                 self.audited(
                     &actor.word(),
@@ -727,6 +721,16 @@ impl Service {
                 && correction.category == Some(Category::Rule)
             {
                 return refuse("what came from an outside source does not become a rule");
+            }
+            // As when a rule is saved (see `remember_held`): in a turn in
+            // which it read from outside it may have the rule from there. A
+            // correction cannot wait for the person, so it is theirs to make.
+            let rule = fact.category == Category::Rule
+                || correction.category == Some(Category::Rule);
+            if rule && self.read_outside(bot, &turn) {
+                return refuse(
+                    "you read from outside in this turn, and a standing rule is not made or changed in such a turn.                      Tell the person what you would change; they can do it themselves",
+                );
             }
         }
         let fact = memory::correct(&self.home, &id, correction, self.now())?;
@@ -764,6 +768,12 @@ impl Service {
                 return Err(no_fact(id));
             }
             self.at_the_persons_word(&store, bot, "forgotten", mixed)?;
+        }
+        // A page that was not moved into the notes to the end (the daemon
+        // was stopped before it was emptied) is moved first: left as it is,
+        // the next move would save the forgotten note again from it.
+        if let Scope::Bot(bot) = &fact.scope {
+            self.memory_moved(&mut store, bot)?;
         }
         let gone = memory::forget(&self.home, id)?;
         // Upkeep does not find it again in what was said so far: the mark
@@ -1043,10 +1053,33 @@ impl Service {
             memory::list(&self.home, std::slice::from_ref(&scope))?
         };
         let before: Vec<Fact> = before.into_iter().filter(Fact::current).collect();
-        let (mut added, mut removed) = (0, 0);
+        // A line that differs from a note only in how it is spaced or cased
+        // is that note, as it is when a fact is saved (see `memory::add`):
+        // the note is neither new nor gone, and takes the line's wording.
+        let line_of = |fact: &Fact| {
+            let exact = wanted.iter().find(|note| **note == fact.text);
+            exact.or_else(|| wanted.iter().find(|note| memory::same_words(note, &fact.text)))
+        };
+        let (mut added, mut removed, mut changed) = (0, 0, 0);
+        for (fact, note) in before.iter().filter_map(|fact| Some((fact, line_of(fact)?))) {
+            if *note == fact.text {
+                continue;
+            }
+            let correction = Correction { text: Some(note.clone()), ..Correction::default() };
+            {
+                let _store = self.store();
+                memory::correct(&self.home, &fact.id, correction, self.now())?;
+            }
+            let summary = format!("corrected {} ({}, {})", fact.id, fact.category.word(), fact.scope);
+            self.audited(audit::PERSON, None, "memory", summary, "changed");
+            changed += 1;
+        }
+        if changed > 0 {
+            self.search_refresh();
+        }
         for note in wanted
             .iter()
-            .filter(|note| !before.iter().any(|fact| fact.text == **note))
+            .filter(|note| !before.iter().any(|fact| memory::same_words(&fact.text, note)))
         {
             let wanted = Wanted {
                 category: Category::Bot,
@@ -1060,12 +1093,12 @@ impl Service {
             };
             added += usize::from(!self.remember(&Actor::Person, wanted)?.known);
         }
-        for fact in before.iter().filter(|fact| !wanted.contains(&fact.text)) {
+        for fact in before.iter().filter(|fact| line_of(fact).is_none()) {
             let gone = self.forgotten(&Actor::Person, &fact.id)?;
             self.tell_forgotten(&Actor::Person, &gone);
             removed += 1;
         }
-        if added + removed == 0 {
+        if added + removed + changed == 0 {
             return Err(invalid("that changes nothing"));
         }
         let mut shown = self.memory_show(Params::own(
@@ -1081,6 +1114,7 @@ impl Service {
         });
         shown["added"] = json!(added);
         shown["removed"] = json!(removed);
+        shown["changed"] = json!(changed);
         Ok(shown)
     }
 

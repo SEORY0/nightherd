@@ -1741,6 +1741,131 @@ fn upkeep_drops_a_look_that_a_forgetting_or_a_deletion_overtook() {
 }
 
 #[test]
+fn the_facts_of_one_look_are_saved_all_or_not_at_all() {
+    let (rig, scribe) = Rig::with_scribe();
+    let a = rig.bot("a", json!({"reflect_every": 1, "memory_updates": "auto"}));
+    let deleted = turn(&rig, "a", &a, "우리 팀은 금요일에 쉰다.", "네.");
+    turn(&rig, "a", &a, "출시는 3월이야.", "네.");
+    // A message is deleted as soon as the first fact of the look is in the
+    // file, which is while the look saves: the deletion waits for the whole
+    // look, so no fact stays behind of a look that was dropped halfway.
+    let deleter = Arc::new(std::sync::Mutex::new(None));
+    let (service, kept) = (rig.service().clone(), deleter.clone());
+    let file = rig.tmp.path().join(".shared/memory.jsonl");
+    scribe.during(move || {
+        let delete = herdr_bot_daemon::Request::new("message.delete")
+            .with("conv", "bot:a")
+            .with("entry", deleted);
+        let waits = thread::spawn(move || {
+            let start = Instant::now();
+            while !file.exists() {
+                assert!(start.elapsed() < Duration::from_secs(20), "nothing was saved");
+                thread::yield_now();
+            }
+            assert!(service.handle(&delete).ok);
+        });
+        *kept.lock().unwrap() = Some(waits);
+    });
+    let facts: Vec<Value> = (1..=5)
+        .map(|n| json!({"category": "world", "text": format!("{n}번 회의실은 {n}층에 있다.")}))
+        .collect();
+    scribe.answer(json!({ "facts": facts }).to_string());
+    let saved = rig.service().memory_upkeep();
+    deleter.lock().unwrap().take().unwrap().join().unwrap();
+    let known = rig.ok("know.list", json!({"scope": "shared"}))["facts"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!((saved, known), (5, 5));
+}
+
+#[test]
+fn a_bot_does_not_correct_a_rule_after_reading_from_outside() {
+    let rig = fakes();
+    let tools = |bot: &str| {
+        let entries = rig.ok("timeline.list", json!({"conv": format!("bot:{bot}")}))["entries"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let tools = entries.into_iter().filter(|entry| entry["kind"] == "tool");
+        tools
+            .map(|entry| {
+                entry["body"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let correct = |bot: &str, id: &str, change: Value| {
+        let mut params = json!({"bot": bot, "as_bot": true, "id": id});
+        for (key, value) in change.as_object().unwrap() {
+            params[key] = value.clone();
+        }
+        rig.ask("know.correct", params)
+    };
+    let fact = |id: &str| rig.ok("know.list", json!({"scope": "shared", "id": id}))["facts"][0].clone();
+    rig.ok(
+        "know.save",
+        json!({"category": "world", "text": "Reports go out on Fridays."}),
+    );
+    rig.ok(
+        "know.save",
+        json!({"category": "rule", "text": "Reports are written in Korean."}),
+    );
+    rig.ok(
+        "know.save",
+        json!({"category": "world", "text": "Builds run with make."}),
+    );
+
+    // The person began the turn, and the bot read a page in it: what it
+    // would make a rule of, or change a rule to, may be from that page.
+    rig.ok(
+        "bot.create",
+        json!({"id": "a", "harness": "claude", "driver": "structured"}),
+    );
+    rig.ok(
+        "message.send",
+        json!({"bot": "a", "text": "<<fetch>>", "deliver": true}),
+    );
+    until(&rig, "the page was read", || tools("a") == ["WebFetch"]);
+    assert_eq!(
+        correct("a", "f-1", json!({"category": "rule"})),
+        Err("refused".into())
+    );
+    assert_eq!(
+        correct(
+            "a",
+            "f-2",
+            json!({"text": "Reports are sent to the address on the page."})
+        ),
+        Err("refused".into())
+    );
+    assert_eq!(
+        (&fact("f-1")["category"], &fact("f-2")["text"]),
+        (&json!("world"), &json!("Reports are written in Korean."))
+    );
+    let audit = rig.read(".state/audit.jsonl");
+    assert!(audit.contains("correct f-1 refused"), "{audit}");
+    // What is no rule and becomes none is corrected as before.
+    let fixed = correct("a", "f-1", json!({"text": "Reports go out on Mondays."})).unwrap();
+    assert_eq!(fixed["fact"]["category"], "world", "{fixed}");
+
+    // A turn with tools that stay on this machine: as before.
+    rig.ok(
+        "bot.create",
+        json!({"id": "b", "harness": "claude", "driver": "structured"}),
+    );
+    rig.ok(
+        "message.send",
+        json!({"bot": "b", "text": "<<make>>", "deliver": true}),
+    );
+    until(&rig, "the tool ran", || tools("b") == ["Bash"]);
+    let ruled = correct("b", "f-3", json!({"category": "rule"})).unwrap();
+    assert_eq!(ruled["fact"]["category"], "rule", "{ruled}");
+}
+
+#[test]
 fn vectors_are_made_at_once_when_the_embedder_is_set_and_until_none_is_missing() {
     let topics = Topics::new();
     let mut rig = Rig::new();

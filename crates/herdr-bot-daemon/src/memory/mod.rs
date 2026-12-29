@@ -372,30 +372,43 @@ fn number(id: &str) -> Option<u64> {
     id.strip_prefix("f-")?.parse().ok()
 }
 
-/// A new id, `f-<n>`. Short, since ids stand in every prompt. The count is
-/// kept beside the notes and only rises, so the id of a forgotten fact is
-/// never given to another one.
-fn next_id(home: &BotHome) -> io::Result<String> {
-    let counter = notes_dir(home).join("next");
-    let kept = fs::read_to_string(&counter).ok();
-    let kept = kept.and_then(|text| text.trim().parse::<u64>().ok());
-    let next = match kept {
-        Some(next) => next,
-        // Lost, or never there: past everything that is.
-        None => {
-            let mut most = 0;
-            for scope in scopes(home)? {
-                let facts = load(home, &scope)?;
-                most = facts
-                    .iter()
-                    .filter_map(|f| number(&f.id))
-                    .fold(most, u64::max);
-            }
-            most + 1
-        }
-    };
+/// The number of the next id. The count is kept beside the notes and only
+/// rises, so the id of a forgotten fact is never given to another one.
+fn upcoming(home: &BotHome) -> io::Result<u64> {
+    if let Some(next) = kept_count(home) {
+        return Ok(next);
+    }
+    // Lost, or never there: past everything that is.
+    let mut most = 0;
+    for scope in scopes(home)? {
+        let facts = load(home, &scope)?;
+        most = facts
+            .iter()
+            .filter_map(|f| number(&f.id))
+            .fold(most, u64::max);
+    }
+    Ok(most + 1)
+}
+
+fn counter(home: &BotHome) -> PathBuf {
+    notes_dir(home).join("next")
+}
+
+/// The count as it is kept, if it is there and can be read.
+fn kept_count(home: &BotHome) -> Option<u64> {
+    let kept = fs::read_to_string(counter(home)).ok()?;
+    kept.trim().parse().ok()
+}
+
+fn count_from(home: &BotHome, next: u64) -> io::Result<()> {
     create_private_dir(&notes_dir(home))?;
-    write_atomic(&counter, (next + 1).to_string().as_bytes())?;
+    write_atomic(&counter(home), next.to_string().as_bytes())
+}
+
+/// A new id, `f-<n>`. Short, since ids stand in every prompt.
+fn next_id(home: &BotHome) -> io::Result<String> {
+    let next = upcoming(home)?;
+    count_from(home, next + 1)?;
     Ok(format!("f-{next}"))
 }
 
@@ -465,7 +478,7 @@ pub fn guarded(parts: &[&str]) -> io::Result<Vec<Finding>> {
 }
 
 /// The same text, apart from how it is spaced and cased.
-fn same_words(a: &str, b: &str) -> bool {
+pub fn same_words(a: &str, b: &str) -> bool {
     let words = |text: &str| {
         text.split_whitespace()
             .collect::<Vec<_>>()
@@ -708,6 +721,11 @@ pub fn accept(home: &BotHome, id: &str, now: u64) -> io::Result<Saved> {
 /// removed, oldest first.
 pub fn forget(home: &BotHome, id: &str) -> io::Result<Vec<Fact>> {
     let found = find(home, id)?.ok_or_else(|| missing(id))?;
+    // If the count was lost, it is made anew while the fact is still there
+    // to be counted: afterwards nothing would say that its id was taken.
+    if kept_count(home).is_none() {
+        count_from(home, upcoming(home)?)?;
+    }
     let mut facts = load(home, &found.scope)?;
     let chain = chain(&facts, id);
     let gone: Vec<Fact> = chain.iter().map(|at| facts[*at].clone()).collect();
@@ -916,6 +934,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(next.fact.id, "f-4");
+    }
+
+    #[test]
+    fn a_forgotten_id_is_not_given_again_when_the_count_was_lost() {
+        let (_tmp, home) = home();
+        for text in ["Acme is a customer.", "Bolt is a supplier."] {
+            add(&home, new(Scope::Shared, Category::World, text), NOW).unwrap();
+        }
+        // The count is gone, as when only the shared facts were brought
+        // along to this home. The newest fact is forgotten...
+        fs::remove_file(notes_dir(&home).join("next")).unwrap();
+        forget(&home, "f-2").unwrap();
+        // ...and what is saved next is not called by its id.
+        let next = add(
+            &home,
+            new(Scope::Shared, Category::World, "Cask is a partner."),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(next.fact.id, "f-3");
+        // A count that is there is left as it is by a forgetting.
+        forget(&home, "f-1").unwrap();
+        let kept = fs::read_to_string(notes_dir(&home).join("next")).unwrap();
+        assert_eq!(kept, "4");
     }
 
     #[test]

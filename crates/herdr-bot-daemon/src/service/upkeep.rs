@@ -32,7 +32,7 @@ use std::fs;
 use std::sync::atomic::Ordering;
 
 use super::Service;
-use super::memory::{Actor, STALE, Turn, Wanted, reads_outside};
+use super::memory::{Actor, Turn, Wanted, reads_outside};
 use crate::audit;
 use crate::config::{BotConfig, MemoryUpdates};
 use crate::files::write_atomic;
@@ -345,7 +345,8 @@ impl Service {
                 .map(str::to_owned)
         };
         let entry = said.last().map(|entry| entry.id.clone());
-        // Asked with the store held, before each fact is written.
+        // Asked with the store held, as a forgetting, a deletion and an edit
+        // hold it too.
         let conv = bot_conv(bot);
         let still = || {
             if self.forgets.load(Ordering::SeqCst) != forgets {
@@ -361,7 +362,14 @@ impl Service {
                 })
             })
         };
-        let (mut saved, mut left, mut stale) = (0, 0, false);
+        let (mut saved, mut left) = (0, 0);
+        // Held from the check until the last fact is written: the facts of
+        // one look are saved all or not at all, so that none stays of a look
+        // that a forgetting or a deletion overtook halfway.
+        let mut store = self.store();
+        // Also when the scribe found nothing: the look is of what was there.
+        let stale = !still();
+        let found = if stale { &[][..] } else { &found[..] };
         for fact in found.iter().take(UPKEEP_FACTS) {
             let category = word(&fact["category"])
                 .map_or(Ok(Category::Bot), |category| category.parse::<Category>());
@@ -391,20 +399,14 @@ impl Service {
                 began: None,
             };
             let actor = Actor::Bot(bot.to_owned());
-            match self.remember_in(&actor, wanted, Some(turn), Some(&still)) {
+            match self.remember_held(&mut store, &actor, wanted, Some(turn), None) {
                 Ok(done) if !done.known => saved += 1,
                 Ok(_) => {}
-                // The rest of this look goes with it.
-                Err(e) if e.code == STALE => {
-                    stale = true;
-                    break;
-                }
                 // Refused as it would be from the bot: a rule, a secret, a contact detail.
                 Err(_) => left += 1,
             }
         }
-        // Also when the scribe found nothing: the look is of what was there.
-        let stale = stale || !still();
+        drop(store);
         let dropped = if stale {
             ", dropped because a fact was forgotten or a message changed meanwhile"
         } else {

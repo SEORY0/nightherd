@@ -1163,6 +1163,71 @@ fn the_prompt_has_the_rules_first_and_about_six_kilobytes_of_memory() {
 }
 
 #[test]
+fn a_line_rewritten_only_in_spacing_or_case_stays_the_same_note() {
+    let rig = Rig::new();
+    rig.bot("a", json!({}));
+    rig.ok(
+        "memory.write",
+        json!({"bot": "a", "text": "- Answers in Korean.\n- Likes tea.\n"}),
+    );
+    // Saving takes these for the fact that is known: the note is not
+    // reported as known and then forgotten for its old wording.
+    let written = rig.ok(
+        "memory.write",
+        json!({"bot": "a", "text": "- answers  in korean.\n- Likes tea.\n"}),
+    );
+    assert_eq!(
+        (&written["added"], &written["removed"], &written["changed"]),
+        (&json!(0), &json!(0), &json!(1))
+    );
+    // It is the same note, in the words the person gave it now.
+    assert_eq!(written["text"], "- answers  in korean.\n- Likes tea.\n");
+    let notes = rig.ok("know.list", json!({"bot": "a", "scope": "bot"}))["facts"].clone();
+    let ids: Vec<_> = notes.as_array().unwrap().iter().map(|f| &f["id"]).collect();
+    assert_eq!(ids.len(), 2, "{notes}");
+    assert!(ids.contains(&&json!("f-1")), "{notes}");
+    // The same page again changes nothing, and nothing is lost by saying so.
+    assert_eq!(
+        rig.ask(
+            "memory.write",
+            json!({"bot": "a", "text": "- answers  in korean.\n- Likes tea.\n"})
+        ),
+        Err("invalid".into())
+    );
+    assert_eq!(
+        rig.ok("memory.show", json!({"bot": "a"}))["text"],
+        "- answers  in korean.\n- Likes tea.\n"
+    );
+}
+
+#[test]
+fn a_note_forgotten_after_a_move_that_was_cut_short_does_not_come_back() {
+    let mut rig = Rig::new();
+    rig.bot("a", json!({}));
+    // The daemon was stopped after the page's lines became notes and before
+    // the page was emptied.
+    let page = "- Likes tea.\n- Uses just for builds.\n";
+    rig.write("a/MEMORY.md", page);
+    memory::migrate::migrate(&rig.home(), "a", page, 1_797_897_600_000).unwrap();
+    rig.restart();
+    let all = rig.ok("know.list", json!({"scope": "all"}))["facts"].clone();
+    let just = all.as_array().unwrap().iter().find(|f| f["text"] == "Uses just for builds.");
+    let id = just.unwrap()["id"].as_str().unwrap().to_owned();
+    assert_eq!(rig.read("a/MEMORY.md"), page);
+    rig.ok("know.forget", json!({ "id": id }));
+    // Whatever reads the bot's memory next moves nothing back in.
+    assert_eq!(rig.ok("memory.show", json!({"bot": "a"}))["text"], "- Likes tea.\n");
+    let notes = rig.ok("know.list", json!({"bot": "a", "scope": "bot", "all": true}));
+    assert_eq!(notes["facts"].as_array().unwrap().len(), 1, "{notes}");
+    assert_eq!(rig.read("a/MEMORY.md"), "");
+    assert_eq!(rig.read("a/MEMORY.md.bak"), "- Likes tea.\n");
+    assert_eq!(
+        files_with(&rig.tmp.path().join(".state/changes"), "Uses just"),
+        [""; 0]
+    );
+}
+
+#[test]
 fn an_old_memory_page_becomes_notes_once_and_the_page_is_kept() {
     let mut rig = Rig::new();
     rig.bot("a", json!({}));
