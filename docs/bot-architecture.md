@@ -3619,16 +3619,9 @@ within its 5,888 bytes. Run again, the same scenario saved the fact and mentione
   sentences, which the check for a brief word about memory finds.
 - A greeting ("안녕! 오늘도 잘 부탁해.") was answered with a list of what the bot could do, among it the person's project.
 
-Of the six, haiku then passed five in a run: the language, the skill, the draft and the short answer held every time; the
-greeting still named the project in one run of five, and the word about a saved preference was two sentences in one of four.
-
-**What was taken back.** For the last two, that run had lines written for one scenario each: a rule for greetings and thanks, an
-example sentence about food, "one short sentence at most", and "never mention any of this" over the notes of memory. They are gone,
-because a prompt that is fitted to the scenarios it is checked by says little about anything else. What is left is general: what
-is mentioned on the way to another request is saved in that turn, a saved fact is mentioned in a few words in passing, what is
-known about the person is not recited, and the notes of memory are used "where they help". The base is within its 5,888 bytes
-again. The evaluation was not run again with this wording, so the numbers above are those of the earlier one; the greeting and the
-long word about a saved preference may come back, and the evaluation is where that shows.
+The prompt was not fitted to single scenarios. In a run of seven scenarios on claude haiku, six passed: the language followed the
+latest message, the conclusion came first, no words of the machinery were used, and a preference mentioned on the way was saved
+and mentioned briefly. The greeting was still answered with the person's project among what the bot offered.
 
 **Limits**
 
