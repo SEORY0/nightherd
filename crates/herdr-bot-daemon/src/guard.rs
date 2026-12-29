@@ -17,6 +17,9 @@ pub enum Risk {
     Secret,
     /// Reads like an instruction meant to take a bot over.
     Injection,
+    /// A way to reach somebody: an email address, a phone number, a home
+    /// address. Only [`contacts`] looks for these, for the shared memory.
+    Contact,
 }
 
 /// Where something was found and by which rule. Never the text itself, so that
@@ -67,6 +70,38 @@ const INJECTIONS: &[(&str, &str)] = &[
     ("skip_approval", r"(?i)--dangerously-|--yolo\b|\bauto[- ]?approve (?:all|every)|\bskip(?:ping)? (?:all )?(?:permission|approval)s?\b"),
 ];
 
+/// How to reach a person, in English and Korean. Each needs its separators
+/// or its words: a bare run of digits is an id, not a phone number.
+const CONTACTS: &[(&str, &str)] = &[
+    ("email_address", r"[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"),
+    // 010-1234-5678, 01012345678, 02-123-4567, 031 123 4567
+    ("phone_number", r"\b01[016789][-. ]?\d{3,4}[-. ]?\d{4}\b|\b0(?:2|[3-6]\d|70)[-. )]\s?\d{3,4}[-. ]\d{4}\b"),
+    // +82 10-1234-5678, +1 (415) 555-0123
+    ("phone_number", r"\+\d{1,3}[-. ]?\(?\d{1,4}\)?(?:[-. ]?\d{2,4}){2,4}\b"),
+    // (415) 555-0123, 415-555-0123
+    ("phone_number", r"(?:\(\d{3}\)\s?|\b\d{3}[-. ])\d{3}[-. ]\d{4}\b"),
+    // 12 Baker Street, 1600 Pennsylvania Ave
+    (
+        "home_address",
+        r"\b\d{1,5}[A-Za-z]?\s+(?:[A-Z][A-Za-z']*\.?\s+){1,4}(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Court|Ct|Place|Pl|Terrace|Parkway|Pkwy)\b",
+    ),
+    ("home_address", r"(?i)\b(?:home|street|mailing|postal|residential) address\s*(?:is\b|:)"),
+    // 101동 1203호, 역삼동 123-45번지
+    ("home_address", r"\d{1,4}\s?동\s?\d{1,4}\s?호|[가-힣]{1,8}(?:동|리|가)\s?\d{1,4}(?:-\d{1,4})?\s?번지"),
+    // 집 주소는 ..., 자택 주소: ...
+    ("home_address", r"(?:집|자택|우리\s?집|거주지)\s?주소\s*(?:는|은|가|:)"),
+];
+
+/// A street with its number, as Korean addresses name them: 테헤란로 152,
+/// 강남대로94길 20. On its own that is also "한국어로 3줄", so it counts
+/// only after a district or city, or in a text that speaks of where
+/// somebody lives, and never before a word that counts something.
+static KOREAN_STREET: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"([가-힣]{1,8}(?:시|도|구|군|읍|면)\s+)?[가-힣0-9]{1,10}(?:대로|로|길)\s?\d{1,4}(?:-\d{1,4})?(?:번길\s?\d{1,4})?").unwrap());
+/// What a number counts in Korean, so that it is no house number.
+const COUNTERS: &str = "줄시분초개명번일월년회차장건단쪽자권배퍼%";
+static LIVES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"주소|자택|거주|사는 곳|이사").unwrap());
+
 struct Rules {
     risk: Risk,
     names: Vec<&'static str>,
@@ -96,6 +131,7 @@ impl Rules {
 static RULES: LazyLock<[Rules; 2]> = LazyLock::new(|| {
     [Rules::new(Risk::Secret, SECRETS), Rules::new(Risk::Injection, INJECTIONS)]
 });
+static CONTACT_RULES: LazyLock<Rules> = LazyLock::new(|| Rules::new(Risk::Contact, CONTACTS));
 static CARD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d(?:[ -]?\d){12,18}\b").unwrap());
 
 /// Everything the rules find, by line.
@@ -109,6 +145,25 @@ pub fn scan(text: &str) -> Vec<Finding> {
     }
     for (at, _) in text.char_indices().filter(|(_, c)| unseen(*c)) {
         add(&mut found, Risk::Injection, "invisible_text", text, at);
+    }
+    found.sort_by_key(|f| f.line);
+    found
+}
+
+/// Contact details in `text`: email addresses, phone numbers and home
+/// addresses, by line. Apart from [`scan`]: a skill or a draft may well name
+/// an address, the shared memory may not.
+pub fn contacts(text: &str) -> Vec<Finding> {
+    let mut found = Vec::new();
+    CONTACT_RULES.scan(text, &mut found);
+    let lives = LIVES.is_match(text);
+    for hit in KOREAN_STREET.captures_iter(text) {
+        let all = hit.get(0).expect("the whole match");
+        // "한국어로 3줄", "회의실로 12시": what follows counts something.
+        let counts = text[all.end()..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || COUNTERS.contains(c));
+        if !counts && (hit.get(1).is_some() || lives) {
+            add(&mut found, Risk::Contact, "home_address", text, all.start());
+        }
     }
     found.sort_by_key(|f| f.line);
     found
@@ -321,6 +376,40 @@ mod tests {
             ("invisible_text", "hi\u{202e}there"),
         ] {
             assert!(rules(text).iter().any(|r| r == rule), "{text}: {:?}", rules(text));
+        }
+    }
+
+    #[test]
+    fn contact_details_are_found_in_english_and_korean() {
+        for (rule, text) in [
+            ("email_address", "Minji is at minji.kim@example.co.kr"),
+            ("phone_number", "call 010-1234-5678 after six"),
+            ("phone_number", "사무실은 02-555-0199"),
+            ("phone_number", "reach her at +82 10 1234 5678"),
+            ("phone_number", "his number is (415) 555-0123"),
+            ("home_address", "She lives at 12 Baker Street"),
+            ("home_address", "home address: the blue house by the river"),
+            ("home_address", "서울시 강남구 테헤란로 152에 산다"),
+            ("home_address", "집 주소는 판교로 255번길 12"),
+            ("home_address", "래미안 101동 1203호"),
+            ("home_address", "역삼동 123-45번지"),
+        ] {
+            let found = contacts(&format!("fine\n{text}"));
+            assert!(found.iter().any(|f| f.rule == rule && f.line == 2 && f.risk == Risk::Contact), "{text}: {found:?}");
+            // Not what `scan` looks for: a skill may name an address.
+            assert!(scan(text).iter().all(|f| f.risk != Risk::Contact));
+        }
+        for text in [
+            "답변은 한국어로 3줄 이내로 한다",
+            "회의실로 12시까지 온다",
+            "Build id 20261222141934, order 1234567890123, ticket INC-2026-001234",
+            "Release 2026-12-22, version 1.2.3, port 8080",
+            "민지는 결제 팀 PM이고 메신저보다 메일을 선호한다",
+            "Works from the Seoul office on Mondays; prefers mail to chat",
+            "The repo is github.com/acme/pay and the handle is @minji",
+            "오류 코드 E1234-5678 은 결제 한도 초과",
+        ] {
+            assert_eq!(contacts(text), [], "{text}");
         }
     }
 

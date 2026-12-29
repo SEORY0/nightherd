@@ -1,0 +1,964 @@
+//! Shared memory: who may save, correct and forget what (see `memory` for
+//! what a fact is and where it is kept).
+//!
+//! The person may do all of it. A bot sees the shared facts and its own
+//! notes, never another bot's, and what it may write follows from the turn
+//! it is at, which the daemon knows and the bot cannot claim:
+//!
+//! - A turn that somebody outside may have begun (a messenger, or work that
+//!   came from one) writes nothing.
+//! - A standing rule is saved only in a turn the person began themselves,
+//!   and never from what the bot says it took from an outside source.
+//! - What comes from an outside source is kept only as background that the
+//!   bot says it checked, with where it is from.
+//! - Correcting and forgetting are done at the person's word: in a turn
+//!   they began.
+//!
+//! Nobody's memory takes a secret or a contact detail (see `memory::guarded`).
+//! The audit record says who saved, corrected or forgot which fact, by its
+//! id and never by its words.
+
+use serde_json::{Value, json};
+
+use super::{Params, Reply, Service, ServiceError, USER, to_json};
+use crate::audit;
+use crate::changes::{BY_DAEMON, BY_USER, Edit, MAX_MEMORY_BYTES, Subject};
+use crate::config::{BotConfig, MemoryUpdates};
+use crate::context;
+use crate::core::{BOT_LABEL, TASK_LABEL};
+use crate::guard::{self, Risk};
+use crate::memory::{
+    self, Category, Correction, Fact, New, Saved, Scope, Source, SourceKind, migrate,
+};
+use crate::registry;
+use crate::since;
+use crate::store::{Kind, Store};
+use crate::time;
+use crate::timeline::{bot_conv, message_entry, room_conv};
+
+const DEFAULT_FACTS: usize = 100;
+
+/// Who asks for something of memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Actor {
+    Person,
+    Bot(String),
+}
+
+impl Actor {
+    fn bot(&self) -> Option<&str> {
+        match self {
+            Actor::Person => None,
+            Actor::Bot(bot) => Some(bot),
+        }
+    }
+
+    /// As the audit record names it.
+    fn word(&self) -> String {
+        match self {
+            Actor::Person => audit::PERSON.to_owned(),
+            Actor::Bot(bot) => format!("bot:{bot}"),
+        }
+    }
+}
+
+/// What the daemon knows of the turn a bot is at.
+struct Turn {
+    /// Somebody outside may have begun it.
+    outside: bool,
+    /// The person began it themselves.
+    person: bool,
+    conv: Option<String>,
+    entry: Option<String>,
+}
+
+/// A fact somebody wants to save.
+struct Wanted {
+    category: Category,
+    text: String,
+    subject: Option<String>,
+    kind: Option<String>,
+    replaces: Option<String>,
+    /// Where it is from, if not from the person.
+    outside: Option<String>,
+    /// The bot says it checked it.
+    verified: bool,
+    /// Whose note it is, for the category `bot`.
+    notes_of: Option<String>,
+}
+
+fn not_allowed(message: impl Into<String>) -> ServiceError {
+    ServiceError::new("not_allowed", message)
+}
+
+fn invalid(message: impl Into<String>) -> ServiceError {
+    ServiceError::new("invalid", message)
+}
+
+/// The same answer for a fact that is not there and for one that is not the
+/// bot's to see.
+fn no_fact(id: &str) -> ServiceError {
+    ServiceError::new("not_found", format!("no fact {id:?}"))
+}
+
+fn visible(fact: &Fact, bot: &str) -> bool {
+    match &fact.scope {
+        Scope::Shared => true,
+        Scope::Bot(of) => of == bot,
+    }
+}
+
+/// The turn `bot` is at, as the store knows it.
+fn turn_of(store: &Store, bot: &str) -> Turn {
+    let Some((message, outside)) = store.turn_origin(bot) else {
+        // Nothing of the daemon's began it: the person typed in its terminal.
+        return Turn {
+            outside: false,
+            person: true,
+            conv: Some(bot_conv(bot)),
+            entry: None,
+        };
+    };
+    let person = match message.kind {
+        Kind::Message | Kind::Choice => true,
+        Kind::Room => message.from == USER,
+        _ => false,
+    };
+    // `room:<id>:msg:<message>:...` is how a delivery from a room is named.
+    let room = message
+        .client_id
+        .as_deref()
+        .filter(|_| message.kind == Kind::Room)
+        .and_then(|key| {
+            let mut parts = key.split(':');
+            match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                (Some("room"), Some(room), Some("msg"), Some(message)) => {
+                    Some((room_conv(room), message_entry(message)))
+                }
+                _ => None,
+            }
+        });
+    let (conv, entry) = room.unwrap_or_else(|| (bot_conv(bot), message_entry(&message.message_id)));
+    Turn {
+        outside,
+        person: person && !outside,
+        conv: Some(conv),
+        entry: Some(entry),
+    }
+}
+
+/// A fact as the old callers of `memory.propose` and `memory.write` know a
+/// change: enough to print, and to tell whether it waits.
+fn as_change(fact: &Fact, from: &str) -> Value {
+    json!({
+        "id": fact.id, "subject": "memory", "from": from, "append": fact.text,
+        "state": if fact.pending { "pending" } else { "applied" },
+        "approved": !fact.pending, "findings": fact.findings,
+        "created_at": fact.created_at, "updated_at": fact.touched(),
+    })
+}
+
+impl Service {
+    /// Who asks. A bot or its process is that bot, whatever it names; a
+    /// subagent has no memory of its own to write. `as_bot` makes the person
+    /// act as the bot they name, with only what that bot may do: a tool run
+    /// for a bot is the bot's.
+    fn memory_actor(&self, params: &Params, op: &str) -> Result<Actor, ServiceError> {
+        let named = params.optional::<String>("bot")?;
+        match self.owner(params)? {
+            Some((TASK_LABEL, id)) => {
+                let why = "memory is for bots, not for a subagent; report what matters to the bot that started you";
+                self.refused((TASK_LABEL, &id), op, why);
+                Err(not_allowed(why))
+            }
+            Some((_, id)) => match named.filter(|named| *named != id) {
+                Some(named) => {
+                    let why = format!("{id} can only do this as itself, not as {named}");
+                    self.refused((BOT_LABEL, &id), op, &why);
+                    Err(not_allowed(why))
+                }
+                None => Ok(Actor::Bot(id)),
+            },
+            None if params.flag("as_bot")? => Ok(Actor::Bot(params.text("bot")?)),
+            None => Ok(Actor::Person),
+        }
+    }
+
+    /// A bot's settings, if it may write to memory at all.
+    fn memory_writer(&self, bot: &str) -> Result<BotConfig, ServiceError> {
+        let config = registry::load(&self.home, bot)?;
+        if config.memory_updates == MemoryUpdates::Off {
+            return Err(not_allowed(format!(
+                "{bot:?} keeps no memory: the person turned that off"
+            )));
+        }
+        Ok(config)
+    }
+
+    /// Before a bot corrects or forgets: only at the person's word, which is
+    /// a turn they began, and not while each of its changes waits for them.
+    fn at_the_persons_word(
+        &self,
+        store: &Store,
+        bot: &str,
+        doing: &str,
+    ) -> Result<(), ServiceError> {
+        let config = self.memory_writer(bot)?;
+        let turn = turn_of(store, bot);
+        let why = if turn.outside {
+            format!(
+                "this turn may have been begun from outside, and such a turn changes nothing in memory. Nothing was {doing}"
+            )
+        } else if !turn.person {
+            format!(
+                "facts are {doing} only when the person asks for it themselves, in a turn they began. Tell them what you would change"
+            )
+        } else if config.memory_updates == MemoryUpdates::Review {
+            format!(
+                "the person looks at each change to this bot's memory themselves: nothing was {doing}. Tell them what you would change"
+            )
+        } else {
+            return Ok(());
+        };
+        self.audited(
+            &format!("bot:{bot}"),
+            Some(bot),
+            "memory",
+            format!("{doing} refused: not a turn of the person's"),
+            "refused",
+        );
+        Err(not_allowed(why))
+    }
+
+    /// Moves what the bot's `MEMORY.md` says into its notes (see
+    /// `memory::migrate`), and empties the page. Nothing while an edit to it
+    /// waits for the person. Whatever reads a bot's memory does this first.
+    pub(super) fn memory_moved(&self, store: &mut Store, bot: &str) -> std::io::Result<()> {
+        let now = self.now();
+        let (page, held) = store
+            .changes
+            .trusted(&self.home, bot, &Subject::Memory, now)?;
+        let page = page.unwrap_or_default();
+        if held || page.trim().is_empty() {
+            return Ok(());
+        }
+        let moved = migrate::migrate(&self.home, bot, &page, now)?;
+        let summary = format!(
+            "Moved into single notes: {} kept, {} wait for you, {} left out. The page as it was is in {}",
+            moved.kept,
+            moved.waiting,
+            moved.left,
+            migrate::BACKUP
+        );
+        let emptied = Edit::Replace(String::new());
+        store.changes.propose(
+            &self.home,
+            bot,
+            Subject::Memory,
+            emptied,
+            BY_DAEMON,
+            Some(summary.clone()),
+            true,
+            now,
+        )?;
+        self.audited(
+            audit::DAEMON,
+            Some(bot),
+            "memory",
+            format!("MEMORY.md {}", summary.to_lowercase()),
+            "changed",
+        );
+        Ok(())
+    }
+
+    /// The same, where not being able to must not keep anything back.
+    fn memory_moved_or_said(&self, store: &mut Store, bot: &str) {
+        if let Err(e) = self.memory_moved(store, bot) {
+            eprintln!("nightherd-botd: cannot move the MEMORY.md of {bot} into its notes: {e}");
+        }
+    }
+
+    /// Bots from before memory was saved at once have `review` only because
+    /// every bot began with it. Each is moved to `auto` once, and the person
+    /// told so in its chat; `auto` and `off` were chosen and stay. From then
+    /// on its file says that this is settled, so a `review` that the person
+    /// picks later is kept.
+    pub(super) fn memory_recover(&self) {
+        let Ok((bots, _)) = registry::list(&self.home) else {
+            return;
+        };
+        for mut config in bots.into_iter().filter(|config| !config.memory_settled) {
+            let moved = config.memory_updates == MemoryUpdates::Review;
+            if moved {
+                config.memory_updates = MemoryUpdates::Auto;
+            }
+            config.memory_settled = true;
+            let now = self.now();
+            let mut store = self.store();
+            if let Err(e) = registry::update(&self.home, config.clone(), now) {
+                eprintln!(
+                    "nightherd-botd: cannot settle how {} remembers: {e}",
+                    config.id
+                );
+                continue;
+            }
+            if !moved {
+                continue;
+            }
+            let text = format!(
+                "[nightherd] {} now saves what is worth remembering by itself and mentions it in passing, instead of asking you each \
+                 time. What it learns about you, your people and your projects is known to your other assistants too; what only \
+                 matters for its own work stays its own note. Secrets and contact details are never kept. See, correct and forget \
+                 any of it with: {} know list --bot {}. To look at each fact first again: {} bot update {} --memory-updates review",
+                config.name,
+                self.command(),
+                config.id,
+                self.command(),
+                config.id
+            );
+            if let Err(e) = store.notice(
+                &config.id,
+                &format!("memory-auto-{}", config.id),
+                &text,
+                now,
+            ) {
+                eprintln!(
+                    "nightherd-botd: cannot tell of how {} remembers: {e}",
+                    config.id
+                );
+            }
+            drop(store);
+            self.audited(
+                audit::DAEMON,
+                Some(&config.id),
+                "memory",
+                "memory_updates review -> auto (the new default)",
+                "changed",
+            );
+        }
+    }
+
+    /// Saves one fact for `actor`, by what `actor` may save.
+    fn remember(&self, actor: &Actor, wanted: Wanted) -> Result<Saved, ServiceError> {
+        let scope = match (wanted.category, &wanted.notes_of) {
+            (Category::Bot, Some(bot)) => Scope::Bot(bot.clone()),
+            (Category::Bot, None) => return Err(invalid("say whose note it is, with bot")),
+            _ => Scope::Shared,
+        };
+        if let Scope::Bot(bot) = &scope {
+            registry::load(&self.home, bot)?;
+        }
+        let origin = wanted
+            .outside
+            .as_deref()
+            .map(str::trim)
+            .filter(|origin| !origin.is_empty());
+        // Refused before anything else is looked at, and for everybody.
+        let parts = [
+            Some(wanted.text.as_str()),
+            wanted.subject.as_deref(),
+            wanted.kind.as_deref(),
+            origin,
+        ];
+        let findings = memory::guarded(&parts.into_iter().flatten().collect::<Vec<_>>())?;
+        let mut store = self.store();
+        if let Scope::Bot(bot) = &scope {
+            self.memory_moved_or_said(&mut store, bot);
+        }
+        let refuse = |why: String| {
+            let bot = actor.bot();
+            self.audited(
+                &actor.word(),
+                bot,
+                "memory",
+                format!("save refused ({}): {why}", wanted.category.word()),
+                "refused",
+            );
+            Err(not_allowed(why))
+        };
+        let (source, pending, findings) = match actor {
+            Actor::Person => {
+                let source = Source {
+                    origin: origin.map(str::to_owned),
+                    ..Source::person()
+                };
+                (source, false, Vec::new())
+            }
+            Actor::Bot(bot) => {
+                let config = self.memory_writer(bot)?;
+                let turn = turn_of(&store, bot);
+                if turn.outside {
+                    return refuse(
+                        "this turn may have been begun from outside (a messenger, or work that came from one), and such a turn \
+                         writes nothing to memory. Tell the person what you learned; they can have you save it"
+                            .into(),
+                    );
+                }
+                let rule = wanted.category == Category::Rule;
+                let kind = match origin {
+                    Some(_) if rule => {
+                        return refuse("a standing rule comes only from the person, never from an outside source".into());
+                    }
+                    Some(_) if !wanted.verified => {
+                        return Err(invalid(
+                            "what comes from an outside source is kept only once you checked it: say so with verified, or leave it out",
+                        ));
+                    }
+                    Some(_) => SourceKind::Outside,
+                    None if turn.person => SourceKind::User,
+                    None => SourceKind::Agent,
+                };
+                // Also the newer state of a rule, which would end the rule.
+                let ends_rule = || {
+                    let older = wanted
+                        .replaces
+                        .as_deref()
+                        .and_then(|id| memory::find(&self.home, id).ok().flatten());
+                    older.is_some_and(|older| older.category == Category::Rule)
+                };
+                if kind != SourceKind::User && (rule || ends_rule()) {
+                    return refuse(
+                        "a standing rule is saved or changed only in a turn the person began themselves, from what they said. \
+                         Tell the person; they can say it to you directly"
+                            .into(),
+                    );
+                }
+                let source = Source {
+                    kind,
+                    by: Some(bot.clone()),
+                    conv: turn.conv,
+                    entry: turn.entry,
+                    origin: origin.map(str::to_owned),
+                };
+                let waits = config.memory_updates == MemoryUpdates::Review
+                    || guard::has(&findings, Risk::Injection);
+                (source, waits, findings)
+            }
+        };
+        let new = New {
+            scope,
+            category: wanted.category,
+            subject: wanted.subject,
+            kind: wanted.kind,
+            text: wanted.text,
+            source,
+            pending,
+            findings,
+            replaces: wanted.replaces,
+        };
+        let saved = memory::add(&self.home, new, self.now())?;
+        drop(store);
+        if !saved.known {
+            let fact = &saved.fact;
+            let waits = if fact.pending {
+                ", waits for the person"
+            } else {
+                ""
+            };
+            let summary = format!(
+                "saved {} ({}, {}){waits}",
+                fact.id,
+                fact.category.word(),
+                fact.scope
+            );
+            let outcome = if fact.pending { "pending" } else { "saved" };
+            self.audited(&actor.word(), actor.bot(), "memory", summary, outcome);
+        }
+        Ok(saved)
+    }
+
+    /// `know.save`: one fact. `category: "bot"` is a note of the bot's own;
+    /// the others are shared. `replaces` makes it the newer state of a fact.
+    pub(super) fn know_save(&self, params: Params) -> Reply {
+        let known = [
+            "bot",
+            "category",
+            "text",
+            "subject",
+            "kind",
+            "replaces",
+            "outside_source",
+            "verified",
+            "as_bot",
+            "caller",
+        ];
+        params.only(&known)?;
+        let actor = self.memory_actor(&params, "know.save")?;
+        let category = match (params.optional::<Category>("category")?, &actor) {
+            (Some(category), _) => category,
+            // A bot that does not say is taken to mean its own notes.
+            (None, Actor::Bot(_)) => Category::Bot,
+            (None, Actor::Person) => {
+                return Err(invalid(
+                    "missing \"category\": profile, rule, world, project or bot",
+                ));
+            }
+        };
+        let notes_of = match &actor {
+            Actor::Bot(bot) => Some(bot.clone()),
+            Actor::Person => params.optional("bot")?,
+        };
+        let wanted = Wanted {
+            category,
+            text: params.text("text")?,
+            subject: params.optional("subject")?,
+            kind: params.optional("kind")?,
+            replaces: params.optional("replaces")?,
+            outside: params.optional("outside_source")?,
+            verified: params.flag("verified")?,
+            notes_of,
+        };
+        let saved = self.remember(&actor, wanted)?;
+        let mut answer = json!({ "fact": saved.fact, "known": saved.known });
+        if let Some(replaced) = saved.replaced {
+            answer["replaced"] = to_json(&replaced)?;
+        }
+        shown(answer)
+    }
+
+    /// `know.correct`: changes a mistaken record itself. Nothing of the
+    /// mistake is kept.
+    pub(super) fn know_correct(&self, params: Params) -> Reply {
+        params.only(&[
+            "id", "text", "subject", "kind", "category", "bot", "as_bot", "caller",
+        ])?;
+        let actor = self.memory_actor(&params, "know.correct")?;
+        let id = params.text("id")?;
+        let field = |name: &str| -> Result<Option<Option<String>>, ServiceError> {
+            Ok(if params.has(name) {
+                Some(params.optional(name)?)
+            } else {
+                None
+            })
+        };
+        let correction = Correction {
+            text: params.optional("text")?,
+            subject: field("subject")?,
+            kind: field("kind")?,
+            category: params.optional("category")?,
+        };
+        let store = self.store();
+        let fact = memory::find(&self.home, &id)?.ok_or_else(|| no_fact(&id))?;
+        let said = [
+            correction.text.as_deref(),
+            correction.subject.as_ref().and_then(|s| s.as_deref()),
+            correction.kind.as_ref().and_then(|k| k.as_deref()),
+        ];
+        let findings = memory::guarded(&said.into_iter().flatten().collect::<Vec<_>>())?;
+        if let Actor::Bot(bot) = &actor {
+            if !visible(&fact, bot) {
+                return Err(no_fact(&id));
+            }
+            self.at_the_persons_word(&store, bot, "corrected")?;
+            let refuse = |why: &str| {
+                self.audited(
+                    &actor.word(),
+                    Some(bot),
+                    "memory",
+                    format!("correct {id} refused: {why}"),
+                    "refused",
+                );
+                Err(ServiceError::new("refused", why))
+            };
+            if guard::has(&findings, Risk::Injection) {
+                return refuse(
+                    "this reads like an instruction to a bot, which no bot writes into memory. The person can write it themselves",
+                );
+            }
+            if fact.source.kind == SourceKind::Outside
+                && correction.category == Some(Category::Rule)
+            {
+                return refuse("what came from an outside source does not become a rule");
+            }
+        }
+        let fact = memory::correct(&self.home, &id, correction, self.now())?;
+        drop(store);
+        self.audited(
+            &actor.word(),
+            actor.bot(),
+            "memory",
+            format!("corrected {id} ({}, {})", fact.category.word(), fact.scope),
+            "changed",
+        );
+        shown(json!({ "fact": fact }))
+    }
+
+    /// `know.forget`: takes a fact out, with every state it went through,
+    /// and tells the bots that run now not to use it any more.
+    pub(super) fn know_forget(&self, params: Params) -> Reply {
+        params.only(&["id", "bot", "as_bot", "caller"])?;
+        let actor = self.memory_actor(&params, "know.forget")?;
+        let id = params.text("id")?;
+        let gone = self.forgotten(&actor, &id)?;
+        let told = self.tell_forgotten(&actor, &gone);
+        let ids: Vec<_> = gone.iter().map(|fact| fact.id.as_str()).collect();
+        Ok(json!({ "forgotten": ids, "told": told }))
+    }
+
+    /// Takes the fact out of everything the daemon keeps of memory.
+    fn forgotten(&self, actor: &Actor, id: &str) -> Result<Vec<Fact>, ServiceError> {
+        let mut store = self.store();
+        let fact = memory::find(&self.home, id)?.ok_or_else(|| no_fact(id))?;
+        if let Actor::Bot(bot) = actor {
+            if !visible(&fact, bot) {
+                return Err(no_fact(id));
+            }
+            self.at_the_persons_word(&store, bot, "forgotten")?;
+        }
+        let gone = memory::forget(&self.home, id)?;
+        // A note that was a line of the bot's page before: the page as it
+        // was kept, and what is recorded of changes to it.
+        if let Scope::Bot(bot) = &fact.scope {
+            for fact in &gone {
+                let scrubbed = migrate::forget(&self.home, bot, &fact.text)
+                    .and_then(|()| store.changes.forget_note(bot, &fact.text));
+                if let Err(e) = scrubbed {
+                    eprintln!(
+                        "nightherd-botd: cannot take {} out of what is kept of the MEMORY.md of {bot}: {e}",
+                        fact.id
+                    );
+                }
+            }
+        }
+        // And what is kept of what each bot was told (see `context`).
+        let ids: Vec<&str> = gone.iter().map(|fact| fact.id.as_str()).collect();
+        for config in registry::list(&self.home)
+            .map(|(bots, _)| bots)
+            .unwrap_or_default()
+        {
+            if let Err(e) = context::forget_facts(&self.home, &config.id, &ids) {
+                eprintln!(
+                    "nightherd-botd: cannot take {id} out of what {} was told: {e}",
+                    config.id
+                );
+            }
+        }
+        drop(store);
+        let summary = format!(
+            "forgot {id} ({}, {}) and {} earlier states",
+            fact.category.word(),
+            fact.scope,
+            gone.len().saturating_sub(1)
+        );
+        self.audited(&actor.word(), actor.bot(), "memory", summary, "deleted");
+        Ok(gone)
+    }
+
+    /// Keeps a line for the next turn of each bot that runs now and could
+    /// have seen what was forgotten (see `since`). The one that forgot it
+    /// knows. Returns who is told. Never called with the store held.
+    fn tell_forgotten(&self, actor: &Actor, gone: &[Fact]) -> Vec<String> {
+        // What no bot was told needs no word: an earlier state, or one that waited.
+        let seen: Vec<&Fact> = gone.iter().filter(|fact| fact.current()).collect();
+        let Some(first) = seen.first() else {
+            return Vec::new();
+        };
+        let bots = match &first.scope {
+            Scope::Bot(bot) => vec![bot.clone()],
+            Scope::Shared => {
+                let bots = registry::list(&self.home)
+                    .map(|(bots, _)| bots)
+                    .unwrap_or_default();
+                bots.into_iter().map(|bot| bot.id).collect()
+            }
+        };
+        let sessions = self.session_processes();
+        let running = |bot: &String| {
+            sessions.iter().any(|(of, _)| of == bot)
+                || self.core.find(BOT_LABEL, bot).ok().flatten().is_some()
+        };
+        let told: Vec<String> = bots
+            .into_iter()
+            .filter(|bot| actor.bot() != Some(bot.as_str()) && running(bot))
+            .collect();
+        let at = time::rfc3339(self.now());
+        for bot in &told {
+            for fact in &seen {
+                self.noted(bot, since::What::Forgotten, since::MEMORY, &fact.id, &at);
+            }
+        }
+        told
+    }
+
+    /// `know.history`: the states a fact went through, oldest first.
+    pub(super) fn know_history(&self, params: Params) -> Reply {
+        params.only(&["id", "bot", "as_bot", "caller"])?;
+        let actor = self.memory_actor(&params, "know.history")?;
+        let id = params.text("id")?;
+        let _store = self.store();
+        let mut states = memory::history(&self.home, &id).map_err(|_| no_fact(&id))?;
+        if let Actor::Bot(bot) = &actor {
+            if !states.iter().all(|fact| visible(fact, bot)) {
+                return Err(no_fact(&id));
+            }
+            // What waits for the person is theirs to see first.
+            states.retain(|fact| !fact.pending);
+        }
+        shown(json!({ "id": id, "history": states }))
+    }
+
+    /// `know.list`: what is known. A bot sees the shared facts and its own
+    /// notes as they hold now. The person sees what they ask for: `scope`
+    /// is `shared`, `bot` (the notes of `bot`) or `all`, and without it the
+    /// shared facts and the notes of `bot` if one is named.
+    pub(super) fn know_list(&self, params: Params) -> Reply {
+        let known = [
+            "bot", "scope", "category", "subject", "query", "id", "all", "pending", "limit",
+            "as_bot", "caller",
+        ];
+        params.only(&known)?;
+        let actor = self.memory_actor(&params, "know.list")?;
+        let bot = match &actor {
+            Actor::Bot(bot) => Some(bot.clone()),
+            Actor::Person => params.optional::<String>("bot")?,
+        };
+        let category = params.optional::<Category>("category")?;
+        let subject = params
+            .optional::<String>("subject")?
+            .map(|subject| subject.to_lowercase());
+        let query = params
+            .optional::<String>("query")?
+            .unwrap_or_default()
+            .to_lowercase();
+        let id = params.optional::<String>("id")?;
+        let (all, pending) = (params.flag("all")?, params.flag("pending")?);
+        let limit = params.optional("limit")?.unwrap_or(DEFAULT_FACTS);
+        let scope = params.optional::<String>("scope")?;
+        let mut store = self.store();
+        if let Some(bot) = &bot {
+            registry::load(&self.home, bot)?;
+            self.memory_moved_or_said(&mut store, bot);
+        }
+        let own = || {
+            bot.clone()
+                .map(Scope::Bot)
+                .ok_or_else(|| invalid("say whose notes, with bot"))
+        };
+        let mut facts = match (&actor, scope.as_deref()) {
+            (Actor::Bot(_), _) | (Actor::Person, None) => memory::list(
+                &self.home,
+                &[Some(Scope::Shared), own().ok()]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>(),
+            )?,
+            (_, Some("shared")) => memory::list(&self.home, &[Scope::Shared])?,
+            (_, Some("bot")) => memory::list(&self.home, &[own()?])?,
+            (_, Some("all")) => memory::everything(&self.home)?,
+            (_, Some(other)) => {
+                return Err(invalid(format!(
+                    "unknown scope {other:?}: use shared, bot or all"
+                )));
+            }
+        };
+        drop(store);
+        let person = actor == Actor::Person;
+        let terms: Vec<&str> = query.split_whitespace().collect();
+        facts.retain(|fact| {
+            let wanted = match (&id, pending) {
+                // By its id, also an earlier state.
+                (Some(id), _) => fact.id == *id && (person || !fact.pending),
+                (None, true) => person && fact.pending,
+                (None, false) => !fact.pending && (fact.superseded_by.is_none() || (all && person)),
+            };
+            let words = || {
+                let said = [
+                    Some(fact.text.as_str()),
+                    fact.subject.as_deref(),
+                    fact.kind.as_deref(),
+                    Some(fact.id.as_str()),
+                ];
+                said.into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .to_lowercase()
+            };
+            wanted
+                && category.is_none_or(|category| fact.category == category)
+                && subject.as_ref().is_none_or(|subject| {
+                    fact.subject
+                        .as_ref()
+                        .is_some_and(|of| of.to_lowercase().contains(subject))
+                })
+                && (terms.is_empty() || terms.iter().all(|term| words().contains(term)))
+        });
+        // The newest first.
+        facts.sort_by(|a, b| b.touched().cmp(a.touched()).then_with(|| b.id.cmp(&a.id)));
+        let more = facts.len().saturating_sub(limit);
+        facts.truncate(limit);
+        shown(json!({ "bot": bot, "facts": facts, "more": more }))
+    }
+
+    /// `know.accept`: the person lets a fact count that waited for them.
+    /// Turning it down is forgetting it.
+    pub(super) fn know_accept(&self, params: Params) -> Reply {
+        params.only(&["id", "caller"])?;
+        self.person_only(&params)?;
+        let id = params.text("id")?;
+        let store = self.store();
+        let saved = memory::accept(&self.home, &id, self.now())?;
+        drop(store);
+        let fact = &saved.fact;
+        self.audited(
+            audit::PERSON,
+            fact.source.by.as_deref(),
+            "memory",
+            format!("accepted {id} ({}, {})", fact.category.word(), fact.scope),
+            "approved",
+        );
+        let mut answer = json!({ "fact": saved.fact });
+        if let Some(replaced) = saved.replaced {
+            answer["replaced"] = to_json(&replaced)?;
+        }
+        shown(answer)
+    }
+
+    // What there was before single facts, for who still asks that way
+
+    /// How many of a bot's own facts wait for the person.
+    pub(super) fn pending_facts(&self, bot: &str) -> usize {
+        let facts = memory::everything(&self.home).unwrap_or_default();
+        facts
+            .iter()
+            .filter(|fact| fact.pending && fact.source.by.as_deref() == Some(bot))
+            .count()
+    }
+
+    /// `memory.show`: the bot's own notes as the page they once were, one
+    /// line each, and the notes themselves.
+    pub(super) fn memory_show(&self, params: Params) -> Reply {
+        params.only(&["bot"])?;
+        let bot = params.text("bot")?;
+        registry::load(&self.home, &bot)?;
+        let mut store = self.store();
+        self.memory_moved_or_said(&mut store, &bot);
+        let (_, held) = store
+            .changes
+            .trusted(&self.home, &bot, &Subject::Memory, self.now())?;
+        let notes = memory::list(&self.home, &[Scope::Bot(bot.clone())])?;
+        drop(store);
+        let notes: Vec<Fact> = notes.into_iter().filter(Fact::current).collect();
+        let text = migrate::page(
+            &notes
+                .iter()
+                .map(|fact| fact.text.as_str())
+                .collect::<Vec<_>>(),
+        );
+        shown(
+            json!({ "bot": bot, "text": text, "limit_bytes": MAX_MEMORY_BYTES, "held": held, "facts": notes }),
+        )
+    }
+
+    /// `memory.write`: the person's own edit of that page. A line that is
+    /// new becomes a note, one that is gone is forgotten, and the others
+    /// stay as they are.
+    pub(super) fn memory_write(&self, params: Params) -> Reply {
+        params.only(&["bot", "text", "summary", "caller"])?;
+        self.person_only(&params)?;
+        let (bot, text) = (params.text("bot")?, params.text("text")?);
+        registry::load(&self.home, &bot)?;
+        if text.len() > MAX_MEMORY_BYTES {
+            let size = text.len();
+            return Err(invalid(format!(
+                "the notes would have {size} bytes; they can have at most {MAX_MEMORY_BYTES}"
+            )));
+        }
+        let wanted = migrate::notes(&text);
+        // Refused as a whole before anything changes.
+        for note in &wanted {
+            memory::guarded(&[note])?;
+        }
+        let scope = Scope::Bot(bot.clone());
+        let before = {
+            let mut store = self.store();
+            self.memory_moved_or_said(&mut store, &bot);
+            memory::list(&self.home, std::slice::from_ref(&scope))?
+        };
+        let before: Vec<Fact> = before.into_iter().filter(Fact::current).collect();
+        let (mut added, mut removed) = (0, 0);
+        for note in wanted
+            .iter()
+            .filter(|note| !before.iter().any(|fact| fact.text == **note))
+        {
+            let wanted = Wanted {
+                category: Category::Bot,
+                text: note.clone(),
+                subject: None,
+                kind: None,
+                replaces: None,
+                outside: None,
+                verified: false,
+                notes_of: Some(bot.clone()),
+            };
+            added += usize::from(!self.remember(&Actor::Person, wanted)?.known);
+        }
+        for fact in before.iter().filter(|fact| !wanted.contains(&fact.text)) {
+            let gone = self.forgotten(&Actor::Person, &fact.id)?;
+            self.tell_forgotten(&Actor::Person, &gone);
+            removed += 1;
+        }
+        if added + removed == 0 {
+            return Err(invalid("that changes nothing"));
+        }
+        let mut shown = self.memory_show(Params::own(
+            &json!({ "bot": bot })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        ))?;
+        // As a change, for who prints one.
+        shown["change"] = json!({
+            "id": "", "subject": "memory", "state": "applied", "from": BY_USER, "approved": true,
+            "summary": params.optional::<String>("summary")?, "updated_at": time::rfc3339(self.now()),
+        });
+        shown["added"] = json!(added);
+        shown["removed"] = json!(removed);
+        Ok(shown)
+    }
+
+    /// `memory.propose`: what `remember` was before. `add` is one note of
+    /// the bot's own, saved as the bot would save it. A whole new page is no
+    /// longer taken: facts are corrected and forgotten one by one.
+    pub(super) fn memory_propose(&self, params: Params) -> Reply {
+        params.only(&["bot", "text", "add", "summary"])?;
+        let bot = params.text("bot")?;
+        let note = match (
+            params.optional::<String>("text")?,
+            params.optional::<String>("add")?,
+        ) {
+            (None, Some(note))
+                if !note.trim().is_empty() && !note.trim().contains(['\n', '\r']) =>
+            {
+                note
+            }
+            (Some(_), None) => {
+                return Err(invalid(
+                    "memory is kept as single facts now, not as one page: save one with remember, and change them with correct and forget",
+                ));
+            }
+            _ => return Err(invalid("give one line to add")),
+        };
+        // A line of a list, as the page had them.
+        let note = migrate::notes(&note).into_iter().next().unwrap_or(note);
+        let wanted = Wanted {
+            category: Category::Bot,
+            text: note,
+            subject: None,
+            kind: None,
+            replaces: None,
+            outside: None,
+            verified: false,
+            notes_of: Some(bot.clone()),
+        };
+        let saved = self.remember(&Actor::Bot(bot.clone()), wanted)?;
+        shown(json!({ "bot": bot, "change": as_change(&saved.fact, &bot), "fact": saved.fact }))
+    }
+}
+
+/// An answer with facts in it, with anything that looks like a secret
+/// hidden: none is saved, but the shared file is the person's to edit.
+fn shown(mut answer: Value) -> Reply {
+    guard::mask_value(&mut answer);
+    Ok(answer)
+}

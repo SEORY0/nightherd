@@ -49,6 +49,7 @@ mod cloud;
 mod drafts;
 mod identity;
 mod knowledge;
+mod memory;
 mod overview;
 mod questions;
 mod review;
@@ -435,6 +436,7 @@ impl Service {
         }
         service.safety_recover();
         service.autonomy_recover();
+        service.memory_recover();
         service.sessions_recover();
         service.stops_recover();
         Ok(service)
@@ -519,9 +521,15 @@ impl Service {
             "context.show" => self.context_show(params),
             "soul.show" => self.page_show(params, Subject::Soul),
             "soul.write" => self.page_write(params, Subject::Soul),
-            "memory.show" => self.page_show(params, Subject::Memory),
-            "memory.write" => self.page_write(params, Subject::Memory),
+            "memory.show" => self.memory_show(params),
+            "memory.write" => self.memory_write(params),
             "memory.propose" => self.memory_propose(params),
+            "know.save" => self.know_save(params),
+            "know.correct" => self.know_correct(params),
+            "know.forget" => self.know_forget(params),
+            "know.history" => self.know_history(params),
+            "know.list" => self.know_list(params),
+            "know.accept" => self.know_accept(params),
             "skill.list" => self.skill_list(params),
             "skill.show" => self.skill_show(params),
             "skill.write" => self.skill_write(params),
@@ -804,6 +812,7 @@ impl Service {
             bot["message_count"] = json!(store.message_count(&config.id));
             bot["last"] = json!(store.last_said(&config.id));
             bot["pending_changes"] = json!(store.changes.pending(&config.id));
+            bot["pending_facts"] = json!(self.pending_facts(&config.id));
             bot["open_choices"] = json!(store.open(&config.id).count());
             let proposed = store.routines.of(&config.id).filter(|r| r.state == RoutineState::Proposed);
             bot["proposed_routines"] = json!(proposed.count());
@@ -820,6 +829,7 @@ impl Service {
         bot["queue"] = json!(store.counts(Some(&id)));
         bot["message_count"] = json!(store.message_count(&id));
         bot["pending_changes"] = json!(store.changes.pending(&id));
+        bot["pending_facts"] = json!(self.pending_facts(&id));
         bot["open_choices"] = json!(store.open(&id).count());
         Ok(json!({ "bot": bot }))
     }
@@ -2242,6 +2252,8 @@ fn apply_settings(config: &mut BotConfig, params: &Params) -> Result<(), Service
     }
     if let Some(updates) = params.optional("memory_updates")? {
         config.memory_updates = updates;
+        // Said now: a `review` from here on is meant (see `memory_recover`).
+        config.memory_settled = true;
     }
     if let Some(turns) = params.optional("reflect_every")? {
         config.reflect_every = turns;

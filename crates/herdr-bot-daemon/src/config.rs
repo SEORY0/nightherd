@@ -63,9 +63,15 @@ pub struct BotConfig {
     /// Extra labels for the bot's terminal.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
-    /// What happens to changes the bot proposes to its memory.
+    /// What happens to what the bot wants to remember.
     #[serde(default)]
     pub memory_updates: MemoryUpdates,
+    /// Whether `memory_updates` was said since `auto` is what a bot begins
+    /// with: by the person, or by the daemon when it made the bot or moved it
+    /// there. A file without it is from before, and its `review` was only
+    /// what every bot began with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub memory_settled: bool,
     /// After how many turns the bot is asked what is worth remembering; 0 for never.
     #[serde(default = "default_reflect_every")]
     pub reflect_every: u32,
@@ -100,12 +106,13 @@ pub struct BotConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryUpdates {
-    /// Each waits for the person.
-    #[default]
+    /// Each fact the bot saves waits for the person, and it corrects and
+    /// forgets nothing itself.
     Review,
-    /// Made at once, unless the guard finds something. New skills still wait.
+    /// Saved at once, unless the guard finds something. New skills still wait.
+    #[default]
     Auto,
-    /// The bot proposes nothing and is not asked to.
+    /// The bot saves nothing and is not asked to.
     Off,
 }
 
@@ -173,6 +180,7 @@ impl BotConfig {
             working_directory: None,
             labels: BTreeMap::new(),
             memory_updates: MemoryUpdates::default(),
+            memory_settled: true,
             reflect_every: DEFAULT_REFLECT_EVERY,
             about: None,
             color: None,

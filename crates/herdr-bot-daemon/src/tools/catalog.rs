@@ -26,6 +26,8 @@ pub const CARD: &str = "card";
 pub const REACT: &str = "react";
 /// The tools whose outcome is in the chat itself.
 pub const SHOWS_ITSELF: [&str; 4] = [SAY, ATTACH, CARD, REACT];
+/// Where a fact belongs (see `memory::Category`).
+const CATEGORIES: [&str; 5] = ["profile", "rule", "world", "project", "bot"];
 
 /// One tool, as a harness is told of it.
 #[derive(Clone, Debug, PartialEq)]
@@ -178,9 +180,55 @@ pub fn all() -> Vec<Tool> {
         ),
         tool(
             "remember",
-            "Suggest one fact for your long-term memory, which you see in every conversation. The person may have to accept it. No passwords, keys or private numbers.",
-            json!({ "fact": text("One line") }),
+            "Save one lasting fact, at once and without asking. Shared categories are known to all of the person's assistants: \
+             profile (the person: what they prefer, their habits, role and tools), rule (how they said they always want something \
+             done; only from the person's own words), world (people, places, organizations) and project (ongoing work: goals, state, \
+             decisions). bot is a note of your own, for what only your work needs, and what you get without a category. No secrets, \
+             and no contact details such as email addresses, phone numbers or home addresses.",
+            json!({
+                "fact": text("One fact, in one line, that can be read on its own"),
+                "category": { "type": "string", "enum": CATEGORIES, "description": "Where it belongs" },
+                "subject": text("Whom or what it is about, as a word to find it by: a name, a project"),
+                "kind": text("What the subject is: person, place, organization, tool..."),
+                "replaces": text("The id of the fact that this is the newer state of. The older one is kept as history"),
+                "outside_source": text(
+                    "Where it comes from, when you did not learn it from the person: a page, a mail, a file, somebody else's message. Never for a rule"
+                ),
+                "verified": { "type": "boolean", "description": "With outside_source: you checked it yourself" },
+            }),
             &["fact"],
+        ),
+        tool(
+            "correct",
+            "Correct a fact in memory that was wrong, when the person says so. The mistake is not kept. For a fact that was right and has \
+             changed since, use remember with replaces instead.",
+            json!({
+                "id": text("The fact's id, as memory shows it: f-12"),
+                "fact": text("What it should say"),
+                "subject": text("Whom or what it is about"),
+                "kind": text("What the subject is"),
+                "category": { "type": "string", "enum": CATEGORIES, "description": "Where it belongs instead" },
+            }),
+            &["id"],
+        ),
+        tool(
+            "forget",
+            "Forget a fact, when the person asks you to. It is removed for all of their assistants, with its history, and cannot be brought back.",
+            json!({ "id": text("The fact's id, as memory shows it: f-12") }),
+            &["id"],
+        ),
+        tool(
+            "recall",
+            "Look up what is known: the facts shared by all of the person's assistants, and your own notes. Without arguments, all of \
+             them, the newest first. Look here before you ask the person something that may be known already.",
+            json!({
+                "query": text("Words that it has"),
+                "category": { "type": "string", "enum": CATEGORIES, "description": "Only this category" },
+                "subject": text("Only about this subject"),
+                "id": text("One fact by its id"),
+                "history": { "type": "boolean", "description": "With id: how that fact changed over time" },
+            }),
+            &[],
         ),
         tool(
             "propose_routine",
@@ -433,10 +481,38 @@ pub fn request(tool: &str, given: &Value, bot: &str) -> Option<Request> {
             pass(Request::new("routine.propose").with("bot", bot), &names)
         }
         "list_routines" => Request::new("routine.list").with("bot", bot),
-        "remember" => pass(
-            Request::new("memory.propose").with("bot", bot),
-            &[("fact", "add")],
-        ),
+        // Each as the bot, also when the person runs it for one: by what
+        // that bot's turn allows (see `service::memory`).
+        "remember" => {
+            let names = [
+                ("fact", "text"),
+                ("category", "category"),
+                ("subject", "subject"),
+                ("kind", "kind"),
+                ("replaces", "replaces"),
+                ("outside_source", "outside_source"),
+                ("verified", "verified"),
+            ];
+            pass(as_bot("know.save", bot), &names)
+        }
+        "correct" => {
+            let names = [
+                ("id", "id"),
+                ("fact", "text"),
+                ("subject", "subject"),
+                ("kind", "kind"),
+                ("category", "category"),
+            ];
+            pass(as_bot("know.correct", bot), &names)
+        }
+        "forget" => pass(as_bot("know.forget", bot), &[("id", "id")]),
+        "recall" if given["history"] == true && given["id"].is_string() => {
+            pass(as_bot("know.history", bot), &[("id", "id")])
+        }
+        "recall" => {
+            let names = ["query", "category", "subject", "id"].map(|name| (name, name));
+            pass(as_bot("know.list", bot), &names)
+        }
         "draft" => {
             let names = ["kind", "target", "title", "body"].map(|name| (name, name));
             // Named here, so that a transport that has to ask twice drafts it once.
@@ -481,6 +557,26 @@ pub fn request(tool: &str, given: &Value, bot: &str) -> Option<Request> {
         ),
         _ => return None,
     })
+}
+
+/// A request about memory that is the bot's own, whoever runs it.
+fn as_bot(op: &str, bot: &str) -> Request {
+    Request::new(op).with("bot", bot).with("as_bot", true)
+}
+
+/// A fact in a line, as a bot is shown it.
+fn fact_line(fact: &Value) -> String {
+    let mut line = format!("{}\t{}\t{}", word(&fact["id"]), word(&fact["category"]), word(&fact["text"]));
+    if let Some(subject) = fact["subject"].as_str() {
+        line.push_str(&format!("\tabout {subject}"));
+    }
+    if let Some(origin) = fact["source"]["origin"].as_str() {
+        line.push_str(&format!("\tfrom {origin}"));
+    }
+    if let Some(until) = fact["valid_to"].as_str() {
+        line.push_str(&format!("\tuntil {until}"));
+    }
+    line
 }
 
 /// What the bot is told of the daemon's answer to a call of `tool`.
@@ -580,10 +676,35 @@ pub fn said(tool: &str, body: &Value, bot: &str) -> String {
              a line what it is, and go on without waiting for that.",
             word(&body["draft"]["id"])
         ),
-        "remember" if body["change"]["state"] == "pending" => {
-            "Suggested. The person decides whether to keep it.".into()
+        "remember" if body["fact"]["pending"] == true => format!(
+            "Kept as {} for the person to look at first: it counts once they accept it. Tell them in a line.",
+            word(&body["fact"]["id"])
+        ),
+        "remember" if body["known"] == true => format!("Known already, as {}.", word(&body["fact"]["id"])),
+        "remember" if body["replaced"].is_object() => format!(
+            "Remembered as {}. It takes the place of {}, which is kept as its history.",
+            word(&body["fact"]["id"]),
+            word(&body["replaced"]["id"])
+        ),
+        "remember" => format!("Remembered as {}.", word(&body["fact"]["id"])),
+        "correct" => format!("Corrected: {} now reads {}", word(&body["fact"]["id"]), body["fact"]["text"]),
+        "forget" => format!(
+            "Forgotten, with its history: {}. Do not use or repeat what it said.",
+            items(&body["forgotten"]).map(word).collect::<Vec<_>>().join(", ")
+        ),
+        "recall" if body["history"].is_array() => {
+            let states: Vec<_> = items(&body["history"]).map(fact_line).collect();
+            format!("How it changed, the oldest first:\n{}", states.join("\n"))
         }
-        "remember" => "Remembered.".into(),
+        "recall" => {
+            let facts: Vec<_> = items(&body["facts"]).map(fact_line).collect();
+            let more = body["more"].as_u64().filter(|more| *more > 0);
+            let more = more.map(|more| format!("\n({more} more: narrow it down with a query, a category or a subject)"));
+            match facts.is_empty() {
+                true => "Nothing is known about that.".into(),
+                false => format!("{}{}", facts.join("\n"), more.unwrap_or_default()),
+            }
+        }
         "read_skill" => {
             let folder = PathBuf::from(word(&body["path"]));
             let folder = folder.parent().unwrap_or(Path::new(""));

@@ -25,9 +25,9 @@ pub const MAX_REPLY_BYTES: usize = 100_000;
 
 /// Tools of ours that no harness need ask for: they only look, ask another bot, or suggest what the person then
 /// decides about. Without this, a bot stands still at its first look into a skill while nobody is there.
-const HARMLESS: [&str; 18] = [
-    "ask_bot", "ask_person", "attach", "card", "check_subagent", "draft", "list_bots", "list_channels", "list_routines", "post_to_channel", "propose_routine", "propose_skill",
-    "react", "read_skill", "remember", "reply", "say", STOP_ALL,
+const HARMLESS: [&str; 21] = [
+    "ask_bot", "ask_person", "attach", "card", "check_subagent", "correct", "draft", "forget", "list_bots", "list_channels", "list_routines", "post_to_channel",
+    "propose_routine", "propose_skill", "react", "read_skill", "recall", "remember", "reply", "say", STOP_ALL,
 ];
 /// Ends the bot's own work, and nothing else: no harness need ask for it.
 const STOP_ALL: &str = "stop_all";

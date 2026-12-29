@@ -8,6 +8,7 @@ use super::{Params, Reply, Service, ServiceError};
 use crate::autostart;
 use crate::changes::{BY_FILE, BY_USER, ChangeState};
 use crate::channels::store::OutState;
+use crate::memory;
 use crate::registry;
 use crate::routines::{RoutineState, Run, RunState};
 use crate::store::{Store, preview};
@@ -63,6 +64,14 @@ impl Service {
                 }));
             }
         }
+        // Facts that a bot saved and that wait for the person (see `memory`).
+        let facts = memory::everything(&self.home).unwrap_or_default();
+        for fact in facts.iter().filter(|fact| fact.pending) {
+            all.push(json!({
+                "kind": "fact", "id": fact.id, "bot": fact.source.by, "title": fact.category.word(),
+                "text": preview(&crate::guard::mask(&fact.text)), "at": fact.created_at,
+            }));
+        }
         for routine in store.routines.all().filter(|r| r.state == RoutineState::Proposed) {
             all.push(json!({
                 "kind": "routine", "id": routine.id, "bot": routine.bot, "title": routine.name,
@@ -88,7 +97,8 @@ impl Service {
     }
 
     /// What bots and their subagents finished, the latest first: runs of
-    /// routines, jobs, changes to what a bot knows, and posts to channels.
+    /// routines, jobs, changes to what a bot knows, facts they saved, and
+    /// posts to channels.
     /// `done` and `failed` count the runs and jobs, also those past `limit`.
     pub(super) fn activity(&self, params: Params) -> Reply {
         params.only(&["bot", "since", "limit"])?;
@@ -141,6 +151,16 @@ impl Service {
                         "text": preview(change.summary.as_deref().unwrap_or_default()), "state": change.state, "at": change.created_at,
                     }));
                 }
+            }
+        }
+        // What bots saved to memory by themselves, as it holds now.
+        let facts = memory::everything(&self.home).unwrap_or_default();
+        for fact in facts.iter().filter(|fact| fact.current()) {
+            if let Some(by) = fact.source.by.as_ref().filter(|by| wanted(by, &fact.created_at)) {
+                all.push(json!({
+                    "kind": "fact", "id": fact.id, "bot": by, "title": fact.category.word(),
+                    "text": preview(&crate::guard::mask(&fact.text)), "state": "saved", "at": fact.created_at,
+                }));
             }
         }
         for out in store.channels.outgoing().filter(|out| out.state == OutState::Sent) {

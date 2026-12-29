@@ -202,7 +202,8 @@ fn the_last_words_are_what_somebody_said() {
 #[test]
 fn one_look_shows_what_there_is_and_what_waits_for_the_person() {
     let rig = Rig::new();
-    let a = rig.bot("a", json!({"about": "Watches CI"}));
+    // It looks at each fact first, as every bot did before Phase 20.
+    let a = rig.bot("a", json!({"about": "Watches CI", "memory_updates": "review"}));
     let empty = rig.ok("overview", json!({}));
     assert_eq!((&empty["waiting"], &empty["tasks"], &empty["problems"]), (&json!([]), &json!([]), &json!([])));
     assert_eq!(empty["bots"][0]["about"], "Watches CI");
@@ -217,7 +218,8 @@ fn one_look_shows_what_there_is_and_what_waits_for_the_person() {
     rig.service().tend(&task).unwrap();
     let look = rig.ok("overview", json!({}));
     let waiting: Vec<_> = look["waiting"].as_array().unwrap().iter().map(|w| (w["kind"].as_str().unwrap(), w["title"].as_str().unwrap(), w["text"].as_str().unwrap())).collect();
-    assert_eq!(waiting, [("change", "memory", "How CI runs"), ("routine", "CI", "Look at CI"), ("task", "Logs", "")]);
+    assert_eq!(waiting, [("fact", "bot", "CI runs on every push"), ("routine", "CI", "Look at CI"), ("task", "Logs", "")]);
+    assert_eq!((&look["waiting"][0]["bot"], &look["bots"][0]["pending_facts"]), (&json!("a"), &json!(1)));
     assert_eq!((&look["waiting"][2]["terminal"], look["tasks"].as_array().unwrap().len()), (&json!(terminal), 1));
     assert_eq!(look["routines"][0]["state"], "proposed");
 
@@ -263,7 +265,7 @@ fn activity_tells_what_was_done_the_latest_first() {
     let told: Vec<_> = look["activity"].as_array().unwrap().iter().map(|i| [&i["kind"], &i["bot"], &i["title"], &i["text"]].map(|v| v.as_str().unwrap().to_owned())).collect();
     assert_eq!(told, [
         ["task", "b", "Logs", "Two errors."],
-        ["change", "a", "memory", "What green means"],
+        ["fact", "a", "bot", "Green is good"],
         ["run", "a", "Hourly", "All green. Nothing else."],
     ]);
     assert_eq!((&look["done"], &look["failed"], &look["more"]), (&json!(2), &json!(0), &json!(false)));

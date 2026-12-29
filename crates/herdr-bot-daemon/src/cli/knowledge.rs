@@ -7,11 +7,12 @@ Memory and skills
   soul show|write <bot> [<text>]
                             who the bot is: its SOUL.md
   memory show|write <bot> [<text>]
-                            what it remembers: its MEMORY.md
-  memory propose <bot> <text> [--summary <why>]
-                            what a bot wants its MEMORY.md to say instead
+                            its own notes as one page, a line each. Writing it
+                            adds the lines that are new and forgets those that
+                            are gone (see know, which has all of memory)
   memory propose <bot> --add <line>
-                            the same, for one line at the end
+                            one note of its own, as the bot saves it (the tool
+                            remember does the same, and files it too)
   skill list <bot>
   skill show <bot> <name> [--file <path>]
                             one SKILL.md, to read before using it, or a file beside it

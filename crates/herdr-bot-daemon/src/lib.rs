@@ -23,6 +23,7 @@ pub mod guard;
 pub mod harness;
 pub mod ipc;
 pub mod library;
+pub mod memory;
 pub mod mentions;
 pub mod notify;
 pub mod paths;

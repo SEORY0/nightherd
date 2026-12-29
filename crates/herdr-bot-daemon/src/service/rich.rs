@@ -59,7 +59,7 @@ impl Service {
 
     /// Keeps something for the bot's next turn. Not being able to costs the
     /// bot a line of context, and never what the person did.
-    fn noted(&self, bot: &str, what: since::What, conv: &str, entry: &str, at: &str) {
+    pub(super) fn noted(&self, bot: &str, what: since::What, conv: &str, entry: &str, at: &str) {
         let _notes = self.rich.notes.lock().unwrap();
         let mut notes = since::load(&self.home, bot);
         let note = Note {
@@ -105,6 +105,12 @@ impl Service {
             json!(format!("{start}{more}")).to_string()
         };
         match note.what {
+            // What it said is gone: the bot knows it by the id it was shown with.
+            since::What::Forgotten => Some(format!(
+                "the fact {} was taken out of memory at the person's wish: do not use or repeat what it said, also where you \
+                 still see it in what you were told before",
+                note.entry
+            )),
             since::What::Deleted => Some(format!(
                 "{place}the person deleted the message they sent at {sent}: leave it out of account"
             )),

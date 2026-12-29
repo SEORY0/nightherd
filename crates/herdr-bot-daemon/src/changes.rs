@@ -32,6 +32,8 @@ const MAX_PENDING: usize = 20;
 pub const BY_FILE: &str = "[file]";
 /// The person. Neither can be the id of a bot.
 pub const BY_USER: &str = "[user]";
+/// The daemon itself, when it moves a `MEMORY.md` into single notes (see `memory::migrate`).
+pub const BY_DAEMON: &str = "[nightherd]";
 
 /// A file a change is about: `soul`, `memory` or `skill:<name>`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -242,6 +244,48 @@ impl Changes {
         for gone in [fs::remove_dir_all(self.removed(bot)), fs::remove_file(self.path(bot))] {
             gone.or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
         }
+        Ok(())
+    }
+
+    /// Takes a note that was forgotten (see `memory`) out of what is recorded
+    /// of `MEMORY.md`: every line of a text before or after a change that is
+    /// this note, and an addition that is it. The changes themselves stay.
+    pub fn forget_note(&mut self, bot: &str, note: &str) -> io::Result<()> {
+        if !self.logs.contains_key(bot) {
+            return Ok(());
+        }
+        let is_note = |line: &str| crate::memory::migrate::notes(line).first().is_some_and(|known| known == note);
+        let without = |text: &mut Option<String>| {
+            let Some(page) = text.as_mut().filter(|page| page.lines().any(is_note)) else { return false };
+            *page = page.split_inclusive('\n').filter(|line| !is_note(line)).collect();
+            true
+        };
+        let mut lines: Vec<Line> = Vec::new();
+        read_lines(&self.path(bot), |line| {
+            lines.push(serde_json::from_slice(line)?);
+            Ok(())
+        })?;
+        let mut found = false;
+        for change in lines.iter_mut().map(|line| &mut line.change).filter(|change| change.subject == Subject::Memory) {
+            found |= without(&mut change.before) | without(&mut change.after);
+            if change.append.as_deref().is_some_and(is_note) {
+                change.append = Some("(forgotten)".into());
+                found = true;
+            }
+        }
+        if !found {
+            return Ok(());
+        }
+        // The log anew, line for line, and read again as at the start.
+        let mut text = Vec::new();
+        for line in &lines {
+            text.extend(serde_json::to_vec(line)?);
+            text.push(b'\n');
+        }
+        write_atomic(&self.path(bot), &text)?;
+        let mut log = Log::default();
+        lines.into_iter().for_each(|line| log.apply(line));
+        self.logs.insert(bot.to_owned(), log);
         Ok(())
     }
 

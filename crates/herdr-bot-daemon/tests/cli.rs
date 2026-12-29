@@ -183,9 +183,13 @@ fn memory_and_skills_from_the_command_line() {
     assert_eq!(text(home, &["skill", "list", "ada"]), "diff\tRead a diff\n");
     assert!(text(home, &["skill", "show", "ada", "diff"]).contains("Look."));
     assert!(text(home, &["bot", "context", "ada"]).contains("You are Ada."));
-    text(home, &["change", "undo", "ada", "memory"]);
+    // The note is a fact now, and is forgotten as one.
+    let note = json(home, &["memory", "show", "ada"])["facts"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(text(home, &["know", "forget", &note]), format!("forgot {note}\n"));
     assert_eq!(text(home, &["memory", "show", "ada"]), "(empty)\n");
-    assert_eq!(json(home, &["memory", "propose", "ada", "password: hunter2hunter2"])["code"], "refused");
+    assert_eq!(json(home, &["memory", "propose", "ada", "--add", "password: hunter2hunter2"])["code"], "refused");
+    // A whole page is no longer taken from a bot.
+    assert_eq!(json(home, &["memory", "propose", "ada", "a page"])["code"], "invalid");
     for wrong in [&["memory", "write", "ada"][..], &["skill", "write", "ada", "x"], &["change", "undo", "ada"], &["soul"], &["skill", "eat", "ada"]] {
         assert_eq!(run(home, wrong).status.code(), Some(2), "{wrong:?}");
     }
@@ -622,7 +626,9 @@ fn how_far_a_bot_goes_and_the_look_at_everything_from_the_command_line() {
     assert!(look.starts_with("ada\tada\tuser: Read the logs\n") && look.contains("\nwaits for you\t") && look.contains("\troutine\tada\tCI\tLook at CI"), "{look}");
     assert_eq!(text(home, &["activity"]), "nothing yet\n");
     text(home, &["memory", "propose", "ada", "--add", "CI is slow", "--summary", "CI"]);
-    assert_eq!(json(home, &["activity", "--bot", "ada", "--limit", "5"])["activity"], json!([]));
+    // What it saves by itself is told as done. Before Phase 20 it waited for the person.
+    let done = json(home, &["activity", "--bot", "ada", "--limit", "5"])["activity"].clone();
+    assert_eq!((done.as_array().unwrap().len(), &done[0]["kind"], &done[0]["text"]), (1, &json!("fact"), &json!("CI is slow")));
 
     assert!(text(home, &["settings", "show"]).starts_with("keep-awake: off\nprimary: none\ncoding-agent: none"));
     assert_eq!(json(home, &["settings", "set", "volume", "11"])["code"], "usage");
@@ -875,7 +881,7 @@ fn a_bot_runs_the_daemons_tools_from_its_shell() {
     assert_eq!(serde_json::from_slice::<Value>(&also.stdout).unwrap(), listed);
 
     // With words, with JSON, and with JSON from standard input.
-    assert_eq!(text(home, &["tool", "remember", "fact=Likes tea = green", "--bot", "ada"]), "Remembered.\n");
+    assert_eq!(text(home, &["tool", "remember", "fact=Likes tea = green", "--bot", "ada"]), "Remembered as f-1.\n");
     assert_eq!(json(home, &["memory", "show", "ada"])["text"], "- Likes tea = green\n");
     assert_eq!(text(home, &["tool", "list_bots", "--bot", "ada"]), "bob\tname: bob; is for: finds papers\n");
     let asked = text(home, &["tool", "ask_bot", "--json", r#"{"bot":"bob","question":"Anything new?"}"#, "--bot=ada"]);
@@ -886,7 +892,7 @@ fn a_bot_runs_the_daemons_tools_from_its_shell() {
     piped.args(["tool", "remember", "--json", "-", "--bot", "ada"]).stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut piped = piped.spawn().unwrap();
     piped.stdin.take().unwrap().write_all(br#"{"fact": "--json"}"#).unwrap();
-    assert_eq!(piped.wait_with_output().unwrap().stdout, b"Remembered.\n");
+    assert_eq!(piped.wait_with_output().unwrap().stdout, b"Remembered as f-2.\n");
     let shown = json(home, &["tool", "list_bots", "--bot", "ada"]);
     assert_eq!((&shown["tool"], &shown["result"]["bots"][1]["id"]), (&json!("list_bots"), &json!("bob")));
     assert!(shown["text"].as_str().unwrap().starts_with("bob\t"));
@@ -918,7 +924,7 @@ fn a_bot_runs_the_daemons_tools_from_its_shell() {
 
     // The same through a daemon, which sees for itself that this is no bot's process.
     let _daemon = Daemon::start(home);
-    assert_eq!(text(home, &["tool", "remember", "fact=Daily", "--bot", "ada"]), "Remembered.\n");
+    assert_eq!(text(home, &["tool", "remember", "fact=Daily", "--bot", "ada"]), "Remembered as f-3.\n");
     // And what is the person's alone is still theirs there.
     assert!(text(home, &["bot", "update", "ada", "--about", "x"]).starts_with("updated ada"));
     text(home, &["soul", "write", "ada", "You are Ada."]);
