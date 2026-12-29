@@ -424,6 +424,41 @@ fn the_reviewer_sees_the_request_and_the_action_and_no_other_session_waits_for_i
 }
 
 #[test]
+fn the_reviewer_is_not_shown_what_the_person_deleted() {
+    let fakes = Fakes::new();
+    fakes.ok("bot.create", json!({"id": "a"}));
+    let reviewer = &fakes.reviewer;
+    reviewer.allows.store(true, Ordering::Relaxed);
+    let sent = fakes.ok(
+        "message.send",
+        json!({"bot": "a", "text": "Wipe the old disk", "deliver": true}),
+    );
+    let wiped = format!("m-{}", sent["message"]["message_id"].as_str().unwrap());
+    fakes.until("its answer", || fakes.replies("a").len() == 1);
+    fakes.until("its end", || fakes.status("a") == "idle");
+    fakes.send("a", "Please build it");
+    fakes.until("its answer", || fakes.replies("a").len() == 2);
+    fakes.until("its end", || fakes.status("a") == "idle");
+
+    let deleted = fakes.ok("message.delete", json!({"conv": "bot:a", "entry": wiped}));
+    assert_eq!(deleted["deleted"], true);
+    assert_eq!(fakes.turn("a", &[bash("make test")]), "allowed");
+    let request = reviewer.seen.lock().unwrap().pop().unwrap();
+    assert!(request.action.contains("make test"), "{request:?}");
+    // Neither its words nor an empty place for them.
+    assert_eq!(request.said.len(), 2, "{request:?}");
+    assert_eq!(request.said[0], "Please build it");
+    assert!(
+        request
+            .said
+            .iter()
+            .all(|said| !said.is_empty() && !said.contains("Wipe")),
+        "{request:?}"
+    );
+    assert_eq!(request.from, "the person");
+}
+
+#[test]
 fn the_persons_rules_come_before_what_the_review_says() {
     let fakes = Fakes::new();
     let elsewhere = tempfile::tempdir().unwrap();

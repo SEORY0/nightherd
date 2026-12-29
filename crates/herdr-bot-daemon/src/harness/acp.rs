@@ -531,11 +531,28 @@ impl Session for AcpSession {
     }
 
     fn send(&self, message_id: &str, text: &str) -> Result<(), HarnessError> {
+        self.send_with(message_id, text, &[])
+    }
+
+    fn steer(&self, message_id: &str, text: &str) -> Result<(), HarnessError> {
+        self.steer_with(message_id, text, &[])
+    }
+
+    fn send_with(&self, message_id: &str, text: &str, images: &[Image]) -> Result<(), HarnessError> {
+        // Only an agent that said so takes `image` blocks.
+        if !images.is_empty() && self.capabilities.images != ImageInput::Inline {
+            return Err(takes_no_images());
+        }
+        let images = images.iter().map(|image| {
+            Ok(json!({ "type": "image", "mimeType": image.mime, "data": image.encoded()? }))
+        });
+        let images = images.collect::<Result<Vec<_>, HarnessError>>()?;
         let mut state = self.shared.state.lock().unwrap();
         self.shared.tracker.begin(message_id)?;
         state.unheard = Some(message_id.into());
         let block = |text: &str| json!({ "type": "text", "text": text });
         let mut prompt: Vec<_> = state.prompt.iter().map(|prompt| block(prompt)).collect();
+        prompt.extend(images);
         prompt.push(block(text));
         let params = json!({ "sessionId": state.session, "prompt": prompt });
         drop(state);
@@ -548,10 +565,10 @@ impl Session for AcpSession {
         Ok(())
     }
 
-    fn steer(&self, message_id: &str, text: &str) -> Result<(), HarnessError> {
+    fn steer_with(&self, message_id: &str, text: &str, images: &[Image]) -> Result<(), HarnessError> {
         match self.interrupt(REDIRECT_WAIT)? {
-            Stopped::Idle => self.send(message_id, text),
-            Stopped::Turn => self.send(message_id, &format!("{REDIRECTED}\n\n{text}")),
+            Stopped::Idle => self.send_with(message_id, text, images),
+            Stopped::Turn => self.send_with(message_id, &format!("{REDIRECTED}\n\n{text}"), images),
             Stopped::Killed => Err(HarnessError::Exited),
         }
     }

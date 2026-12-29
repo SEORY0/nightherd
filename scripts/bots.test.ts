@@ -9,6 +9,8 @@ import * as library from "../defaults/mods/bots/library.js";
 import * as looks from "../defaults/mods/bots/look.js";
 import * as storeModule from "../defaults/mods/bots/store.js";
 import * as timelineModule from "../defaults/mods/bots/timeline.js";
+import * as cardsModule from "../defaults/mods/bots/cards.js";
+import * as composerModule from "../defaults/mods/bots/composer.js";
 
 const { clock, complete, fromChannel, fromRoom, hints, items, noticeOf, notices, runsApart, segments, sessionWord, squeeze, stopSaid, structured, typing, unread } = transcript as any;
 const { client, places } = clientModule as any;
@@ -40,6 +42,10 @@ function element(): any {
       if (method === "id") node.id = args[0];
       if (method === "on_click") node.click = args[0];
       if (method === "on_hover") node.point = args[0];
+      if (method === "on_drop") node.drop = args[0];
+      if (method === "w") node.w = args[0];
+      if (method === "h") node.h = args[0];
+      if (method === "tooltip") node.tip = args[0];
       if (method === "on_size_change") node.resize = args[0];
       if (method === "child" || method === "content") node.children.push(args[0]?.node ?? args[0]);
       if (method === "children") node.children.push(...args[0].map((child: any) => child?.node ?? child));
@@ -84,7 +90,7 @@ const colors = { background: "#131315", canvas: "#0e0e10", surface: "#1b1b1e", f
 
 type Options = {
   answers?: Record<string, any>; look?: object; platform?: object; layout?: object; terminals?: any[]; panes?: any[]; data?: Record<string, any>; agents?: any[];
-  spaces?: any[]; programs?: any[]; folder?: string | null;
+  spaces?: any[]; programs?: any[]; folder?: string | null; picked?: string[] | null;
 };
 
 /** A window, what its copies of the mod share, and a nightherd-botd that answers from `answers`, by the command's first words. `look` is what it says of itself at one look. */
@@ -139,11 +145,13 @@ function open_window(options: Options = {}) {
     }
   };
   it.globals = {
-    ...files, everyone: lookout(), View: class {}, div: element, svg: element, image: element, h_flex: element, v_flex: element, PathBuilder: { fill: element }, Background: { linear_gradient() {} }, globalThis: { window: { paint_path: element } },
+    ...files, everyone: lookout(), View: class {}, div: element, svg: element, image: (path: string) => { const el = element(); el.node.src = path; return el; }, h_flex: element, v_flex: element, PathBuilder: { fill: element }, Background: { linear_gradient() {} }, globalThis: { window: { paint_path: element } },
     InputState: { new: field }, TextareaState: { new: field }, Input: { new: element }, Textarea: { new: element }, Popup: { new: (_id: string, trigger: any) => element().child(trigger) },
     TextView: { markdown: (_id: string, text: string) => element().child(text) },
     ScrollHandle: { new: () => ({ offset: () => ({ y: it.area.y }), viewport_size: () => ({ height: it.area.height }), content_size: () => ({ height: it.area.content }), scroll_to_item: (i: number) => it.effects.push(["scroll", i]) }) },
     exec: async (command: string, args: string[], options: { timeout?: number } = {}) => {
+      // What the system opens files with is no nightherd-botd: it is noted, and says nothing.
+      if (["xdg-open", "open", "explorer"].includes(command)) { it.effects.push(["exec", command, ...args]); return { code: 0, stdout: "", stderr: "" }; }
       it.calls.push(args.slice(1));
       it.waits.push([args.slice(1, 3).join(" "), options.timeout]); // how long each command may take
       const key = Object.keys(it.answers).filter((k) => args.slice(1).join(" ").startsWith(k)).sort((a, b) => b.length - a.length)[0];
@@ -153,7 +161,9 @@ function open_window(options: Options = {}) {
     },
     hc: async (args: string[]) => { it.effects.push(["hc", ...args]); return { code: 0, stdout: args.includes("interrupt") ? '{"outcome":"interrupted"}' : "$ screen\n", stderr: "" }; },
     home: () => "/home/me", terminals: () => it.terminals, agents: () => options.agents ?? [], panes: () => it.panes, spaces: () => options.spaces ?? [], focused: () => null, layout: () => root, theme: () => colors, settings: () => ({ zoom: 1, font_family: "Mono" }),
-    window: () => options.platform ?? { platform: "linux", visible: true }, knownAgents: async () => options.programs ?? [{ key: "claude", name: "Claude Code", installed: true }, { key: "codex", name: "Codex", installed: true }], pickFolder: async () => options.folder === undefined ? "/work/shop" : options.folder, nextCommand: () => new Promise(() => {}),
+    window: () => options.platform ?? { platform: "linux", visible: true }, knownAgents: async () => options.programs ?? [{ key: "claude", name: "Claude Code", installed: true }, { key: "codex", name: "Codex", installed: true }], pickFolder: async () => options.folder === undefined ? "/work/shop" : options.folder,
+    // The files the person picks, and where the app keeps its own.
+    pickFiles: async () => options.picked ?? null, appHome: () => "/home/me/.config/nightherd", nextCommand: () => new Promise(() => {}),
     // What the mod writes to a file: never part of a command.
     writeTextFile: async (path: string, text: string, expected: string | null) => { it.written.push([path, text, expected]); return null; },
     run: it.run, notify: (n: object) => it.effects.push(["notify", n]), openOverlay: (o: object) => it.effects.push(["openOverlay", o]), closeOverlay: (id: string) => it.effects.push(["closeOverlay", id]),
@@ -3209,4 +3219,477 @@ test("a draft that waits is announced as a draft, not as work that is done", asy
   expect(s.effects.filter(([kind]: [string]) => kind === "notify").map(([, n]: [string, any]) => [n.title, n.body, n.level])).toEqual([
     ["@ada prepared a draft for you to send", "Friday: See you at ten.", "info"], ["@ada prepared a draft for you to send", "Hello", "info"],
   ]);
+});
+
+// Rich chats: files and images with a message, cards, reactions, and messages that the person changes or takes back.
+
+const { cardOf, cardSaid, webLink } = cardsModule as any;
+const { copied, copyOf, fit, gathered, opener, pictured, sized, wholePath } = composerModule as any;
+const { carried, inRoom, quiet, reactors } = timelineModule as any;
+const SHA = (letter: string) => letter.repeat(64);
+const kept = (letter: string) => `/bots/.state/blobs/${letter.repeat(2)}/${SHA(letter)}`;
+const png = (letter = "a", more: object = {}) => ({ id: `b-${SHA(letter)}`, name: "chart.png", mime: "image/png", bytes: 20114, width: 640, height: 360, path: kept(letter), sha256: SHA(letter), ...more });
+const doc = (letter = "c", more: object = {}) => ({ id: `b-${SHA(letter)}`, name: "notes.txt", mime: "text/plain", bytes: 2048, path: kept(letter), sha256: SHA(letter), ...more });
+/** A daemon with blobs: what it keeps of a file by its path, and the copies it makes for the window. */
+const blobs = (files: Record<string, any> = {}) => ({
+  "blob add": (args: string[]) => files[args[2]] ? ok({ blob: files[args[2]] }) : no("invalid", `${args[2]} is not a file`),
+  "blob get": (args: string[]) => { const blob = Object.values(files).find((one: any) => one.id === args[2]); return blob ? ok({ blob }) : no("not_found", "no such blob"); },
+  "blob view": (args: string[]) => args[2].startsWith("b-") ? ok({ path: `data/bots-images/${args[2].slice(2)}.png` }) : no("invalid", "no image"),
+  // The copy to open: under the name that is asked for, unless the file here says where (`at`) or how (`open`).
+  "blob open": (args: string[]) => {
+    const blob: any = Object.values(files).find((one: any) => one.id === args[2]), name = args.find((arg) => arg.startsWith("--name="))?.slice(7) ?? blob?.name;
+    return blob ? ok({ path: blob.at ?? `data/bots-files/${args[2].slice(2)}/${name}`, open: blob.open ?? /\.(png|txt)$/.test(name), blob: { ...blob, name } }) : no("not_found", "no such blob");
+  },
+});
+const showed = (seq: number, files: object[], text = "") => entryOf(seq, `e-${seq}`, "bot:ada", "attachment", { attachments: files, ...(text ? { text } : {}) });
+const carded = (seq: number, card: object) => entryOf(seq, `e-${seq}`, "bot:ada", "card", { card });
+
+test("files, links and cards are put in the window's words, and only what is safe is shown or opened", () => {
+  expect([0, 900, 2048, 48213, 5 * 1024 * 1024, 3.4 * 1024 ** 3, -1, NaN].map(sized)).toEqual(["0 B", "900 B", "2 KB", "47 KB", "5.0 MB", "3.4 GB", "", ""]);
+  // An image keeps its shape, and is never made larger.
+  expect(fit({ width: 640, height: 360 }, 320)).toEqual({ width: 320, height: 180 });
+  expect(fit({ width: 100, height: 2000 }, 320, 320)).toEqual({ width: 16, height: 320 });
+  expect(fit({ width: 40, height: 30 }, 320)).toEqual({ width: 40, height: 30 });
+  expect(fit({}, 500)).toEqual({ width: 240, height: 160 });
+  // Only a blob of the daemon's, of a kind and size it copies for a window, is a picture.
+  expect([png(), doc(), png("a", { mime: "image/svg+xml" }), png("a", { bytes: 17 * 1024 * 1024 }), { ...png(), id: "/etc/passwd" }, null].map(pictured)).toEqual([true, false, false, false, false, false]);
+  // The window loads only the copy the daemon made, in the app's folder.
+  expect(copyOf(`data/bots-images/${SHA("a")}.png`)).toBe(`data/bots-images/${SHA("a")}.png`);
+  expect(copyOf(`data\\bots-images\\${SHA("a")}.webp`)).toBe(`data/bots-images/${SHA("a")}.webp`);
+  expect([`/etc/${SHA("a")}.png`, `data/bots-images/../../${SHA("a")}.png`, `data/bots-images/${SHA("a")}.svg`, "mods/x.png", null].map(copyOf)).toEqual([null, null, null, null, null]);
+  // What is opened is the copy the daemon made of that very blob: in the app's folder, in its own, under one name.
+  const made = (letter: string, name: string) => `data/bots-files/${SHA(letter)}/${name}`;
+  expect(copied(made("a", "chart of May.png"), `b-${SHA("a")}`)).toBe(made("a", "chart of May.png"));
+  expect([copied(made("a", "chart.png"), `b-${SHA("c")}`), copied("/home/me/.ssh/id_ed25519", `b-${SHA("a")}`), copied(kept("a"), `b-${SHA("a")}`), copied(made("a", ".."), `b-${SHA("a")}`), copied(made("a", "x/../../y.png"), `b-${SHA("a")}`),
+    copied(made("a", "..\\..\\y.png"), `b-${SHA("a")}`), copied(made("a", ""), `b-${SHA("a")}`), copied(`data/bots-files/${SHA("a")}`, `b-${SHA("a")}`), copied(`/x/${made("a", "chart.png")}`, `b-${SHA("a")}`), copied(made("a", "chart.png"), "chart.png"), copied(null, `b-${SHA("a")}`)]).toEqual(Array(11).fill(null));
+  expect(wholePath("linux", "/home/me/.config/nightherd/", made("a", "chart.png"))).toBe(`/home/me/.config/nightherd/data/bots-files/${SHA("a")}/chart.png`);
+  expect(wholePath("windows", "C:\\Users\\me\\nightherd", made("a", "chart.png"))).toBe(`C:\\Users\\me\\nightherd\\data\\bots-files\\${SHA("a")}\\chart.png`);
+  // What the daemon says is safe, and ends as such a kind does, is opened. Anything else is shown in its folder, and never run.
+  expect(opener("linux", "/app/data/bots-files/aa/chart.png", true)).toEqual(["xdg-open", ["/app/data/bots-files/aa/chart.png"]]);
+  expect(opener("linux", "/app/data/bots-files/aa/chart.png", false)).toEqual(["xdg-open", ["/app/data/bots-files/aa"]]);
+  expect(opener("linux", "/app/data/bots-files/aa/run.sh", true)).toEqual(["xdg-open", ["/app/data/bots-files/aa"]]);
+  expect(opener("linux", "/app/data/bots-files/aa/run", true)).toEqual(["xdg-open", ["/app/data/bots-files/aa"]]);
+  expect(opener("linux", "/app/data/bots-files/aa/notes.MD", "yes")).toEqual(["xdg-open", ["/app/data/bots-files/aa"]]);
+  expect(opener("macos", "/app/f/report.PDF", true)).toEqual(["open", ["/app/f/report.PDF"]]);
+  expect(opener("macos", "/app/f/tool.app", true)).toEqual(["open", ["-R", "/app/f/tool.app"]]);
+  expect(opener("windows", "C:\\b\\song.mp3", true)).toEqual(["explorer", ["C:\\b\\song.mp3"]]);
+  expect(opener("windows", "C:\\b\\x.txt.exe", true)).toEqual(["explorer", ["/select,C:\\b\\x.txt.exe"]]);
+  expect(opener("windows", "C:\\b\\x.txt", false)).toEqual(["explorer", ["/select,C:\\b\\x.txt"]]);
+  // The same file once, and no more than a message takes.
+  const ten = [..."0123456789"].map((letter) => doc(letter));
+  expect(gathered([png()], [png(), doc()]).list.map((one: any) => one.name)).toEqual(["chart.png", "notes.txt"]);
+  expect(gathered(ten, [doc("e"), doc("f")])).toMatchObject({ left: 2, list: ten });
+
+  // Only links of the web, with a host and without a name or a password, are opened.
+  expect(webLink("https://example.com/a?b=1#c")).toEqual({ url: "https://example.com/a?b=1#c", host: "example.com" });
+  expect(webLink("HTTP://Example.com:8080/x")?.host).toBe("example.com");
+  expect(webLink("http://[::1]:8080/")?.host).toBe("[::1]");
+  for (const bad of ["file:///etc/passwd", "javascript:alert(1)", "ftp://example.com", "https://me:pw@example.com/", "https://evil.com\\@good.com/", "https:///x", "https://", "//example.com", "example.com", " https://example.com", "https://exa mple.com", `https://example.com/${"a".repeat(2050)}`, null, 7]) expect(webLink(bad)).toBeNull();
+
+  // A card has only what its shape has.
+  expect(cardOf({ kind: "link", title: "Plan", url: "https://example.com/plan", summary: "Three steps", script: "x" })).toEqual({ kind: "link", title: "Plan", summary: "Three steps", link: { url: "https://example.com/plan", host: "example.com" } });
+  expect(cardOf({ kind: "link", title: "Plan", url: "file:///etc/passwd" })).toMatchObject({ title: "Plan", link: null });
+  expect(cardOf({ kind: "items", items: [{ text: "Book", status: "done", url: "https://example.com" }, { text: "Pack", status: "exploded" }, { text: "" }, "x", null] }).items).toEqual([
+    { text: "Book", status: "done", link: { url: "https://example.com", host: "example.com" } }, { text: "Pack", status: null, link: null },
+  ]);
+  expect([150, -4, "half", 41.6].map((progress) => cardOf({ kind: "progress", label: "Index", progress }).progress)).toEqual([100, 0, 0, 42]);
+  expect(cardOf({ kind: "table", columns: ["A", "B"], rows: [["1", "2", "3"], ["4"], "x"] })).toMatchObject({ columns: ["A", "B"], rows: [["1", "2"], ["4", ""]] });
+  expect(cardOf({ kind: "handoff", to: "bob", what: "The tests" })).toEqual({ kind: "handoff", to: "bob", what: "The tests" });
+  expect([{ kind: "html", html: "<b>" }, { kind: "draft" }, null, "link", []].map(cardOf)).toEqual([null, null, null, null, null]);
+  expect(cardSaid({ kind: "progress", label: "Index", progress: 40 })).toBe("Index · 40%");
+  expect(cardSaid({ kind: "items", title: "Trip", items: [{ text: "Book", status: "done" }, { text: "Pack" }] })).toBe("Trip\n[x] Book\n[ ] Pack");
+
+  // The daemon's tools whose doing is in the chat have no line of their own, unless they failed. A harness's own tool of that name has.
+  const tool = (name: string, more: object = {}) => ({ name, status: "done", ...more });
+  expect([tool("mcp__herdr__say"), tool("mcp__herdr__attach"), tool("card", { via: "daemon" }), tool("mcp__herdr__react", { status: "running" })].map(quiet)).toEqual([true, true, true, true]);
+  expect([tool("mcp__herdr__say", { status: "failed" }), tool("say"), tool("mcp__other__say"), tool("mcp__herdr__list_bots"), tool("Bash")].map(quiet)).toEqual([false, false, false, false, false]);
+  expect(reactors(["bot:ada", "user", "bot:zed"], (id: string) => ({ ada: "Ada" }[id] ?? `@${id}`))).toBe("You, Ada, @zed");
+  // What was deleted carries nothing, and takes no reaction.
+  expect(carried(toBot(1, "x", { attachments: [doc()], reactions: [{ emoji: "👍", by: ["user"] }], deleted: true }))).toEqual({ entry: "m-m-1", files: [], reactions: [], edited: false, deleted: true, reacts: false });
+  expect(carried(used(2, "Bash", {})).reacts).toBe(false);
+});
+
+test("a timeline follows messages that change: edits, deletions, reactions and cards", () => {
+  const line = opened(leaf([toBot(1, "Meet at nine", { attachments: [doc()] }), wrote(2, "Noted: nine.", "msg:0"), carded(3, { kind: "progress", label: "Build", progress: 10 })], { cursor: "r-0" }));
+  const event = (n: number, more: object) => ({ cursor: `r-${n}`, conv: "bot:ada", at: WHEN, ...more });
+  expect(apply(line, event(1, { type: "edited", id: "m-m-1", body: { text: "Meet at ten", edited: true, delivery: "delivered", error: null } }))).toBe(true);
+  expect(shown(line, "ada")[0]).toMatchObject({ text: "Meet at ten", edited: true, own: true, entry: "m-m-1", files: [doc()] });
+  apply(line, event(2, { type: "reaction_added", id: "e-2", emoji: "👎", by: "user", body: { reactions: [{ emoji: "👎", by: ["user"] }] } }));
+  expect(shown(line, "ada")[1]).toMatchObject({ reactions: [{ emoji: "👎", by: ["user"] }], reacts: true, entry: "e-2" });
+  apply(line, event(3, { type: "reaction_removed", id: "e-2", emoji: "👎", by: "user", body: { reactions: [] } }));
+  expect(shown(line, "ada")[1].reactions).toEqual([]);
+  apply(line, event(4, { type: "card_updated", id: "e-3", body: { card: { kind: "progress", label: "Build", progress: 80 } } }));
+  expect(shown(line, "ada")[2]).toMatchObject({ rich: { progress: 80 }, kind: "reply", from: "ada" });
+  // Deleted: that there was one stays, and nothing of what it said.
+  apply(line, event(5, { type: "deleted", id: "m-m-1", body: { deleted: true } }));
+  expect(shown(line, "ada")[0]).toMatchObject({ deleted: true, text: "", files: [], own: false, reacts: false });
+  expect(JSON.stringify(line.entries[0])).not.toContain("Meet at");
+  // One that is not on the page, or of another conversation, changes nothing.
+  expect(apply(line, event(6, { type: "edited", id: "m-m-9", body: { text: "x" } }))).toBe(false);
+  expect(apply(line, { ...event(7, { type: "deleted", id: "e-2", body: { deleted: true } }), conv: "bot:bob" })).toBe(false);
+  // A file and a card of the bot's are something said to the person.
+  expect([showed(4, [png()]), carded(5, {}), used(6, "Bash", {})].map((entry) => timelineModule.said("bot:ada", entry))).toEqual([true, true, false]);
+
+  // A room's messages get who reacted, and what a bot showed there in its turn, from the room's timeline.
+  const at = (s: number) => `2026-12-22T09:00:0${s}.000Z`;
+  const messages = [{ message_id: "r1", from: "user", text: "@ada chart?", created_at: at(1) }, { message_id: "r2", from: "ada", text: "There.", created_at: at(5) }];
+  const entries = [
+    { id: "m-r0", kind: "text", author: "user", at: at(0), body: { text: "older" } }, { id: "m-r1", kind: "text", author: "user", at: at(1), body: { text: "@ada chart?", reactions: [{ emoji: "👀", by: ["bot:ada"] }] } },
+    { id: "e-7", kind: "text", author: "bot:ada", at: at(2), body: { text: "Looking.", source: "say" } }, { id: "e-8", kind: "attachment", author: "bot:ada", at: at(3), body: { attachments: [png()] } },
+    { id: "e-9", kind: "card", author: "bot:ada", at: at(4), body: { card: { kind: "handoff", to: "bob", what: "x" } } }, { id: "e-6", kind: "text", author: "bot:ada", at: "2026-12-22T08:00:00.000Z", body: { text: "from before the page", source: "say" } },
+    { id: "e-10", kind: "tool", author: "bot:ada", at: at(3), body: {} },
+  ];
+  const all = inRoom(messages, entries);
+  expect(all.map((one: any) => one.message_id)).toEqual(["r1", "e-7", "e-8", "e-9", "r2"]);
+  expect(all[0]).toMatchObject({ entry: "m-r1", reactions: [{ emoji: "👀", by: ["bot:ada"] }] });
+  expect(all[2]).toMatchObject({ from: "ada", attachments: [png()], shown: true });
+  expect(all[3].card).toEqual({ kind: "handoff", to: "bob", what: "x" });
+  expect(inRoom(messages, null)).toBe(messages);
+});
+
+test("files are picked or dropped on the chat, show before they are sent, and can go without a word", async () => {
+  const files = { "/home/me/chart.png": png(), "/home/me/notes.txt": doc() };
+  const d = timelines([]);
+  const sends: string[][] = [];
+  const s = await open({ props: { bot: "ada" }, look: { bots: [apart(), bob] }, picked: ["/home/me/chart.png"], answers: { ...d.answers, ...blobs(files), send: (args: string[]) => { sends.push(args); return ok({ message: {}, delivery: null }); } } });
+  expect(find(s.draw(), "bots-attached")).toBeNull();
+  expect(find(s.draw(), "bots-send").click).toBeUndefined();
+  // Picked from the menu beside the place to write.
+  await s.click("bots-plus");
+  expect(s.text("bots-plus-attach")).toBe("Attach files… Or drop them on the chat");
+  await s.click("bots-plus-attach");
+  expect(s.calls).toContainEqual(["blob", "add", "/home/me/chart.png"]);
+  // An image shows small, from the copy that the daemon made in the app's folder.
+  expect(s.calls).toContainEqual(["blob", "view", `b-${SHA("a")}`, "--app-home", "/home/me/.config/nightherd"]);
+  const thumb = find(s.draw(), "bots-attached-0").children[0];
+  expect([thumb.src, thumb.w, thumb.h]).toEqual([`data/bots-images/${SHA("a")}.png`, 78, 44]);
+  // Dropped on the chat: what is no file is said, and the rest is taken. The same file twice is once.
+  find(s.draw(), "bots-chat").drop({ paths: ["/home/me/notes.txt", "/home/me/Pictures", "/home/me/chart.png"] }, s.cx);
+  await s.settle();
+  expect(s.text("bots-attached")).toBe("notes.txt 2 KB");
+  expect(s.text()).toContain("Pictures: /home/me/Pictures is not a file");
+  expect(s.view.attached.get("bot:ada").map((one: any) => one.name)).toEqual(["chart.png", "notes.txt"]);
+  // One is taken off again.
+  await s.click("bots-attached-1-drop");
+  expect(s.view.attached.get("bot:ada").map((one: any) => one.name)).toEqual(["chart.png"]);
+  find(s.draw(), "bots-chat").drop({ paths: ["/home/me/notes.txt"] }, s.cx);
+  await s.settle();
+
+  // Sent without a word: the files are the message, named by what the daemon keeps them as, each with the name it has here.
+  await s.click("bots-send");
+  expect(sends[0].slice(0, 4)).toEqual(["send", "ada", "--client-id", expect.stringMatching(/^app-/)]);
+  expect(sends[0].slice(4)).toEqual(["--attach", `b-${SHA("a")}:chart.png`, "--attach", `b-${SHA("c")}:notes.txt`]);
+  expect(find(s.draw(), "bots-attached")).toBeNull();
+  // With words they follow the files, after `--`.
+  s.view.composer.type("-v is the flag");
+  find(s.draw(), "bots-chat").drop({ paths: ["/home/me/notes.txt"] }, s.cx);
+  await s.settle();
+  await s.click("bots-send");
+  expect(sends[1].slice(4)).toEqual(["--attach", `b-${SHA("c")}:notes.txt`, "--", "-v is the flag"]);
+
+  // A message takes ten files.
+  const many = Object.fromEntries([..."0123456789ef"].map((letter) => [`/f/${letter}`, doc(letter, { name: `${letter}.txt` })]));
+  Object.assign(s.answers, blobs(many));
+  find(s.draw(), "bots-chat").drop({ paths: Object.keys(many) }, s.cx);
+  await s.settle();
+  expect(s.view.attached.get("bot:ada")).toHaveLength(10);
+  expect(s.text()).toContain("A message takes 10 files: the rest was left out.");
+});
+
+test("a message that did not get out has its files back where it is written", async () => {
+  const s = await open({ props: { bot: "ada" }, answers: { ...timelines([]).answers, ...blobs({ "/f/a.png": png() }), send: no("failed", "the queue is full"), history: ok({ entries: [] }) } });
+  find(s.draw(), "bots-chat").drop({ paths: ["/f/a.png"] }, s.cx);
+  await s.settle();
+  s.view.composer.type("look");
+  await s.click("bots-send");
+  expect(s.view.composer.value()).toBe("look");
+  expect(s.view.attached.get("bot:ada").map((one: any) => one.id)).toEqual([`b-${SHA("a")}`]);
+  expect(s.text()).toContain("the queue is full");
+  // With a secret in it, it is held back with its files, and goes as it is when the person says so.
+  const sends: string[][] = [];
+  s.answers.send = (args: string[]) => { sends.push(args); return args.includes("--keep-secret") ? ok({ delivery: null }) : no("secret_found", "this looks like it has a secret in it: github_token (line 1). It was not sent."); };
+  await s.click("bots-send");
+  expect(s.text("bots-held")).toContain("Not sent");
+  expect(s.view.attached.get("bot:ada")).toHaveLength(1);
+  await s.click("bots-held-send");
+  expect(sends.at(-1)!.slice(4)).toEqual(["--keep-secret", "--attach", `b-${SHA("a")}:chart.png`, "--", "look"]);
+});
+
+test("a chat shows images in the room they ask for and other files as a line, and opens only what the daemon keeps", async () => {
+  const d = timelines([toBot(1, "Here", { attachments: [png(), doc()] }), showed(2, [png("d", { name: "made.png", width: 2000, height: 1000 })], "The chart"), showed(3, [png("e", { name: "big.png", bytes: 20 * 1024 * 1024 })])]);
+  const files = { a: png(), c: doc(), d: png("d", { name: "first.png" }), e: png("e", { at: "/home/me/.ssh/id_ed25519" }) };
+  const s = await open({ props: { bot: "ada" }, look: { bots: [apart(), bob] }, answers: { ...d.answers, ...blobs(files) } });
+  // The person's own: an image and a file, with the words below them.
+  const mine = find(s.draw(), "bots-file-m-m-1-0").children[0];
+  expect([mine.src, mine.w, mine.h]).toEqual([`data/bots-images/${SHA("a")}.png`, 298, 168]);
+  expect(s.text("bots-file-m-m-1-1")).toBe("notes.txt 2 KB");
+  expect(s.text("bots-msg-m-m-1")).toBe("notes.txt 2 KB Here");
+  // What the bot made is in the chat as its own bubble, with its line below it.
+  const made = find(s.draw(), "bots-file-e-2-0").children[0];
+  expect([made.src, made.w, made.h]).toEqual([`data/bots-images/${SHA("d")}.png`, 298, 149]);
+  expect(s.text("bots-msg-e-2")).toBe("The chart");
+  // One too large for the window is a line as any file.
+  expect(s.text("bots-file-e-3-0")).toBe("big.png 20 MB");
+  expect(s.calls.filter((call: string[]) => call[1] === "view").map((call: string[]) => call[2]).sort()).toEqual([`b-${SHA("a")}`, `b-${SHA("d")}`]);
+
+  // A press asks the daemon for a copy under the name the chat shows, whatever the bytes were first kept as, and hands
+  // that to the system: what is safe to open is opened, anything else is shown in its folder.
+  const app = "/home/me/.config/nightherd";
+  await s.click("bots-file-e-2-0");
+  expect(s.calls).toContainEqual(["blob", "open", `b-${SHA("d")}`, "--app-home", app, "--name=made.png"]);
+  expect(s.effects).toContainEqual(["exec", "xdg-open", `${app}/data/bots-files/${SHA("d")}/made.png`]);
+  await s.click("bots-file-m-m-1-1");
+  expect(s.effects).toContainEqual(["exec", "xdg-open", `${app}/data/bots-files/${SHA("c")}/notes.txt`]);
+  files.c.open = false;
+  s.effects.length = 0;
+  await s.click("bots-file-m-m-1-1");
+  expect(s.effects).toEqual([["exec", "xdg-open", `${app}/data/bots-files/${SHA("c")}`]]);
+  // Never a path that is not the daemon's copy, whatever is said of it.
+  s.effects.length = 0;
+  await s.click("bots-file-e-3-0");
+  expect(s.effects.filter(([what]: string[]) => what === "exec")).toEqual([]);
+  expect(s.text()).toContain("big.png is not where the daemon puts files to open, and is not opened.");
+  // Nothing of a chat is opened as a link.
+  expect(s.effects.some(([what]: string[]) => what === "open_url")).toBe(false);
+});
+
+test("a bot's cards are a link, a list, how far something is, a handing over and a table, and only links of the web open", async () => {
+  const task = { id: "t-1", bot: "ada", title: "Index", state: "running", harness: "claude" };
+  const d = timelines([
+    carded(1, { kind: "link", title: "The plan", summary: "Three steps", url: "https://example.com/plan" }),
+    carded(2, { kind: "items", title: "Trip", items: [{ text: "Book", status: "done", url: "https://example.com/book" }, { text: "Pack", status: "doing" }, { text: "Local", url: "file:///etc/passwd" }] }),
+    carded(3, { kind: "progress", label: "Indexing", progress: 40, task: "t-1" }), carded(4, { kind: "handoff", to: "bob", what: "The failing tests" }),
+    carded(5, { kind: "table", title: "Prices", columns: ["Item", "Cost"], rows: [["Tea", "3"], ["Cake", "5"]] }), carded(6, { kind: "link", title: "Odd", url: "javascript:alert(1)" }),
+    carded(7, { kind: "html", html: "<script>x</script>" }), carded(8, { kind: "progress", label: "Other", progress: 5, task: "t-9" }),
+  ]);
+  const s = await open({ props: { bot: "ada" }, look: { bots: [apart(), bob], tasks: [task, { ...task, id: "t-9", bot: "bob" }] }, answers: { ...d.answers, "task stop": ok({}) } });
+  expect(s.text("bots-card-e-1")).toBe("The plan Three steps example.com");
+  await s.click("bots-card-link-e-1");
+  expect(s.effects).toContainEqual(["open_url", "https://example.com/plan"]);
+  expect(s.text("bots-card-e-2")).toBe("Trip Book example.com Pack Local");
+  await s.click("bots-card-item-e-2-0");
+  expect(s.effects.filter(([what]: string[]) => what === "open_url").at(-1)).toEqual(["open_url", "https://example.com/book"]);
+  expect(find(s.draw(), "bots-card-item-e-2-0").tip).toBe("Done");
+  // What is no link of the web is words, and nothing to press.
+  expect(find(s.draw(), "bots-card-item-e-2-2").click).toBeUndefined();
+  expect(find(s.draw(), "bots-card-link-e-6")).toBeNull();
+  expect(s.text("bots-card-e-6")).toBe("Odd Its link is not one of the web, and is not opened");
+  // A shape this window does not know shows nothing of itself.
+  expect(s.text("bots-card-e-7")).toBe("A card that this window cannot show.");
+  // How far a job of its own is, with the way to stop it while it runs. Another bot's job is not stopped from here.
+  expect(s.text("bots-card-e-3")).toBe("Indexing 40% Stop");
+  expect(find(s.draw(), "bots-card-stop-e-8")).toBeNull();
+  await s.click("bots-card-stop-e-3");
+  expect(s.calls).toContainEqual(["task", "stop", "t-1"]);
+  expect(s.text("bots-card-e-4")).toBe("Handed to Bob The failing tests");
+  expect(s.text("bots-card-e-5")).toBe("Prices Item Cost Tea 3 Cake 5");
+  // A card is copied as its words.
+  find(s.draw(), "bots-msg-e-5").point(true, s.cx);
+  await s.click("bots-copy-e-5");
+  expect(s.effects).toContainEqual(["copy", "Prices\nItem\tCost\nTea\t3\nCake\t5"]);
+
+  // It changes where it stands, and once the job is over there is nothing to stop.
+  await d.follow(s);
+  await d.happen(s, { type: "card_updated", id: "e-3", body: { card: { kind: "progress", label: "Indexing", progress: 100, task: "t-1" } } });
+  s.look.tasks = [];
+  s.view.tick(s.cx, true);
+  await s.settle();
+  expect(s.text("bots-card-e-3")).toBe("Indexing 100%");
+});
+
+test("the person reacts to a message and takes it back, and sees who reacted with what", async () => {
+  const d = timelines([toBot(1, "Thanks"), wrote(2, "Welcome.", "msg:0", { reactions: [{ emoji: "👍", by: ["user"] }, { emoji: "🎉", by: ["bot:ada", "user"] }] }), used(3, "Bash", {})]);
+  let reactions: any[] = [{ emoji: "👍", by: ["user"] }];
+  const react = (args: string[]) => {
+    reactions = args.includes("--remove") ? reactions.filter((one) => one.emoji !== args[3]) : [...reactions, { emoji: args[3], by: ["user"] }];
+    return ok({ conv: args[1], entry: args[2], emoji: args[3], changed: true, reactions });
+  };
+  const s = await open({ props: { bot: "ada" }, look: { bots: [apart(), bob] }, answers: { ...d.answers, react } });
+  expect(s.text("bots-reactions-e-2")).toBe("👍 1 🎉 2");
+  expect(find(s.draw(), "bots-reaction-e-2-1").tip).toBe("You, Ada reacted with 🎉");
+  expect(find(s.draw(), "bots-reactions-m-m-1")).toBeNull();
+  // A press on one of the person's own takes it off.
+  await s.click("bots-reaction-e-2-0");
+  expect(s.calls).toContainEqual(["react", "bot:ada", "e-2", "👍", "--remove"]);
+  expect(s.text("bots-reactions-e-2")).toBe("");
+  // From the menu beside a message, also on the person's own.
+  find(s.draw(), "bots-msg-m-m-1").point(true, s.cx);
+  await s.click("bots-react-m-m-1");
+  await s.click("bots-react-m-m-1-👎");
+  expect(s.calls).toContainEqual(["react", "bot:ada", "m-m-1", "👎"]);
+  expect(s.text("bots-reactions-m-m-1")).toBe("👎 1");
+  // A bot's reaction comes as it happens.
+  await d.follow(s);
+  await d.happen(s, { type: "reaction_added", id: "m-m-1", emoji: "👀", by: "bot:ada", body: { reactions: [{ emoji: "👎", by: ["user"] }, { emoji: "👀", by: ["bot:ada"] }] } });
+  expect(s.text("bots-reactions-m-m-1")).toBe("👎 1 👀 1");
+  expect(find(s.draw(), "bots-reaction-m-m-1-1").tip).toBe("Ada reacted with 👀");
+  await d.happen(s, { type: "reaction_removed", id: "m-m-1", emoji: "👀", by: "bot:ada", body: { reactions: [{ emoji: "👎", by: ["user"] }] } });
+  expect(s.text("bots-reactions-m-m-1")).toBe("👎 1");
+});
+
+test("the person edits and deletes their own messages, and is told what a bot that had read one still remembers", async () => {
+  const d = timelines([toBot(1, "Meet at nine"), wrote(2, "Noted: nine.", "msg:0"), toBot(3, "And bring tea", { delivery: "queued" })]);
+  const token = `ghp_${"e5".repeat(18)}`;
+  const edit = (args: string[]) => {
+    if (args.at(-1)!.includes(token) && !args.includes("--keep-secret")) return no("secret_found", "this looks like it has a secret in it: github_token (line 1). It was not sent. Keep it in the vault instead.");
+    d.page.entries = d.page.entries.map((one: any) => one.id === args[3] ? { ...one, body: { ...one.body, text: args.at(-1), edited: true } } : one);
+    return ok({ conv: args[2], entry: args[3], changed: true, told: args[3] === "m-m-1" ? ["ada"] : [], queued: args[3] !== "m-m-1" });
+  };
+  const remove = (args: string[]) => {
+    d.page.entries = d.page.entries.map((one: any) => one.id === args[3] ? { ...one, body: { deleted: true, delivery: one.body.delivery } } : one);
+    return ok({ conv: args[2], entry: args[3], deleted: true, told: args[3] === "m-m-1" ? ["ada"] : [], cancelled: args[3] === "m-m-1" ? [] : ["ada"] });
+  };
+  const s = await open({ props: { bot: "ada" }, look: { bots: [apart(), bob] }, answers: { ...d.answers, "message edit": edit, "message delete": remove, "bot start": ok({ started: true }) } });
+  // Only the person's own are changed.
+  find(s.draw(), "bots-msg-e-2").point(true, s.cx);
+  expect(find(s.draw(), "bots-edit-e-2")).toBeNull();
+  expect(find(s.draw(), "bots-delete-e-2")).toBeNull();
+
+  // One that still waits: the bot reads the new text, and there is nothing more to say.
+  find(s.draw(), "bots-msg-m-m-3").point(true, s.cx);
+  await s.click("bots-edit-m-m-3");
+  expect(s.view.editing.state.value()).toBe("And bring tea");
+  expect(find(s.draw(), "bots-edit-save").click).toBeUndefined();
+  s.view.editing.state.type(`And bring ${token}`);
+  await s.click("bots-edit-save");
+  // Held back for a secret, as a message that is sent.
+  expect(s.text("bots-editing-held")).toBe("Not saved: this looks like it has a secret in it (github_token). Take it out, or save it as it is.");
+  expect(s.calls.filter((call: string[]) => call[1] === "edit")).toHaveLength(1);
+  s.view.editing.state.type("-- and bring cake");
+  expect(find(s.draw(), "bots-editing-held")).toBeNull();
+  await s.click("bots-edit-save");
+  expect(s.calls).toContainEqual(["message", "edit", "bot:ada", "m-m-3", "--", "-- and bring cake"]);
+  expect(s.view.editing).toBeNull();
+  find(s.draw(), "bots-msg-m-m-3").point(false, s.cx);
+  expect(s.text("bots-msg-m-m-3")).toBe("-- and bring cake Queued Edited");
+  expect(find(s.draw(), "bots-remembers")).toBeNull();
+
+  // One that the bot had read: the chat shows the new text, and the person is told what its session still holds.
+  find(s.draw(), "bots-msg-m-m-1").point(true, s.cx);
+  await s.click("bots-edit-m-m-1");
+  s.view.editing.state.type("Meet at ten");
+  await s.click("bots-edit-save");
+  find(s.draw(), "bots-msg-m-m-1").point(false, s.cx);
+  expect(s.text("bots-msg-m-m-1")).toBe("Meet at ten Edited");
+  expect(s.text("bots-remembers")).toBe("Ada had already read it This chat shows the new text, and it is told so at its next turn. Its session still remembers what you wrote before. A new session starts without it, and ends what it is at now. Keep the session Start a new session");
+  await s.click("bots-remembers-keep");
+  expect(find(s.draw(), "bots-remembers")).toBeNull();
+  expect(s.calls.some((call: string[]) => call[0] === "bot" && call[1] === "start")).toBe(false);
+
+  // Deleting takes a second press, and what was said is gone from the chat.
+  find(s.draw(), "bots-msg-m-m-1").point(true, s.cx);
+  await s.click("bots-delete-m-m-1");
+  expect(s.calls.some((call: string[]) => call[1] === "delete")).toBe(false);
+  expect(find(s.draw(), "bots-delete-m-m-1").tip).toBe("Delete it for good");
+  await s.click("bots-delete-m-m-1");
+  expect(s.calls).toContainEqual(["message", "delete", "bot:ada", "m-m-1"]);
+  expect(s.text("bots-msg-m-m-1")).toStartWith("You deleted a message");
+  expect(s.text()).not.toContain("Meet at");
+  expect(s.text("bots-remembers")).toStartWith("Ada had already read it It is gone from this chat");
+  // A new session begins without it: only the person starts one.
+  await s.click("bots-remembers-new");
+  expect(s.calls).toContainEqual(["bot", "start", "ada", "--new"]);
+  expect(find(s.draw(), "bots-remembers")).toBeNull();
+  expect(s.text()).toContain("Ada began anew, with what this chat has now.");
+  // Another window's edit and deletion come as they happen.
+  await d.follow(s);
+  await d.happen(s, { type: "edited", id: "m-m-3", body: { text: "Bring both", edited: true } });
+  expect(s.text("bots-msg-m-m-3")).toBe("Bring both Queued Edited");
+  await d.happen(s, { type: "deleted", id: "m-m-3", body: { deleted: true, delivery: "cancelled" } });
+  expect(s.text("bots-msg-m-m-3")).toStartWith("You deleted a message");
+});
+
+test("what a bot says and shows in between is in the chat as it happens, without a line for the tool that did it", async () => {
+  const d = timelines([toBot(1, "Chart, please")]);
+  const s = await open({ props: { bot: "ada" }, look: { bots: [apart(), bob] }, answers: { ...d.answers, ...blobs({ a: png() }) } });
+  await d.follow(s);
+  await d.happen(s, { type: "turn_started", turn: "m-1" },
+    added(used(2, "mcp__herdr__say", { text: "On it." }, { status: "done", duration_ms: 3 })), added(wrote(3, "On it.", undefined as any, { source: "say" })),
+    added(used(4, "mcp__herdr__attach", { path: "chart.png" }, { status: "done", duration_ms: 9 })), added(showed(5, [png()], "The chart")),
+    added(used(6, "mcp__herdr__card", { kind: "link" }, { status: "done" })), added(carded(7, { kind: "link", title: "Source", url: "https://example.com/data" })),
+    added(used(8, "mcp__herdr__react", { emoji: "👍" }, { status: "done" })), { type: "reaction_added", id: "m-m-1", emoji: "👍", by: "bot:ada", body: { reactions: [{ emoji: "👍", by: ["bot:ada"] }] } },
+    added(used(9, "mcp__herdr__attach", { path: "/home/me/.ssh/id_ed25519" }, { status: "failed", duration_ms: 2, output: "that is where keys are kept" })));
+  const said = find(s.draw(), "bots-log-bot:ada").children.map((one: any) => textOf(one)).filter(Boolean);
+  // A word in between is a bubble like any other, the image is in the chat, and only the tool that failed has a line.
+  expect(said).toEqual([expect.stringContaining("Chart, please"), "On it.", "The chart", "Source example.com", "attach /home/me/.ssh/id_ed25519 Failed · 2 ms", "Working"]);
+  expect(s.text("bots-reactions-m-m-1")).toBe("👍 1");
+  // The image that just came has its copy by now.
+  expect(find(s.draw(), "bots-file-e-5-0").children[0].src).toBe(`data/bots-images/${SHA("a")}.png`);
+});
+
+test("a room shows files, reactions and what a bot showed there, and follows what changes", async () => {
+  const at = (n: number) => `2026-12-22T09:00:0${n}.000Z`;
+  let messages: any[] = [
+    { message_id: "m1", from: "user", hop: 0, text: "@ada chart?", created_at: at(1), attachments: [doc()], mentions: {}, targets: [{ bot: "ada", state: "delivered" }] },
+    { message_id: "m2", from: "ada", hop: 1, text: "There.", created_at: at(5), mentions: {}, targets: [] },
+  ];
+  const room = (id: string, kind: string, author: string, n: number, body: object) => ({ id, kind, author, at: at(n), conv: "room:design", seq: n, body });
+  const d = timelines();
+  d.page = leaf([room("m-m1", "text", "user", 1, { text: "@ada chart?", reactions: [{ emoji: "👀", by: ["bot:ada"] }] }), room("e-3", "attachment", "bot:ada", 3, { attachments: [png()], text: "As asked" }),
+    room("e-4", "card", "bot:ada", 4, { card: { kind: "handoff", to: "bob", what: "The rest" } }), room("m-m2", "text", "bot:ada", 5, { text: "There." })], { conv: "room:design" });
+  const s = await open({ props: { room: "design" }, answers: {
+    ...d.answers, ...blobs({ a: png(), c: doc() }), "room history": () => ok({ room: design, messages }), "room send": ok({}),
+    react: (args: string[]) => ok({ conv: args[1], entry: args[2], emoji: args[3], changed: true, reactions: [] }),
+    "message edit": ok({ changed: true, told: ["ada", "bob"] }), "message delete": ok({ deleted: true, told: [], cancelled: [] }), "bot start": ok({}),
+  } });
+  expect(s.calls).toContainEqual(["timeline", "room:design", "--limit", "200"]);
+  expect(find(s.draw(), "bots-log-room:design").children.map((one: any) => textOf(one)).filter(Boolean)).toEqual([
+    expect.stringContaining("notes.txt 2 KB @ada chart? 👀 1"), expect.stringContaining("As asked"), "Handed to Bob The rest", "There.",
+  ]);
+  expect(find(s.draw(), "bots-file-e-3-0").children[0].src).toBe(`data/bots-images/${SHA("a")}.png`);
+  // The person reacts to what a bot showed, and edits their own: both by the room's conversation.
+  find(s.draw(), "bots-msg-e-3").point(true, s.cx);
+  expect(find(s.draw(), "bots-edit-e-3")).toBeNull();
+  await s.click("bots-react-e-3");
+  await s.click("bots-react-e-3-🎉");
+  expect(s.calls).toContainEqual(["react", "room:design", "e-3", "🎉"]);
+  find(s.draw(), "bots-msg-m1").point(true, s.cx);
+  await s.click("bots-edit-m1");
+  s.view.editing.state.type("@ada the other chart?");
+  await s.click("bots-edit-save");
+  expect(s.calls).toContainEqual(["message", "edit", "room:design", "m-m1", "--", "@ada the other chart?"]);
+  // Every member that had read it is named, and begins anew if the person says so.
+  expect(s.text("bots-remembers")).toStartWith("Ada, Bob had already read it This chat shows the new text, and they are told so at their next turn.");
+  await s.click("bots-remembers-new");
+  expect(s.calls.filter((call: string[]) => call[1] === "start")).toEqual([["bot", "start", "ada", "--new"], ["bot", "start", "bob", "--new"]]);
+  // Files go with a room's message as with a bot's.
+  find(s.draw(), "bots-chat").drop({ paths: ["c"] }, s.cx);
+  await s.settle();
+  await s.click("bots-send");
+  expect(s.calls.find((call: string[]) => call[1] === "send")!.slice(5)).toEqual(["--attach", `b-${SHA("c")}:notes.txt`]);
+  // What changes in it is read again as it happens: here, the person deleted their message in another window.
+  await d.follow(s);
+  messages = [{ ...messages[0], text: "", attachments: null, deleted: true }, messages[1]];
+  const reads = () => s.calls.filter((call: string[]) => call[0] === "room" && call[1] === "history").length, before = reads();
+  await d.happen(s, { type: "deleted", id: "m-m1", conv: "room:design", body: { deleted: true } });
+  expect(reads()).toBe(before + 1);
+  expect(s.text("bots-msg-m1")).toStartWith("You deleted a message");
+  expect(s.text()).not.toContain("chart?");
+});
+
+test("with a daemon from before, a chat is as it was: nothing to attach, to react with or to change", async () => {
+  const entries = [
+    { event: "queued", at: "t1", message: { message_id: "m1", bot: "ada", from: "user", kind: "message", state: "delivered", text: "hi" } },
+    { event: "queued", at: "t2", message: { message_id: "m2", bot: "ada", from: "user", kind: "message", state: "queued", text: "", attachments: [doc()] } },
+  ];
+  const old = no("unknown_op", "unknown operation");
+  const s = await open({ props: { bot: "ada" }, answers: { history: ok({ entries }), timeline: old, events: old, blob: old, react: old, message: old } });
+  expect(s.text("bots-msg-in-m1")).toBe("hi");
+  find(s.draw(), "bots-msg-in-m1").point(true, s.cx);
+  for (const id of ["bots-react-in-m1", "bots-edit-in-m1", "bots-delete-in-m1"]) expect(find(s.draw(), id)).toBeNull();
+  expect(find(s.draw(), "bots-copy-in-m1")).not.toBeNull();
+  await s.click("bots-plus");
+  expect(find(s.draw(), "bots-plus-attach")).toBeNull();
+  // A file that is dropped all the same is not taken, and the person is told why.
+  find(s.draw(), "bots-chat").drop({ paths: ["/f/a.png"] }, s.cx);
+  await s.settle();
+  expect(s.text()).toContain("a.png: The nightherd-botd that runs is from before this. Start it again to update it.");
+  expect(find(s.draw(), "bots-attached")).toBeNull();
+  // Read from the bot's log, as without a daemon, a message of files alone still shows them.
+  expect(s.text("bots-msg-in-m2")).toBe("notes.txt 2 KB Queued");
+  // A room without a timeline is its messages.
+  const r = await open({ props: { room: "design" }, answers: { "room history": ok({ room: design, messages: [{ message_id: "m1", from: "user", text: "hello", created_at: "", mentions: {}, targets: [] }] }), timeline: old, events: old } });
+  expect(r.text("bots-msg-m1")).toBe("hello");
+  find(r.draw(), "bots-msg-m1").point(true, r.cx);
+  expect(find(r.draw(), "bots-react-m1")).toBeNull();
 });

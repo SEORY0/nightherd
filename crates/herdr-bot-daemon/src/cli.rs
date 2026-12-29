@@ -95,6 +95,9 @@ Bots
   bot context <id>          what it is told of its part, persona, memory and skills
   bot start <id>            open its session or start its terminal if it has none
       [--restart]           end the running one first
+      [--new]               end the running one, and begin a new conversation in
+                            place of going on with the last: it is told what the
+                            chat has, so nothing of what you deleted. Only you
   bot stop <id>             stop all of its work, for good: its turn, its subagents,
                             the runs of its routines, what waits for it, and what
                             it handed to other bots. Says what it could not confirm
@@ -103,10 +106,16 @@ Bots
       [--kill]              end its terminal too
 
 Messages
-  send <bot> <text>         queue a message; it is typed once the bot is idle or done.
+  send <bot> [<text>]       queue a message; it is typed once the bot is idle or done.
                             Yours goes to a bot at work at once: into its work where
                             its harness takes that, and else its work is stopped
                             for it. One too long to type goes to a terminal as a file
+      --attach <path|blob>  a file or an image to go with it, or the id of a blob;
+                            more than once for several, and then the text can be
+                            left out. A harness that takes images in a message
+                            is shown the image; any other is told where the file is.
+                            <blob>:<name> gives a blob the name it has in this
+                            message, when it was kept before under another
       --keep-secret         send it although it looks like it has a password or a
                             token in it. Without this such a message is not sent
                             (code secret_found): keep the secret in the vault
@@ -116,6 +125,24 @@ Messages
       --client-id <key>     sending the same key again returns the first message
       --now                 try to deliver at once
                             (text - reads standard input)
+  blob add <path> [--name <name>]
+                            keep a copy of a file for a chat, by what is in it: the
+                            same file twice is one blob. Prints its id (b-<sha256>),
+                            name, kind and size. At most 25 MB, and only a file
+  blob get <id>             what is known of a blob, and where its bytes are
+  blob view <id> --app-home <dir>
+                            put a copy of an image where a window of the app shows
+                            it from, and print that path from the app's home:
+                            data/bots-images/<sha256>.<ending>. PNG, JPEG, GIF
+                            and WebP of at most 16 MB
+  blob open <id> --app-home <dir> [--name <name>]
+                            put a copy of a file under its own name (or <name>)
+                            into a folder of its own in the app's home, and print
+                            open or reveal, and that path from the app's home:
+                            data/bots-files/<sha256>/<name>. open for kinds that
+                            are safe to open (images, PDF, text, Markdown, CSV,
+                            JSON, sound and video); anything else is only to be
+                            shown in its folder
   queue list [--bot <id>] [--all]
                             undelivered messages; --all: delivered ones too
   queue flush [--bot <id>]  try to deliver now, without waiting out a backoff
@@ -158,8 +185,9 @@ Rooms
   room leave <room> <bot>   (or remove-member)
   room stop <room> <bot>    take back what the room still has queued for the bot
       [--interrupt]         and stop the turn a message of the room began in it
-  room send <room> <text>   record a message and queue it for every member it
+  room send <room> [<text>] record a message and queue it for every member it
                             mentions: @<bot>, @everyone; @user is you
+      --attach <path|blob>  as for send, for a message of yours
       --from <bot>          a member speaks (default: user)
       --hop <n>             how many bots answered bots before this (default 0)
       --turn-id <id>        the turn this belongs to (default: a new one, or for a
@@ -464,6 +492,8 @@ fn run(mut args: Vec<String>) -> Result<()> {
         "channel",
         "vault",
         "draft",
+        "blob",
+        "message",
         "review",
         "settings",
         "autostart",
@@ -520,6 +550,9 @@ fn run(mut args: Vec<String>) -> Result<()> {
         ("channel", _) => channels::run(context, &action, args),
         ("vault", _) => safety::vault(context, &action, args),
         ("draft", _) => safety::draft(context, &action, args),
+        ("blob", _) => chat::blob(context, &action, args),
+        ("message", _) => chat::message(context, &action, args),
+        ("react", _) => chat::react(context, args),
         ("audit", _) => safety::audit(context, args),
         ("review", _) => safety::review(context, &action, args),
         ("overview", _) => background::overview(context, args),
@@ -727,10 +760,15 @@ fn bot_status(context: &mut Context, args: Vec<String>) -> Result<()> {
 }
 
 fn bot_start(context: &mut Context, args: Vec<String>) -> Result<()> {
-    let ([id], args) = plain(context, args, ["id"], &[], &["restart"])?;
+    let ([id], args) = plain(context, args, ["id"], &[], &["restart", "new"])?;
     let request = Request::new("bot.start")
         .with("id", id)
         .with("restart", args.switch("restart"));
+    // Only the person has a bot begin anew, so who asks is said.
+    let request = match args.switch("new") {
+        true => by_caller(request.with("anew", true)),
+        false => request,
+    };
     context.show(&request, |body| {
         let how = if body["started"] == true {
             "started"
@@ -790,7 +828,7 @@ fn bot_delete(context: &mut Context, args: Vec<String>) -> Result<()> {
 
 // Messages
 
-const MESSAGE_VALUES: [&str; 2] = ["client-id", "from"];
+const MESSAGE_VALUES: [&str; 3] = ["client-id", "from", "attach"];
 
 /// `<bot> <text>`, where the text may follow `--` to start with dashes.
 fn message(
@@ -804,9 +842,17 @@ fn message(
     let mut args = Args::parse(args, values, switches)?;
     context.json |= args.switch("json");
     args.positional.extend(args.rest.take().unwrap_or_default());
+    // Files can stand for the text.
+    let files = attached(&args)?;
+    if !files.is_empty() && args.positional.len() == 1 {
+        args.positional.push(String::new());
+    }
     let [recipient, text] = args.exactly([to, "text"])?;
     let text = or_stdin(text)?;
     let mut request = Request::new(op).with(to, recipient).with("text", text);
+    if !files.is_empty() {
+        request = request.with("attachments", files);
+    }
     if switches.contains(&"now") {
         request = request.with("deliver", args.switch("now"));
     }
@@ -816,6 +862,32 @@ fn message(
         None => request.with("message_id", new_message_id(time::now_ms())),
     };
     Ok((request, args))
+}
+
+/// What `--attach` names, each time it is given: the id of a blob as it is,
+/// `<blob>:<name>` for a blob under the name it has in this message, and a
+/// path made whole from here, since the daemon runs somewhere else.
+fn attached(args: &Args) -> Result<Vec<Value>> {
+    use herdr_bot_daemon::blobs::is_id;
+    let named = args.values.iter().filter(|(name, _)| name == "attach");
+    let whole = |(_, file): &(String, String)| {
+        if is_id(file) {
+            return Ok(json!(file));
+        }
+        match file.split_once(':') {
+            Some((id, name)) if is_id(id) && !name.trim().is_empty() => Ok(json!({ "id": id, "name": name })),
+            Some((id, _)) if is_id(id) => Ok(json!(id)),
+            _ => Ok(json!(whole_path(file)?)),
+        }
+    };
+    named.map(whole).collect()
+}
+
+/// A path as the daemon finds it: from the folder this command runs in.
+fn whole_path(path: &str) -> Result<String> {
+    let whole = std::path::absolute(path);
+    let whole = whole.map_err(|e| failed("invalid", format!("{path}: {e}")))?;
+    Ok(whole.to_string_lossy().into_owned())
 }
 
 /// `-` is standard input.
@@ -853,7 +925,7 @@ fn send(context: &mut Context, args: Vec<String>) -> Result<()> {
 }
 
 fn dm(context: &mut Context, args: Vec<String>) -> Result<()> {
-    let (request, args) = message(context, args, "dm", "to", &MESSAGE_VALUES, &["now", "ask"])?;
+    let (request, args) = message(context, args, "dm", "to", &["client-id", "from"], &["now", "ask"])?;
     let Some(from) = args.value("from") else {
         return usage("dm needs --from <bot>");
     };
@@ -1080,7 +1152,7 @@ fn room_member(context: &mut Context, args: Vec<String>, op: &str) -> Result<()>
 }
 
 fn room_send(context: &mut Context, args: Vec<String>) -> Result<()> {
-    let values = ["client-id", "from", "hop", "turn-id"];
+    let values = ["client-id", "from", "hop", "turn-id", "attach"];
     let (mut request, args) = message(context, args, "room.send", "room", &values, &["keep-secret"])?;
     if args.switch("keep-secret") {
         request = request.with("keep_secret", true);

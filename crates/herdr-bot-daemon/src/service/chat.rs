@@ -67,7 +67,7 @@ pub(super) struct Chat {
 }
 
 impl Service {
-    fn at(&self) -> String {
+    pub(super) fn at(&self) -> String {
         time::rfc3339(self.now())
     }
 
@@ -82,6 +82,14 @@ impl Service {
         let added = self.timeline.append(&bot_conv(bot), new, &self.at());
         added
             .inspect_err(|e| eprintln!("nightherd-botd: cannot add to the timeline of {bot}: {e}"))
+            .ok()
+    }
+
+    /// The same for any conversation: a bot's own, or a room's.
+    pub(super) fn chat_add_to(&self, conv: &str, new: NewEntry) -> Option<Entry> {
+        let added = self.timeline.append(conv, new, &self.at());
+        added
+            .inspect_err(|e| eprintln!("nightherd-botd: cannot add to the timeline of {conv}: {e}"))
             .ok()
     }
 
@@ -170,7 +178,7 @@ impl Service {
     // What the person asks for
 
     /// The conversation a request names, if there is such a bot or room.
-    fn conv(&self, params: &Params) -> Result<String, ServiceError> {
+    pub(super) fn conv(&self, params: &Params) -> Result<String, ServiceError> {
         let conv = params.text("conv")?;
         match conv.split_once(':') {
             Some(("bot", id)) => drop(registry::load(&self.home, id)?),
@@ -325,11 +333,13 @@ impl Service {
         let config = registry::load(&self.home, &bot)?;
         let tool = params.text("tool")?;
         let own = self.owner(&params)?.is_some_and(|(_, owner)| owner == bot);
-        if !own || config.driver.is_some_and(Driver::structured) || catalog::find(&tool).is_none() || tool == catalog::REPLY {
+        let ok = params.optional("ok")?.unwrap_or(true);
+        // What a `say`, an `attach`, a `card` or a `react` that worked did is in the chat already.
+        let shows_itself = tool == catalog::REPLY || (ok && catalog::SHOWS_ITSELF.contains(&tool.as_str()));
+        if !own || config.driver.is_some_and(Driver::structured) || catalog::find(&tool).is_none() || shows_itself {
             return Ok(json!({ "bot": bot, "noted": false }));
         }
         let args = params.optional::<Value>("args")?.unwrap_or(Value::Null);
-        let ok = params.optional("ok")?.unwrap_or(true);
         let output = params.optional::<String>("output")?.unwrap_or_default();
         let ms = params.optional("ms")?.unwrap_or(0);
         let mut body = Self::tool_body(&tool, &args, Some((ok, &output, ms)));

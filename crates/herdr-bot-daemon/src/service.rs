@@ -33,13 +33,15 @@ use crate::settings::{KeepAwake, Settings, shares};
 use crate::shell::quoted;
 use crate::store::{
     Event, Kind, MAX_SESSION_TEXT_BYTES, Message, NewMessage, NewReply, State,
-    Store, Trail, Turn, mark, new_message_id, preview, validate_message_id, validate_text,
+    MAX_TEXT_BYTES, Store, Trail, Turn, mark, new_message_id, preview, validate_attached,
+    validate_message_id,
 };
 use crate::tasks;
 use crate::time;
 use crate::work;
 
 mod assistant;
+mod attachments;
 mod channels;
 mod chat;
 mod choices;
@@ -50,6 +52,7 @@ mod knowledge;
 mod overview;
 mod questions;
 mod review;
+mod rich;
 mod routines;
 mod safety;
 mod sessions;
@@ -354,6 +357,10 @@ pub struct Service {
     timeline: Arc<crate::timeline::Timeline>,
     events: Arc<crate::events::Events>,
     chat: chat::Chat,
+    /// What each bot put into its chat in its turn, for the limits of `attach` and `say`.
+    shown: attachments::Shown,
+    /// What bots are still to be told of edits, deletions and reactions.
+    rich: rich::Rich,
     /// What was decided, changed and refused.
     audit: crate::audit::Audit,
     /// Where secrets are kept.
@@ -416,6 +423,8 @@ impl Service {
             timeline,
             events,
             chat: chat::Chat::default(),
+            shown: attachments::Shown::default(),
+            rich: rich::Rich::default(),
         };
         // Deliveries of room messages that a crash kept from being queued.
         {
@@ -587,6 +596,17 @@ impl Service {
             "timeline.seen" => self.timeline_seen(params),
             "turn.continue" => self.turn_continue(params),
             "tool.note" => self.tool_note(params),
+            "blob.add" => self.blob_add(params),
+            "blob.get" => self.blob_get(params),
+            "blob.view" => self.blob_view(params),
+            "blob.open" => self.blob_open(params),
+            "chat.attach" => self.chat_attach(params),
+            "chat.say" => self.chat_say(params),
+            "chat.card" => self.chat_card(params),
+            "chat.react" => self.chat_react(params),
+            "reaction.set" => self.reaction_set(params),
+            "message.edit" => self.message_edit(params),
+            "message.delete" => self.message_delete(params),
             "room.create" => self.room_create(params),
             "room.list" => self.room_list(params),
             "room.show" => self.room_show(params),
@@ -1034,10 +1054,16 @@ impl Service {
     /// its session. `restart` ends a running one first, e.g. for its new
     /// settings: a session then goes on with the same conversation.
     fn bot_start(&self, params: Params) -> Reply {
-        params.only(&["id", "restart"])?;
+        params.only(&["id", "restart", "anew", "caller"])?;
         let id = params.text("id")?;
         let config = registry::load(&self.home, &id)?;
-        let restart = params.flag("restart")?;
+        // Anew: the one that runs is ended, and the next one does not go on with its conversation.
+        // It begins with what the chat still has, so without what the person deleted. Only the person says so.
+        let anew = params.flag("anew")?;
+        if anew {
+            self.person_only(&params)?;
+        }
+        let restart = params.flag("restart")? || anew;
         let in_session = config.driver.is_some_and(Driver::structured);
         if restart {
             let _launching = self.launching.lock().unwrap();
@@ -1061,10 +1087,16 @@ impl Service {
             if restart {
                 self.close_session(&id, true);
             }
+            if anew {
+                self.session_anew(&id);
+            }
             let (_, started) = self.ensure_session(&config, driver)?;
             return Ok(
                 json!({ "id": id, "driver": driver, "terminal": null, "session": self.session_json(&config), "started": started }),
             );
+        }
+        if anew {
+            self.forget_conversation(&id);
         }
         let (terminal, started) = self.ensure_terminal(&config)?;
         Ok(
@@ -1163,7 +1195,7 @@ impl Service {
     // Messages
 
     fn message_send(&self, params: Params) -> Reply {
-        params.only(&["bot", "text", "message_id", "client_id", "deliver", "keep_secret"])?;
+        params.only(&["bot", "text", "message_id", "client_id", "deliver", "keep_secret", "attachments"])?;
         self.no_secret(&params)?;
         // A word to stop, to a bot with something to stop, is not for the bot to read.
         if let Some(stopped) = self.stop_asked(&params)? {
@@ -1291,11 +1323,23 @@ impl Service {
     fn enqueue(&self, params: &Params, to: &str, kind: Kind, from: String, trail: Option<Trail>) -> Reply {
         let bot = params.text(to)?;
         let deliver = params.flag("deliver")?;
+        // Files of the person's: such a message needs no text.
+        let attachments = match kind {
+            Kind::Message => {
+                registry::load(&self.home, &bot)?;
+                self.attached(params)?
+            }
+            _ => Vec::new(),
+        };
+        let text = match attachments.is_empty() {
+            true => params.text("text")?,
+            false => params.optional("text")?.unwrap_or_default(),
+        };
         let new = NewMessage {
             bot: bot.clone(),
             kind,
             from,
-            text: params.text("text")?,
+            text,
             message_id: params.optional("message_id")?,
             client_id: params.optional("client_id")?,
             trail,
@@ -1313,7 +1357,7 @@ impl Service {
                 None => None,
             };
             // What is too long to type into a terminal goes there as a file.
-            let (message, duplicate) = store.enqueue_within(new, self.now(), MAX_SESSION_TEXT_BYTES)?;
+            let (message, duplicate) = store.enqueue_attached(new, attachments, self.now(), MAX_SESSION_TEXT_BYTES)?;
             if let (Some(parent), false) = (parent, duplicate) {
                 store.work.add(&work::turn(&bot, &message.message_id), work::Kind::Request, &bot, Some(parent), self.now())?;
             }
@@ -1421,6 +1465,7 @@ impl Service {
         if self.for_the_person(&params) {
             for entry in entries.as_array_mut().into_iter().flatten() {
                 crate::timeline::hide_secrets(&mut entry["message"]["text"]);
+                hide_names(&mut entry["message"]["attachments"]);
             }
         }
         Ok(json!({ "bot": bot, "entries": entries }))
@@ -1559,23 +1604,41 @@ impl Service {
     /// again with the same `message_id` or `client_id`, it only finishes what
     /// was missing.
     fn room_send(&self, params: Params) -> Reply {
-        params.only(&["room", "text", "from", "hop", "turn_id", "message_id", "client_id", "keep_secret"])?;
-        if !params.has("from") || params.optional::<String>("from")?.as_deref() == Some(USER) {
+        params.only(&["room", "text", "from", "hop", "turn_id", "message_id", "client_id", "keep_secret", "attachments"])?;
+        let by_person = !params.has("from") || params.optional::<String>("from")?.as_deref() == Some(USER);
+        if by_person {
             self.no_secret(&params)?;
         }
         let id = params.text("room")?;
+        // Only the person attaches files to what is said in a room.
+        let attachments = match by_person {
+            true => {
+                self.store().rooms.get(&id)?;
+                self.attached(&params)?
+            }
+            false if params.has("attachments") => {
+                let error = "only the person attaches files to a room's message; a bot puts a file into its own chat with attach";
+                return Err(ServiceError::new("invalid", error));
+            }
+            false => Vec::new(),
+        };
+        let text = match attachments.is_empty() {
+            true => params.text("text")?,
+            false => params.optional("text")?.unwrap_or_default(),
+        };
         let now = self.now();
         let given = params.optional::<String>("message_id")?;
         let new = NewRoomMessage {
             message_id: given.unwrap_or_else(|| new_message_id(now)),
             client_id: params.optional("client_id")?,
             from: params.optional("from")?.unwrap_or_else(|| USER.into()),
-            text: params.text("text")?,
+            text,
             hop: params.optional("hop")?.unwrap_or(0),
             turn_id: params.optional("turn_id")?,
             via: None,
+            attachments,
         };
-        validate_text(&new.text)?;
+        validate_attached(&new.text, new.attachments.len(), MAX_TEXT_BYTES)?;
         for key in [Some(&new.message_id), new.client_id.as_ref(), new.turn_id.as_ref()] {
             key.map_or(Ok(()), |key| validate_message_id(key))?;
         }
@@ -1623,20 +1686,18 @@ impl Service {
             return Ok(());
         };
         let definition = store.rooms.get(room)?.clone();
-        let outcome = if !definition.has(bot) {
+        let outcome = if message.deleted {
+            // Taken back before it could be queued: there is nothing to read.
+            Err("the person deleted the message".into())
+        } else if !definition.has(bot) {
             // Since the message was recorded.
             Err("the bot left the room".into())
         } else if let Err(e) = registry::load(&self.home, bot).map_err(ServiceError::from).and_then(|to| self.may_tell(store, &message.from, &to)) {
             Err(e.message)
         } else {
-            let home = self.home.root().to_string_lossy().into_owned();
-            let hop = message.hop.saturating_add(1).to_string();
             let sender = Some(message.from.clone()).filter(|from| from != USER);
-            let reply = [
-                &self.program, "--home", &home, "room", "send", room, "--from", bot, "--hop", &hop,
-                "--turn-id", &message.turn_id, "--",
-            ];
-            let reply = reply.map(quoted).join(" ") + " '<your reply>'";
+            let reply = self.room_reply(room, bot, &message);
+            let attachments = message.attachments.clone();
             let new = NewMessage {
                 bot: bot.to_owned(),
                 kind: Kind::Room,
@@ -1648,7 +1709,7 @@ impl Service {
             };
             // What a bot says in a room belongs to the turn it is at.
             let parent = sender.as_ref().and_then(|from| self.started_from(store, from, self.active_turn(from)).ok().flatten());
-            match store.enqueue(new, now) {
+            match store.enqueue_attached(new, attachments, now, MAX_TEXT_BYTES) {
                 Ok((delivery, duplicate)) => {
                     if let (Some(parent), false) = (parent, duplicate) {
                         store.work.add(&work::turn(bot, &delivery.message_id), work::Kind::Request, bot, Some(parent), now)?;
@@ -1679,6 +1740,7 @@ impl Service {
         if self.for_the_person(&params) {
             for message in &mut page {
                 crate::timeline::hide_secrets(&mut message["text"]);
+                hide_names(&mut message["attachments"]);
             }
         }
         Ok(json!({ "room": room, "messages": page }))
@@ -1844,7 +1906,8 @@ impl Service {
                 flushed.outcome = Outcome::Empty;
                 return Ok(flushed);
             }
-            store.change(bot, &message.message_id, Event::Delivering, now, |m| {
+            // As it reads now: the person may have edited it while the terminal was looked up.
+            message = store.change(bot, &message.message_id, Event::Delivering, now, |m| {
                 m.state = State::Delivering;
                 m.attempts += 1;
                 m.next_attempt_ms = None;
@@ -1859,6 +1922,10 @@ impl Service {
             text = text + harness::REDIRECTED + " ";
         }
         text += &self.prompt(&message, &config);
+        // A terminal is always told where the files are that came with it.
+        text += &self.attachments_typed(bot, &message);
+        // And what happened to earlier messages since its last turn.
+        text += &self.since_typed(bot, &message.message_id);
         // What is too long to type is put into a file, and the file is named.
         let typed = match self.typed_for(&config, &terminal, &message, text, &mark(&message)) {
             Ok(typed) => typed,
@@ -2073,6 +2140,14 @@ impl Service {
             }
             _ => {}
         });
+    }
+}
+
+/// Masks what looks like a secret in the names of a message's files, as its
+/// text is masked for the person. Where the bytes are is left as it is.
+fn hide_names(attachments: &mut Value) {
+    for file in attachments.as_array_mut().into_iter().flatten() {
+        crate::timeline::hide_secrets(&mut file["name"]);
     }
 }
 

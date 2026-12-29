@@ -22,10 +22,11 @@ use std::io::{self, BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::blobs::{Attachment, Blobs, MAX_ATTACHMENTS};
 use crate::changes::Changes;
 use crate::channels::store::{Channels, Reader};
 use crate::drafts::Drafts;
-use crate::files::{FileLock, append_line, read_lines};
+use crate::files::{FileLock, append_line, read_lines, write_atomic};
 use crate::paths::{BotHome, validate_bot_id};
 use crate::mentions::USER;
 use crate::registry;
@@ -50,6 +51,8 @@ const RECENT_EACH_CHARS: usize = 2_000;
 /// Why a message is given up that was on its way when the daemon stopped.
 pub const UNCERTAIN: &str = "the daemon stopped while the bot's program was taking this message, so nobody knows whether it arrived. \
                              Look at what the bot did, and send it again if it did not";
+/// Why a message is cancelled that the person deleted before it was read.
+pub const DELETED: &str = "you deleted it before it was read";
 const PREVIEW_CHARS: usize = 160;
 const MAX_KEY_BYTES: usize = 128;
 /// A room delivery's key holds a room id, a message id and a bot id.
@@ -125,6 +128,10 @@ pub enum Event {
     Sent,
     /// This bot ended a turn with these words, for the person, or asks them something.
     Replied,
+    /// The person changed what they wrote: the line has the new text.
+    Edited,
+    /// The person took back what they wrote: nothing of what it said is kept.
+    Deleted,
 }
 
 /// Answers to pick from.
@@ -166,6 +173,9 @@ pub struct Message {
     /// Left out the same way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<Choice>,
+    /// Files that came with it (see `blobs`). Left out the same way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     pub state: State,
     pub attempts: u32,
     /// Terminals started for this message.
@@ -191,6 +201,12 @@ pub struct Message {
     /// screen of its terminal when its turn ended without one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub screen: bool,
+    /// The person changed its text after they sent it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edited: bool,
+    /// The person deleted it: it has no text and no files any more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -207,6 +223,7 @@ impl Message {
             from,
             text,
             choice: None,
+            attachments: Vec::new(),
             state: State::Queued,
             attempts: 0,
             launches: 0,
@@ -217,6 +234,8 @@ impl Message {
             session: false,
             revoked: None,
             screen: false,
+            edited: false,
+            deleted: false,
             created_at: at.clone(),
             updated_at: at,
         }
@@ -445,7 +464,7 @@ impl Store {
                 store.logs.insert(bot.to_owned(), log);
             }
         }
-        store.catch_up();
+        store.catch_up(now);
         store.recover(now)?;
         Ok(Some(store))
     }
@@ -453,7 +472,8 @@ impl Store {
     /// Brings the timelines up to the logs: all of a log from before there
     /// were timelines, and lines that a crash kept from being mirrored. Not
     /// being able to leaves a chat without them until the next start.
-    fn catch_up(&self) {
+    fn catch_up(&self, now: u64) {
+        let at = &time::rfc3339(now);
         self.timeline.quiet(true);
         for (bot, log) in &self.logs {
             let conv = bot_conv(bot);
@@ -501,6 +521,28 @@ impl Store {
                     break;
                 }
             }
+            // What the person edited or deleted there, if a crash kept the chat from following.
+            let changed: Vec<_> = messages.iter().filter(|message| message.edited || message.deleted).collect();
+            let entries = match changed.is_empty() {
+                true => Vec::new(),
+                false => self.timeline.entries(&conv).unwrap_or_default(),
+            };
+            for message in changed {
+                let id = crate::timeline::message_entry(&message.message_id);
+                let Some(entry) = entries.iter().find(|entry| entry.id == id) else { continue };
+                let followed = if message.deleted && entry.body["deleted"] != true {
+                    let patch = serde_json::json!({ "deleted": true });
+                    self.timeline.change(&conv, &id, patch, at, crate::timeline::DELETED, serde_json::Value::Null).and_then(|()| self.timeline.scrub(&conv, &id))
+                } else if !message.deleted && entry.body["text"] != message.text.as_str() {
+                    let patch = serde_json::json!({ "text": message.text, "edited": true });
+                    self.timeline.change(&conv, &id, patch, at, crate::timeline::EDITED, serde_json::Value::Null)
+                } else {
+                    Ok(())
+                };
+                if let Err(e) = followed {
+                    eprintln!("nightherd-botd: cannot bring the timeline of the room {} up to its log: {e}", room.id);
+                }
+            }
         }
         self.timeline.quiet(false);
     }
@@ -517,11 +559,62 @@ impl Store {
 
     fn replay(&self, bot: &str) -> io::Result<Log> {
         let mut log = Log::default();
+        // Messages that a line still has words of.
+        let mut worded: HashSet<String> = HashSet::new();
+        let mut left: Vec<String> = Vec::new();
         read_lines(&self.path(bot), |line| {
-            log.apply(bot, serde_json::from_slice(line)?);
+            let entry: HistoryEntry = serde_json::from_slice(line)?;
+            let message = &entry.message;
+            if entry.event == Event::Deleted && worded.contains(&message.message_id) {
+                left.push(message.message_id.clone());
+            } else if !message.text.is_empty() || !message.attachments.is_empty() {
+                worded.insert(message.message_id.clone());
+            }
+            log.apply(bot, entry);
             Ok(())
         })?;
+        // A crash came between a deletion and taking the words out of the lines before it.
+        for id in left {
+            self.scrub(bot, &id)?;
+        }
         Ok(log)
+    }
+
+    /// Rewrites the lines of a bot's log that `change` changes. Only for
+    /// what must not stay: the log is otherwise only added to.
+    fn rewrite(&self, bot: &str, mut change: impl FnMut(&mut serde_json::Value) -> bool) -> io::Result<()> {
+        let path = self.path(bot);
+        let (mut lines, mut changed) = (Vec::new(), false);
+        read_lines(&path, |raw| {
+            let mut line: serde_json::Value = match serde_json::from_slice(raw) {
+                Ok(line) => line,
+                Err(e) => {
+                    lines.extend_from_slice(raw);
+                    return Err(e);
+                }
+            };
+            match change(&mut line) {
+                true => {
+                    changed = true;
+                    lines.extend_from_slice(format!("{line}\n").as_bytes());
+                }
+                false => lines.extend_from_slice(raw),
+            }
+            Ok(())
+        })?;
+        if changed { write_atomic(&path, &lines) } else { Ok(()) }
+    }
+
+    /// Takes the words and files of a deleted message out of every line of the log.
+    fn scrub(&self, bot: &str, message_id: &str) -> io::Result<()> {
+        self.rewrite(bot, |line| {
+            let Some(message) = line["message"].as_object_mut().filter(|m| m["message_id"] == message_id) else {
+                return false;
+            };
+            let had = ["text", "attachments", "choice"].iter().filter(|key| message.remove(**key).is_some()).count() > 0;
+            let marked = message.insert("deleted".into(), true.into()) != Some(true.into());
+            had || marked
+        })
     }
 
     fn recover(&mut self, now: u64) -> io::Result<()> {
@@ -564,9 +657,13 @@ impl Store {
             event,
             message,
         };
-        if !matches!(event, Event::Queued | Event::Sent | Event::Replied) {
+        // An edit's line has the new text, and nothing else that the first line has.
+        if !matches!(event, Event::Queued | Event::Sent | Event::Replied | Event::Edited) {
             entry.message.text = String::new();
+        }
+        if !matches!(event, Event::Queued | Event::Sent | Event::Replied) {
             entry.message.choice = None;
+            entry.message.attachments = Vec::new();
         }
         append_line(&self.path(bot), &serde_json::to_vec(&entry)?)?;
         // The turn of an answer that does not say which it ends: the one under way.
@@ -601,8 +698,19 @@ impl Store {
         now: u64,
         max: usize,
     ) -> io::Result<(Message, bool)> {
+        self.enqueue_attached(new, Vec::new(), now, max)
+    }
+
+    /// The same for a message that files come with. Such a message needs no text.
+    pub fn enqueue_attached(
+        &mut self,
+        new: NewMessage,
+        attachments: Vec<Attachment>,
+        now: u64,
+        max: usize,
+    ) -> io::Result<(Message, bool)> {
         validate_bot_id(&new.bot)?;
-        validate_length(&new.text, max)?;
+        validate_attached(&new.text, attachments.len(), max)?;
         for key in [&new.message_id, &new.client_id].into_iter().flatten() {
             let room = new.kind == Kind::Room;
             validate_key(key, if room { MAX_ROOM_KEY_BYTES } else { MAX_KEY_BYTES })?;
@@ -619,6 +727,7 @@ impl Store {
                 let message = Message {
                     client_id: new.client_id,
                     trail: new.trail,
+                    attachments,
                     ..Message::new(id, new.kind, new.from, new.bot.clone(), new.text, now)
                 };
                 self.append(&new.bot, Event::Queued, message.clone(), now)?;
@@ -705,17 +814,29 @@ impl Store {
                 (Event::Replied, Kind::Reply) if message.state != State::Failed => "you",
                 _ => continue,
             };
-            // What still waits it reads itself.
-            if who == "person"
-                && self
-                    .get(bot, &message.message_id)
-                    .is_none_or(|m| m.state != State::Delivered)
-            {
+            // What still waits it reads itself, and what the person deleted nobody reads again.
+            let now = self.get(bot, &message.message_id);
+            if who == "person" && now.is_none_or(|m| m.state != State::Delivered || m.deleted) {
                 continue;
             }
+            // As the person left it, if they changed it since.
+            let message = match now.filter(|_| who == "person") {
+                Some(now) => now.clone(),
+                None => message,
+            };
             let mut text: String = message.text.chars().take(RECENT_EACH_CHARS).collect();
             if text.len() < message.text.len() {
                 text.push('…');
+            }
+            // The files that came with it are still where the bot reads them.
+            if !message.attachments.is_empty() {
+                let blobs = Blobs::of(&self.home);
+                let files = message.attachments.iter().map(|file| {
+                    format!("{} at {}", file.line(), blobs.place_for(bot, file).display())
+                });
+                let files = files.collect::<Vec<_>>().join("; ");
+                let gap = if text.is_empty() { "" } else { "\n" };
+                text = format!("{text}{gap}[attached: {files}]");
             }
             said.push((who, text));
         }
@@ -888,12 +1009,7 @@ impl Store {
         now: u64,
         change: impl FnOnce(&mut Message),
     ) -> io::Result<Message> {
-        let mut message = self.get(bot, message_id).cloned().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("no message {message_id:?} for {bot:?}"),
-            )
-        })?;
+        let mut message = self.get(bot, message_id).cloned().ok_or_else(|| no_message(bot, message_id))?;
         change(&mut message);
         if matches!(message.state, State::Queued | State::Failed) && message.revoked.is_some() {
             event = Event::Cancelled;
@@ -904,6 +1020,78 @@ impl Store {
         message.updated_at = time::rfc3339(now);
         self.append(bot, event, message.clone(), now)?;
         Ok(message)
+    }
+
+    /// The person changed the text of a message. One that still waits is
+    /// read as it is now; one that was read keeps its place and its state.
+    pub fn edit(&mut self, bot: &str, message_id: &str, text: String, now: u64) -> io::Result<Message> {
+        let mut message = self.get(bot, message_id).cloned().ok_or_else(|| no_message(bot, message_id))?;
+        // Checked here, where the lock is held: an edit that comes after the
+        // deletion would put the words back.
+        if message.deleted {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("the message {message_id:?} was deleted")));
+        }
+        message.text = text;
+        message.edited = true;
+        // Not `updated_at`: the last message typed in is found by it.
+        self.append(bot, Event::Edited, message.clone(), now)?;
+        Ok(message)
+    }
+
+    /// The person took a message back. One that still waits is cancelled.
+    /// What it said is taken out of the log, also out of the lines before.
+    pub fn delete(&mut self, bot: &str, message_id: &str, now: u64) -> io::Result<Message> {
+        let mut message = self.get(bot, message_id).cloned().ok_or_else(|| no_message(bot, message_id))?;
+        // Twice is once.
+        if message.deleted {
+            return Ok(message);
+        }
+        message.text = String::new();
+        message.attachments = Vec::new();
+        message.choice = None;
+        message.deleted = true;
+        if message.state == State::Queued {
+            message.state = State::Cancelled;
+            message.next_attempt_ms = None;
+            message.last_error = Some(DELETED.into());
+        }
+        self.append(bot, Event::Deleted, message.clone(), now)?;
+        self.scrub(bot, message_id)?;
+        Ok(message)
+    }
+
+    /// Takes what a deleted message of a room said out of what the room told
+    /// its bots around later messages: `quoted` rewrites such a text, or
+    /// leaves it. Returns nothing: a text that cannot be rewritten stays.
+    pub fn unquote(&mut self, room: &str, quoted: impl Fn(&str) -> Option<String>) -> io::Result<()> {
+        let prefix = delivery_prefix(room);
+        let bots: Vec<String> = self.logs.keys().cloned().collect();
+        for bot in bots {
+            let mut changed: HashMap<String, String> = HashMap::new();
+            let log = self.logs.get_mut(&bot).expect("just listed");
+            for message in log.messages.iter_mut().filter(|m| m.kind == Kind::Room) {
+                let from_room = message.client_id.as_ref().is_some_and(|key| key.starts_with(&prefix));
+                if let Some(text) = quoted(&message.text).filter(|_| from_room) {
+                    message.text.clone_from(&text);
+                    changed.insert(message.message_id.clone(), text);
+                }
+            }
+            if changed.is_empty() {
+                continue;
+            }
+            self.rewrite(&bot, |line| {
+                let message = &mut line["message"];
+                let text = message["message_id"].as_str().and_then(|id| changed.get(id));
+                match text.filter(|_| message["text"].is_string()) {
+                    Some(text) => {
+                        message["text"] = text.as_str().into();
+                        true
+                    }
+                    None => false,
+                }
+            })?;
+        }
+        Ok(())
     }
 
     pub fn messages(&self, bot: &str) -> &[Message] {
@@ -974,6 +1162,16 @@ impl Store {
             entries.extend(entry.filter(|entry| before.is_none_or(|before| entry.seq < before)));
         }
         entries.drain(..entries.len().saturating_sub(limit));
+        // Whatever a line still has of a message that was deleted since is not read again.
+        for entry in &mut entries {
+            let gone = !matches!(entry.event, Event::Sent | Event::Replied) && self.get(bot, &entry.message.message_id).is_some_and(|m| m.deleted);
+            if gone {
+                entry.message.text = String::new();
+                entry.message.attachments = Vec::new();
+                entry.message.choice = None;
+                entry.message.deleted = true;
+            }
+        }
         Ok(entries)
     }
 
@@ -1043,6 +1241,8 @@ impl Store {
         self.drafts.forget_bot(bot)?;
         self.work.forget_bot(bot, now)?;
         self.timeline.remove(&bot_conv(bot))?;
+        // What it was still to be told of edits and reactions (see `since`).
+        let _ = fs::remove_file(crate::since::path(&self.home, bot));
         self.logs.remove(bot);
         match fs::remove_file(self.path(bot)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -1076,11 +1276,15 @@ impl Log {
             }
             event => event == Event::Sent,
         };
-        if said {
+        if said && !message.deleted {
             self.last = Some(Said {
                 from: message.from.clone(),
                 kind: message.kind,
-                text: preview(&message.text),
+                text: match message.text.trim().is_empty() {
+                    // Files only: their names stand for it.
+                    true => preview(&message.attachments.iter().map(|file| file.name.as_str()).collect::<Vec<_>>().join(", ")),
+                    false => preview(&message.text),
+                },
                 failed: message.state == State::Failed,
                 at: entry.at.clone(),
             });
@@ -1132,9 +1336,34 @@ impl Log {
             .rfind(|m| m.message_id == message.message_id);
         match known {
             Some(known) => {
-                if message.text.is_empty() {
+                // The last thing said, if it was this: as it reads now, or no longer.
+                let is_last = |last: &Said| last.at == known.created_at && last.from == known.from && last.kind == known.kind;
+                match entry.event {
+                    Event::Deleted => drop(self.last.take_if(|last| is_last(last))),
+                    Event::Edited if !message.text.trim().is_empty() => {
+                        if let Some(last) = self.last.as_mut().filter(|last| is_last(last)) {
+                            last.text = preview(&message.text);
+                        }
+                    }
+                    _ => {}
+                }
+                // An edit's line has the text as it is now, also when that is none.
+                if message.text.is_empty() && !matches!(entry.event, Event::Edited | Event::Deleted) {
                     message.text = std::mem::take(&mut known.text);
-                    message.choice = known.choice.take();
+                }
+                if known.deleted {
+                    // What the person took back stays gone, whatever a later line says.
+                    message.deleted = true;
+                    message.text = String::new();
+                    message.choice = None;
+                    message.attachments = Vec::new();
+                } else if entry.event != Event::Deleted {
+                    if message.choice.is_none() {
+                        message.choice = known.choice.take();
+                    }
+                    if message.attachments.is_empty() {
+                        message.attachments = std::mem::take(&mut known.attachments);
+                    }
                 }
                 *known = message;
             }
@@ -1189,8 +1418,24 @@ pub fn marked_message(prompt: &str) -> Option<String> {
     (ends && validate_message_id(id).is_ok()).then(|| id.to_owned())
 }
 
+fn no_message(bot: &str, message_id: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, format!("no message {message_id:?} for {bot:?}"))
+}
+
 pub fn validate_text(text: &str) -> io::Result<()> {
     validate_length(text, MAX_TEXT_BYTES)
+}
+
+/// A text that files come with: it may be empty then.
+pub fn validate_attached(text: &str, files: usize, max: usize) -> io::Result<()> {
+    if files > MAX_ATTACHMENTS {
+        let problem = format!("a message can have at most {MAX_ATTACHMENTS} files");
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, problem));
+    }
+    if files > 0 && text.trim().is_empty() {
+        return Ok(());
+    }
+    validate_length(text, max)
 }
 
 fn validate_length(text: &str, max: usize) -> io::Result<()> {

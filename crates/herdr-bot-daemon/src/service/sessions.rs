@@ -261,6 +261,8 @@ fn coding_agent(home: &crate::paths::BotHome) -> bool {
 struct Told {
     prompt_hash: Option<String>,
     recalled: bool,
+    /// The images that go into the message itself, for a harness that takes them.
+    images: Vec<harness::Image>,
 }
 
 fn hash(text: &str) -> String {
@@ -654,6 +656,15 @@ impl Service {
         true
     }
 
+    /// The next session of the bot does not go on with the conversation of
+    /// the last one: it begins a new one, and is told what the chat has.
+    pub(super) fn session_anew(&self, bot: &str) {
+        if let Some(mut saved) = self.saved(bot).filter(|saved| saved.handle.is_some()) {
+            saved.handle = None;
+            self.write_saved(bot, &saved);
+        }
+    }
+
     /// After the bot is deleted.
     pub(super) fn forget_session(&self, bot: &str) {
         self.close_session(bot, false);
@@ -886,7 +897,7 @@ impl Service {
                 store.head(bot).cloned()
             }
         };
-        let Some(message) = message else {
+        let Some(mut message) = message else {
             flushed.outcome = if at_work {
                 Outcome::NotReady
             } else {
@@ -928,7 +939,8 @@ impl Service {
                 flushed.outcome = Outcome::Empty;
                 return Ok(flushed);
             }
-            store.change(bot, &message.message_id, Event::Delivering, now, |m| {
+            // As it reads now: the person may have edited it while the session was opened.
+            message = store.change(bot, &message.message_id, Event::Delivering, now, |m| {
                 m.state = State::Delivering;
                 m.attempts += 1;
                 m.next_attempt_ms = None;
@@ -942,12 +954,12 @@ impl Service {
             // took it in, or its turn was stopped for it.
             live.state.lock().unwrap().redirect = Some((message.message_id.clone(), false));
         }
-        let give = |live: &Live, text: &str| match message.kind {
+        let give = |live: &Live, text: &str, images: &[harness::Image]| match message.kind {
             // The person's message never waits: the work under way stops for it.
-            Kind::Message => live.session.steer(&message.message_id, text),
-            _ => live.session.send(&message.message_id, text),
+            Kind::Message => live.session.steer_with(&message.message_id, text, images),
+            _ => live.session.send_with(&message.message_id, text, images),
         };
-        let mut sent = give(&live, &text);
+        let mut sent = give(&live, &text, &told.images);
         let (mut live, mut told) = (live, told);
         if matches!(sent, Err(HarnessError::Exited)) {
             // Its program did not stop in time and was ended, or ended by itself
@@ -967,7 +979,7 @@ impl Service {
                     })?;
                     let (text, again) = self.session_text(&reopened, config, &message);
                     reopened.state.lock().unwrap().redirect = Some((message.message_id.clone(), true));
-                    sent = reopened.session.send(&message.message_id, &format!("{}\n\n{text}", harness::REDIRECTED));
+                    sent = reopened.session.send_with(&message.message_id, &format!("{}\n\n{text}", harness::REDIRECTED), &again.images);
                     (live, told) = (reopened, again);
                 }
                 Err(e) => sent = Err(HarnessError::Start(e.message)),
@@ -1026,7 +1038,12 @@ impl Service {
     /// they changed since, they are said again; and a session that begins
     /// without the conversation is told the end of it.
     fn session_text(&self, live: &Live, config: &BotConfig, message: &Message) -> (String, Told) {
-        let body = format!("{}{}", envelope(message, self.now()), self.prompt(message, config));
+        // The files that came with it: images in the message itself where the
+        // harness takes them, and every file by where the bot reads it.
+        let inline = live.capabilities.images == harness::ImageInput::Inline;
+        let (files, images) = self.attachments_told(&config.id, message, inline);
+        let since = self.since_told(&config.id, &message.message_id);
+        let body = format!("{}{}", envelope(message, files.as_deref(), since.as_deref(), self.now()), self.prompt(message, config));
         let context = self
             .context(&mut self.store(), config)
             .map(|context| context.text);
@@ -1034,7 +1051,7 @@ impl Service {
             let state = live.state.lock().unwrap();
             (state.prompt_hash.clone(), state.recall)
         };
-        let (mut before, mut told) = (Vec::new(), Told::default());
+        let (mut before, mut told) = (Vec::new(), Told { images, ..Told::default() });
         if let Some(context) = context.ok().filter(|context| hash(context) != known) {
             let text = if context.is_empty() {
                 "(nothing any more)"
@@ -1566,10 +1583,11 @@ impl Service {
         let clip = |text: &str| -> String { text.chars().take(MAX_SAID_CHARS).collect() };
         let store = self.store();
         let began = turn.filter(|turn| validate_message_id(turn).is_ok()).and_then(|turn| store.get(bot, turn));
-        let written = store.messages(bot).iter().rev().filter(|message| message.kind == Kind::Message);
+        // What the person deleted is not shown to anyone again, and has no words left.
+        let written = store.messages(bot).iter().rev().filter(|message| message.kind == Kind::Message && !message.deleted);
         let mut said: Vec<String> = written.take(3).map(|message| clip(&message.text)).collect();
         said.reverse();
-        let Some(began) = began else {
+        let Some(began) = began.filter(|began| !began.deleted) else {
             return (said, "the person");
         };
         match began.kind {
@@ -1884,7 +1902,7 @@ impl Service {
 
 /// What a session is told of a turn beside the message: when it is, and who
 /// writes. In a frame of its own, so that it is not taken for their words.
-fn envelope(message: &Message, now: u64) -> String {
+fn envelope(message: &Message, files: Option<&str>, since: Option<&str>, now: u64) -> String {
     let from = match message.kind {
         Kind::Message => "the person".to_owned(),
         Kind::Dm | Kind::Question => format!("the assistant {}", message.from),
@@ -1896,8 +1914,11 @@ fn envelope(message: &Message, now: u64) -> String {
         Kind::Choice => "the person, picking an answer".into(),
         Kind::Reflection | Kind::Reply | Kind::Notice | Kind::Tool => "Nightherd".into(),
     };
+    let files = files.map(|files| format!("\nAttachments: {files}")).unwrap_or_default();
+    // What happened to earlier messages while the bot was not at a turn (see `since`).
+    let since = since.map(|since| format!("\nSince last turn: {since}")).unwrap_or_default();
     format!(
-        "[nightherd] Context for this turn\nTime: {}\nFrom: {from}\n[nightherd] End of context\n\n",
+        "[nightherd] Context for this turn\nTime: {}\nFrom: {from}{files}{since}\n[nightherd] End of context\n\n",
         time::local(now)
     )
 }

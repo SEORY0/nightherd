@@ -131,6 +131,28 @@ impl Events {
         self.changed.notify_all();
     }
 
+    /// Takes `keys` out of what the kept events say of the entry `id` of a
+    /// conversation: out of the entry itself and out of what changed about
+    /// it. For what the person deleted, which nobody is told again.
+    pub fn redact(&self, conv: &str, id: &str, keys: &[&str]) {
+        let mut state = self.state.lock().unwrap();
+        let mut freed = 0;
+        for (_, event, size) in state.kept.iter_mut().filter(|(_, event, _)| event["conv"] == conv) {
+            let body = match event["type"].as_str() {
+                Some("entry") if event["entry"]["id"] == id => event["entry"]["body"].as_object_mut(),
+                Some(_) if event["id"] == id => event["body"].as_object_mut(),
+                _ => None,
+            };
+            let Some(body) = body else { continue };
+            if keys.iter().filter(|key| body.remove(**key).is_some()).count() > 0 {
+                let now = event.to_string().len();
+                freed += size.saturating_sub(now);
+                *size = now;
+            }
+        }
+        state.bytes = state.bytes.saturating_sub(freed);
+    }
+
     /// The conversation is gone: nothing is known of it any more.
     pub fn forget(&self, conv: &str) {
         self.state.lock().unwrap().live.remove(conv);

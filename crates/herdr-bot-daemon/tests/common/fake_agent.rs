@@ -167,7 +167,13 @@ impl Fake {
                 let mut replay = line.clone();
                 replay["isReplay"] = json!(true);
                 say(replay);
-                self.take(json!("own"), &line["message"]["content"]);
+                // With images the message is blocks, and its text is the last one.
+                let content = &line["message"]["content"];
+                let text = match content.as_array() {
+                    Some(blocks) => blocks.last().map_or(Value::Null, |block| block["text"].clone()),
+                    None => content.clone(),
+                };
+                self.take(json!("own"), &text);
             }
             other => panic!("{other}"),
         }

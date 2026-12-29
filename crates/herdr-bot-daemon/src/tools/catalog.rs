@@ -17,6 +17,16 @@ use crate::time;
 /// not report its answers needs it, so the others are not shown it.
 pub const REPLY: &str = "reply";
 
+/// A message while the work goes on, and a file for the chat. What they do
+/// shows in the chat by itself, so no line there says that a tool was used.
+pub const SAY: &str = "say";
+pub const ATTACH: &str = "attach";
+/// A structured card, and an emoji on a message: the same.
+pub const CARD: &str = "card";
+pub const REACT: &str = "react";
+/// The tools whose outcome is in the chat itself.
+pub const SHOWS_ITSELF: [&str; 4] = [SAY, ATTACH, CARD, REACT];
+
 /// One tool, as a harness is told of it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tool {
@@ -224,6 +234,70 @@ pub fn all() -> Vec<Tool> {
             &["kind", "body"],
         ),
         tool(
+            SAY,
+            "Send the person a short message now, while you go on working: what you found so far, or that something takes longer. \
+             It shows in their chat at once. Not for your answer, which is what you write at the end of your turn, and not for every step.",
+            json!({ "text": text("The message, in Markdown. A few lines at most") }),
+            &["text"],
+        ),
+        tool(
+            ATTACH,
+            "Put a file or an image that you made into the person's chat with you, where they see it: an image is shown, any other \
+             file is there to open. The file is copied as it is now. Only files in the folder where you work can always be attached.",
+            json!({
+                "path": text("The file. A relative path is in the folder where you work"),
+                "name": text("Another name to show it under, if the file's own says little"),
+                "text": text("A line to stand below it, if it needs one"),
+            }),
+            &["path"],
+        ),
+        tool(
+            CARD,
+            "Show the person a card in the chat, where a short structured view reads better than a paragraph: a link with a summary, \
+             a short list with a state for each item, how far background work is, what you handed to whom, or a small table. Give \
+             only the fields of its kind, as plain text. With update, a card that you showed before is changed instead.",
+            json!({
+                "kind": { "type": "string", "enum": crate::cards::KINDS, "description": "Which card" },
+                "title": text("link: its title. items, table: a heading, if it needs one"),
+                "summary": text("link: what is behind it, in a few lines"),
+                "url": text("link: where it leads. Only http:// or https://"),
+                "items": {
+                    "type": "array", "minItems": 1, "maxItems": crate::cards::MAX_ITEMS, "description": "items: the list",
+                    "items": {
+                        "type": "object", "required": ["text"], "additionalProperties": false,
+                        "properties": {
+                            "text": text("One line"),
+                            "url": text("A link for it, http:// or https://"),
+                            "status": { "type": "string", "enum": crate::cards::STATUSES, "description": "Where it stands" },
+                        },
+                    },
+                },
+                "label": text("progress: what is under way, in a few words"),
+                "progress": { "type": "number", "minimum": 0, "maximum": 100, "description": "progress: how far it is, in percent" },
+                "task": text("progress: the id of your subagent that does it, so that the person can stop it there"),
+                "to": text("handoff: who has it now"),
+                "what": text("handoff: what you handed over"),
+                "columns": { "type": "array", "minItems": 1, "maxItems": crate::cards::MAX_COLUMNS, "items": { "type": "string" }, "description": "table: the name of each column" },
+                "rows": {
+                    "type": "array", "minItems": 1, "maxItems": crate::cards::MAX_ROWS, "description": "table: each row, with a text for each column",
+                    "items": { "type": "array", "items": { "type": "string" } },
+                },
+                "update": text("The id of a card you showed in this chat, as card returned it: change that one. Its kind stays"),
+            }),
+            &["kind"],
+        ),
+        tool(
+            REACT,
+            "Put an emoji on a message in the chat, where that says all there is to say and a reply in words would add nothing. \
+             Without message, it is the one that began this turn.",
+            json!({
+                "emoji": text("One emoji"),
+                "message": text("The id of another message of this chat"),
+                "remove": { "type": "boolean", "description": "Take your reaction back instead" },
+            }),
+            &["emoji"],
+        ),
+        tool(
             "read_skill",
             "Read one of your skills before doing the job it is for, or a file that a skill names.",
             json!({ "name": text("The skill's name"), "file": text("Such a file, by its path from the skill") }),
@@ -298,6 +372,26 @@ pub fn request(tool: &str, given: &Value, bot: &str) -> Option<Request> {
                 .with("bot", bot)
                 .with("coding", true);
             pass(start, &names)
+        }
+        SAY => pass(Request::new("chat.say").with("bot", bot), &[("text", "text")]),
+        ATTACH => {
+            let names = ["path", "name", "text"].map(|name| (name, name));
+            pass(Request::new("chat.attach").with("bot", bot), &names)
+        }
+        CARD => {
+            // All that was given, for the daemon to refuse what no card has.
+            let mut card = given.as_object().cloned().unwrap_or_default();
+            let update = card.remove("update").filter(|update| !update.is_null());
+            card.retain(|_, value| !value.is_null());
+            let request = Request::new("chat.card").with("bot", bot).with("card", Value::Object(card));
+            match update {
+                Some(update) => request.with("update", update),
+                None => request,
+            }
+        }
+        REACT => {
+            let names = ["emoji", "message", "remove"].map(|name| (name, name));
+            pass(Request::new("chat.react").with("bot", bot), &names)
         }
         "stop_all" => Request::new("bot.stop").with("bot", bot),
         "list_bots" => Request::new("bot.list"),
@@ -408,6 +502,19 @@ pub fn said(tool: &str, body: &Value, bot: &str) -> String {
             word(&body["task"]["id"]),
             word(&body["task"]["harness"])
         ),
+        SAY => "The person sees it in the chat now. Go on with your work.".into(),
+        ATTACH => format!(
+            "{} is in the chat now, where the person sees it. Do not paste its contents or its path into your answer as well.",
+            word(&body["attachment"]["name"])
+        ),
+        CARD if body["updated"] == true => "The card is changed, and the person sees it as it is now.".into(),
+        CARD => format!(
+            "The card is in the chat now, where the person sees it, as {}: to change it later, call card again with update set to that. \
+             Do not repeat what it says in your answer.",
+            word(&body["entry"])
+        ),
+        REACT if body["changed"] == false => "Nothing changed: it was that way already.".into(),
+        REACT => "The person sees your reaction now. If it says all there is to say, end your turn without more words.".into(),
         "ask_bot" => format!(
             "Asked {}. Its answer will reach you as a message; go on with something else or end your turn.",
             word(&body["message"]["bot"])
