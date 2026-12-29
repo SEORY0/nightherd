@@ -2,9 +2,22 @@
 // copies of this mod that show together: they draw from the same look, so that
 // the daemon is asked once and not by each of them.
 
-const NOTHING = { bots: [], rooms: [], routines: [], tasks: [], connections: [], waiting: [], outgoing: [], approvals: [], problems: [], settings: null, autostart: null, agents: [], library: null, harnesses: null };
+import { said } from "./timeline.js";
+
+const NOTHING = { bots: [], rooms: [], routines: [], tasks: [], connections: [], waiting: [], outgoing: [], approvals: [], problems: [], settings: null, autostart: null, agents: [], library: null, harnesses: null, marks: null };
 /** A look that takes longer than this belongs to a copy that is gone. */
 const LOST = 15000;
+/** How long the daemon is asked to wait for the next event. A command may take 30 seconds. */
+const WAIT = 20000;
+/** Following that has not come round for this long belongs to a copy that is gone. */
+const GONE = WAIT + 20000;
+/** Without a chat that shows, nobody follows. */
+const UNWATCHED = 8000;
+/** So many rounds of events are kept for a copy that is busy with something else. */
+const KEPT = 64;
+/** An answer that comes this fast with nothing in it was not waited for: no daemon runs. */
+const AT_ONCE = 1000;
+const PAUSES = [1000, 2000, 5000, 15000];
 
 async function ask(botd) {
   let daemon = { state: "online" };
@@ -26,8 +39,10 @@ async function ask(botd) {
     // What a bot asks in its terminal can be answered from here only where the keys for yes and no are known: the daemon says which.
     const asks = (all.bots ?? []).some((bot) => bot.terminal?.status === "blocked");
     const approvals = asks ? ((await botd(["approval", "list"]).catch(() => null))?.approvals ?? []).filter((one) => one.terminal && one.keys === true) : [];
+    // Up to where the person has seen each conversation, as the daemon keeps it for every window. One from before knows none.
+    const marks = await botd(["timeline", "seen"]).then(({ seen, last }) => ({ seen: seen ?? {}, last: last ?? {} }), () => null);
     return {
-      daemon, waiting, outgoing, approvals, bots: all.bots ?? [], rooms: all.rooms ?? [], routines: all.routines ?? [], tasks: all.tasks ?? [],
+      daemon, waiting, outgoing, approvals, marks, bots: all.bots ?? [], rooms: all.rooms ?? [], routines: all.routines ?? [], tasks: all.tasks ?? [],
       connections: all.channels ?? [], problems: all.problems ?? [], settings: all.settings ?? null, autostart: all.autostart ?? null,
     };
   } catch (e) {
@@ -38,9 +53,88 @@ async function ask(botd) {
   }
 }
 
+/**
+ * Follows what happens in the conversations: one loop of `nightherd-botd events` for all copies,
+ * each of which waits here for the next round. A round is `{ n, reset, events }`: after `reset`
+ * the events cannot be continued from, and what is shown is read again.
+ * `heard` is told every event first.
+ */
+export function follower(heard = () => {}) {
+  return {
+    cursor: null,
+    state: "new", // "on": events come; "off": the daemon does not answer; "old": it knows no events
+    running: false,
+    beat: 0, // when the loop last came round
+    wanted: 0, // when a copy last showed a chat
+    round: 0, // which loop is the one that goes on
+    n: 0,
+    log: [],
+    waiters: [],
+
+    /** Whether events come as they happen. */
+    live(now = Date.now()) { return this.running && this.state === "on" && now - this.beat < GONE; },
+
+    /** Whether a copy that shows a chat should begin to follow: nobody does, or who did is gone. */
+    idle(now = Date.now()) { return this.state !== "old" && (!this.running || now - this.beat > GONE); },
+
+    tell(round) {
+      this.log.push({ n: ++this.n, reset: false, events: [], ...round });
+      if (this.log.length > KEPT) this.log.shift();
+      for (const wake of this.waiters.splice(0)) wake();
+    },
+
+    /** The rounds after `after` as one, as soon as there is one. What was missed meanwhile is a reset. */
+    next(after) {
+      const news = this.log.filter((one) => one.n > after);
+      if (!news.length) return new Promise((done) => this.waiters.push(() => done(this.next(after))));
+      const from = news.map((one) => one.reset).lastIndexOf(true);
+      return Promise.resolve({ n: news.at(-1).n, reset: from >= 0 || news[0].n > after + 1, events: news.slice(from + 1).flatMap((one) => one.events) });
+    },
+
+    /** The loop, until another one took over or no chat has shown for a while. `pause` waits so many milliseconds. */
+    async run(botd, pause, now = Date.now) {
+      const mine = ++this.round;
+      this.running = true;
+      let empty = 0;
+      try {
+        while (mine === this.round && now() - this.wanted <= UNWATCHED) {
+          this.beat = now();
+          const began = now(), first = !this.cursor;
+          let answer;
+          try {
+            answer = await botd(["events", ...(first ? [] : ["--cursor", this.cursor, "--wait", String(WAIT)])], { timeout: WAIT + 10000 });
+          } catch (e) {
+            if (mine !== this.round) return;
+            // A daemon from before there were events: the chats are read as they were.
+            if (["unknown_op", "usage"].includes(e.code)) return void (this.state = "old");
+            this.state = "off";
+            await pause(PAUSES[Math.min(empty++, PAUSES.length - 1)]);
+            continue;
+          }
+          if (mine !== this.round) return;
+          const events = answer.events ?? [], reset = first || Boolean(answer.reset);
+          this.cursor = answer.cursor ?? null;
+          // Without a daemon the command answers at once, each time as another run: that is no reset to read anything again for.
+          const idle = !first && !events.length && now() - began < AT_ONCE;
+          if (idle && empty > 0) this.state = "off";
+          else {
+            this.state = "on";
+            for (const event of events) heard(event);
+            if (reset || events.length) this.tell({ reset, events });
+          }
+          if (idle) await pause(PAUSES[Math.min(empty++, PAUSES.length - 1)]);
+          else empty = 0;
+        }
+      } finally {
+        if (mine === this.round) this.running = false;
+      }
+    },
+  };
+}
+
 export function lookout() {
   let asked = 0, told = 0, since = 0;
-  return {
+  const store = {
     ...NOTHING,
     daemon: { state: "loading" },
     version: 0, // grows with every look that says something else
@@ -73,9 +167,28 @@ export function lookout() {
       this.at = Date.now();
       const said = JSON.stringify(found);
       if (said === this.said) return;
+      // A daemon that began again may know what the one before did not.
+      if (found.daemon?.state !== this.daemon.state && this.follow.state === "old") this.follow.state = "new";
       Object.assign(this, found, { said, version: this.version + 1 });
     },
+
+    /** Whether something in a conversation is new to the person; null where the daemon keeps no marks. */
+    unseen(conv) {
+      return this.marks ? (this.marks.last[conv] ?? 0) > (this.marks.seen[conv] ?? 0) : null;
+    },
+
+    /** What an event changes about what was said and seen, before the next look says so. */
+    mark(event) {
+      const { marks } = this, { conv, type } = event;
+      if (!marks) return;
+      const [name, seq] = type === "entry" && said(conv, event.entry) ? ["last", event.entry.seq] : type === "seen" ? ["seen", event.seq] : [];
+      if (!name || !(seq > (marks[name][conv] ?? 0))) return;
+      this.marks = { ...marks, [name]: { ...marks[name], [conv]: seq } };
+      this.version++;
+    },
   };
+  store.follow = follower((event) => store.mark(event));
+  return store;
 }
 
 /** The one that all copies of this mod share. */

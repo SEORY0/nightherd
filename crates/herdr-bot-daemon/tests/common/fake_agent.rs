@@ -362,6 +362,14 @@ impl Fake {
                 child.spawn().unwrap();
                 self.write(&["Hel"], false);
             }
+            // Two texts with a tool between them.
+            "steps" => {
+                self.write_as("first", &["Look"], true);
+                self.tool_started();
+                self.tool_done(true);
+                self.write_as("second", &["Do", "ne"], true);
+                self.end("completed");
+            }
             "slow" => self.write(&["Hel"], false),
             "late" => {
                 self.late = true;
@@ -408,9 +416,15 @@ impl Fake {
     }
 
     fn write(&self, pieces: &[&str], whole: bool) {
+        let id = if self.protocol == "claude" { "msg" } else { "a1" };
+        self.write_as(id, pieces, whole);
+    }
+
+    /// Writes a text of its own: the message of claude, the item of codex.
+    fn write_as(&self, id: &str, pieces: &[&str], whole: bool) {
         let event = |event: Value| say(json!({ "type": "stream_event", "event": event }));
         if self.protocol == "claude" {
-            event(json!({ "type": "message_start", "message": { "id": "msg" } }));
+            event(json!({ "type": "message_start", "message": { "id": id } }));
             event(
                 json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text" } }),
             );
@@ -423,7 +437,7 @@ impl Fake {
                 })),
                 "codex" => self.tell(
                     "item/agentMessage/delta",
-                    json!({ "itemId": "a1", "delta": text }),
+                    json!({ "itemId": id, "delta": text }),
                 ),
                 _ => self.update(json!({
                     "sessionUpdate": "agent_message_chunk",
@@ -435,11 +449,11 @@ impl Fake {
         match self.protocol.as_str() {
             "claude" if whole => {
                 let content = json!([{ "type": "text", "text": text }]);
-                say(json!({ "type": "assistant", "message": { "id": "msg", "content": content } }));
+                say(json!({ "type": "assistant", "message": { "id": id, "content": content } }));
                 event(json!({ "type": "content_block_stop", "index": 0 }));
             }
             "codex" if whole => {
-                let item = json!({ "type": "agentMessage", "id": "a1", "text": text });
+                let item = json!({ "type": "agentMessage", "id": id, "text": text });
                 self.tell("item/completed", json!({ "item": item }));
             }
             _ => {}

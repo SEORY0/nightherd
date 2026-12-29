@@ -114,6 +114,9 @@ impl Request {
                 | "bot.stop"
                 | "bot.interrupt"
                 | "queue.flush"
+                // A message into work under way waits for the work to take it,
+                // or stops it first; a word to stop returns once all has stopped.
+                | "message.send"
                 | "room.member.stop"
                 | "core.status"
                 // Whose terminal asks.
@@ -129,7 +132,14 @@ impl Request {
                 | "choice.answer"
                 | "choice.skip"
         );
-        if core || self.params.get("deliver") == Some(&Value::Bool(true)) {
+        if self.op == "events.since" {
+            // It answers when something happens, or after the wait it was asked for.
+            let wait = self.params.get("wait_ms").and_then(Value::as_u64);
+            let wait = wait.map_or(crate::events::MAX_WAIT, Duration::from_millis);
+            return wait.min(crate::events::MAX_WAIT) + Duration::from_secs(10);
+        }
+        // Going on with a turn delivers a message, as `deliver` does.
+        if core || self.op == "turn.continue" || self.params.get("deliver") == Some(&Value::Bool(true)) {
             Duration::from_secs(180)
         } else {
             Duration::from_secs(10)

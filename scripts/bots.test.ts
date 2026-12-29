@@ -8,10 +8,12 @@ import * as homeModule from "../defaults/mods/bots/home.js";
 import * as library from "../defaults/mods/bots/library.js";
 import * as looks from "../defaults/mods/bots/look.js";
 import * as storeModule from "../defaults/mods/bots/store.js";
+import * as timelineModule from "../defaults/mods/bots/timeline.js";
 
 const { clock, complete, fromChannel, fromRoom, hints, items, noticeOf, notices, runsApart, segments, sessionWord, squeeze, stopSaid, structured, typing, unread } = transcript as any;
 const { client, places } = clientModule as any;
-const { lookout } = storeModule as any;
+const { follower, lookout } = storeModule as any;
+const { apply, endSaid, gist, head, opened, progressSaid, shown, took, toolSays, toolsSay } = timelineModule as any;
 const mods = new URL("../defaults/mods/", import.meta.url);
 const read = (path: string) => readFile(new URL(path, mods), "utf8");
 const bare = (source: string) => source.replace(/^import .*;\r?\n/gm, "").replace(/^export (default )?/gm, "");
@@ -2176,10 +2178,10 @@ test("a word to stop that is sent as a message is waited for, and what came of i
   expect(s.calls.find((call: string[]) => call[0] === "send")?.slice(-2)).toEqual(["--", "stop"]);
   expect(s.waits.find(([what]: string[]) => what === "send ada")[1]).toBeGreaterThanOrEqual(60000);
   expect(s.text()).toContain("Stopped: 1 turn, 1 waiting message.");
-  // Anything longer is a message like any other.
+  // Any other message may go into work under way, or stop it first: the daemon answers once that is done, and is waited for as long.
   s.view.composer.type("And then look at the tests, all of them, before you go on with it");
   await s.click("bots-send");
-  expect(s.waits.filter(([what]: string[]) => what === "send ada").at(-1)[1]).toBe(30000);
+  expect(s.waits.filter(([what]: string[]) => what === "send ada").at(-1)[1]).toBe(190000);
 });
 
 test("a bot without a terminal has nothing to peek at, to open or to start, and its work is not led to", async () => {
@@ -2286,4 +2288,432 @@ test("a bot's settings say how its program is run, switch that, and let it call 
   const on = await setup([{ ...ada, harness: "mine", driver: "terminal", reply_tools: true, directory: "/b/ada" }, bob]);
   await on.click("bots-setup-reply-tools");
   expect(on.calls).toContainEqual(["bot", "update", "ada", "--no-reply-tools"]);
+});
+
+// Chats as they happen: the daemon's timeline of a conversation, and the events that follow it.
+
+const WHEN = "2026-12-22T09:00:00.000Z";
+const entryOf = (seq: number, id: string, author: string, kind: string, body: object, more: object = {}) => ({ seq, id, conv: "bot:ada", at: WHEN, author, kind, turn: "m-1", reply_to: null, body, ...more });
+const toBot = (seq: number, text: string, more: object = {}) => entryOf(seq, `m-m-${seq}`, "user", "text", { text, source: "message", delivery: "delivered", ...more }, { turn: `m-${seq}` });
+const wrote = (seq: number, text: string, part: string, more: object = {}) => entryOf(seq, `e-${seq}`, "bot:ada", "text", { text, part, ...more });
+const used = (seq: number, name: string, input: unknown, more: object = {}) => entryOf(seq, `e-${seq}`, "bot:ada", "tool", { name, status: "running", input, call: `c${seq}`, ...more });
+const endOf = (seq: number, outcome: string, more: object = {}) => entryOf(seq, `e-${seq}`, "system", "system", { type: "turn", outcome, ...more });
+const leaf = (entries: object[], more: object = {}) => ({ conv: "bot:ada", entries, more: false, cursor: "r-0", live: { status: null, turn: null, started_at: null, parts: [], stopping: false }, seen: 0, last: 0, continue: null, ...more });
+
+/**
+ * A daemon with timelines. `answers` are its `timeline` and `events`; `happen` tells whoever follows what happened
+ * in @ada's conversation. A chat follows from its first second on: `follow` is that second.
+ */
+function timelines(entries: object[] = [], more: Record<string, any> = {}) {
+  const { marks = { seen: {}, last: {} }, ...rest } = more, waiting: any[] = [];
+  let n = 0, wake: Function | null = null;
+  const round = () => ok({ cursor: `r-${n}`, events: waiting.splice(0), reset: false });
+  const it: any = {
+    marks, page: leaf(entries, rest),
+    answers: {
+      "timeline seen": (args: string[]) => {
+        if (args[2]) it.marks = { ...it.marks, seen: { ...it.marks.seen, [args[2]]: it.marks.last[args[2]] ?? 0 } };
+        return ok(it.marks);
+      },
+      timeline: () => ok({ ...it.page, cursor: `r-${n}` }),
+      events: (args: string[]) => args.includes("--cursor") ? new Promise((done) => { wake = () => done(round()); if (waiting.length) wake(); }) : round(),
+    },
+    happen: async (s: any, ...events: any[]) => {
+      for (const event of events) waiting.push({ cursor: `r-${++n}`, conv: "bot:ada", at: WHEN, ...event });
+      wake?.();
+      wake = null;
+      await s.settle();
+    },
+    follow: async (s: any) => { await s.beat(); await s.settle(); },
+  };
+  return it;
+}
+const added = (one: any) => ({ type: "entry", entry: one });
+const changed = (id: string, body: object) => ({ type: "update", id, seq: 0, body });
+
+test("a timeline takes in what happens: texts as they are written, tools, and how a turn ended", () => {
+  const line = opened(leaf([toBot(1, "Build it", { delivery: "queued", client_id: "app-1" })], { cursor: "r-3" }));
+  const event = (n: number, more: object) => ({ cursor: `r-${n}`, conv: "bot:ada", at: WHEN, ...more });
+  const texts = () => shown(line, "ada").map((one: any) => one.tools ? one.tools.map((tool: any) => `${tool.name}:${tool.status}`).join() : one.ended ? `ended:${one.ended.outcome}` : `${one.writing ? "…" : ""}${one.text}`);
+  // What the page already has, and what is another conversation's, changes nothing.
+  expect(apply(line, event(3, changed("m-m-1", { delivery: "failed" })))).toBe(false);
+  expect(apply(line, { ...event(4, { type: "turn_started", turn: "m-9" }), conv: "bot:bob" })).toBe(false);
+  expect(apply(line, event(4, changed("m-m-1", { delivery: "delivered", error: null })))).toBe(true);
+  expect(shown(line, "ada")[0]).toMatchObject({ key: "app-1", from: "user", to: "ada", state: "delivered", outgoing: false });
+  apply(line, event(5, { type: "turn_started", turn: "m-1" }));
+  apply(line, event(6, { type: "status", status: "working", source: "reported" }));
+  expect(line.live).toMatchObject({ turn: "m-1", status: { status: "working", source: "reported" } });
+  apply(line, event(7, { type: "delta", turn: "m-1", part: "first:0", text: "Lo" }));
+  apply(line, event(8, { type: "delta", turn: "m-1", part: "first:0", text: "ok" }));
+  expect(texts()).toEqual(["Build it", "…Look"]);
+  // The finished text takes the place of what was written of it.
+  apply(line, event(9, added(wrote(4, "Look", "first:0"))));
+  expect(texts()).toEqual(["Build it", "Look"]);
+  // One that was already an entry when the page was read is not written again.
+  expect(apply(line, event(10, { type: "delta", turn: "m-1", part: "first:0", text: "Look" }))).toBe(false);
+  apply(line, event(11, added(used(5, "Bash", { command: "make" }))));
+  apply(line, event(12, added(used(6, "Read", { file_path: "a.rs" }))));
+  apply(line, event(13, changed("e-5", { status: "done", duration_ms: 1200, output: "made" })));
+  expect(texts()).toEqual(["Build it", "Look", "Bash:done,Read:running"]);
+  expect(shown(line, "ada")[2].tools[0]).toMatchObject({ ms: 1200, output: "made", input: { command: "make" } });
+  apply(line, event(14, added(wrote(8, "Done", "second:0"))));
+  expect(line.last).toBe(8);
+  // A turn that ended as it should says nothing; one that failed can be gone on with, until something else is said.
+  apply(line, event(15, added(endOf(9, "completed"))));
+  apply(line, event(16, { type: "turn_ended", turn: "m-1", outcome: "completed" }));
+  expect([texts().length, line.goesOn, line.live.turn]).toEqual([4, null, null]);
+  apply(line, event(17, added(endOf(10, "failed", { error: "no credit" }))));
+  expect(line.goesOn).toEqual({ turn: "e-10", outcome: "failed" });
+  expect(shown(line, "ada").at(-1).ended).toEqual({ outcome: "failed", error: "no credit", continued: false, goesOn: true });
+  apply(line, event(18, added(toBot(11, "Never mind"))));
+  expect(line.goesOn).toBeNull();
+  // Nor once the bot is at a later turn, without the person having written: one that began, or an answer of it.
+  const broke = () => opened(leaf([toBot(1, "Build it"), { ...endOf(2, "failed"), turn: "m-1" }], { cursor: "r-3", continue: { turn: "e-2", outcome: "failed" } }));
+  const [began, answered, waits, late] = [broke(), broke(), broke(), broke()];
+  apply(began, event(4, { type: "turn_started", turn: "m-7" }));
+  apply(answered, event(4, added({ ...wrote(3, "From a routine", "first:0"), turn: "m-7" })));
+  apply(waits, event(4, added({ ...toBot(3, "From another bot", { delivery: "queued", from: "bob" }), author: "bot:bob" })));
+  apply(late, event(4, added({ ...wrote(3, "Still of it", "first:1"), turn: "m-1" })));
+  expect([began, answered, waits, late].map((one) => one.goesOn?.turn ?? null)).toEqual([null, null, "e-2", "e-2"]);
+  for (const [type, stopping] of [["stopping", true], ["stopped", false]] as const) {
+    apply(line, event(type === "stopping" ? 19 : 20, { type, report: {} }));
+    expect(line.live.stopping).toBe(stopping);
+  }
+  apply(line, event(21, { type: "seen", seq: 8 }));
+  expect(line.seen).toBe(8);
+
+  expect([took(40), took(1200), took(14400), took(125000), took(undefined)]).toEqual(["40 ms", "1.2 s", "14 s", "2 min 5 s", ""]);
+  expect([toolSays({ status: "running" }), toolSays({ status: "done", ms: 1200 }), toolSays({ status: "failed", ms: 300 }), toolSays({ status: "done" })]).toEqual(["Running…", "1.2 s", "Failed · 300 ms", "Done"]);
+  expect([gist({ command: "make -j\nmore" }), gist("ls"), gist({ n: 1 }), gist(null)]).toEqual(["make -j", "ls", '{"n":1}', ""]);
+  expect(toolsSay([{ status: "done", ms: 1000 }, { status: "failed", ms: 500 }, { status: "running" }])).toBe("3 tools · 1 running · 1 failed");
+  expect(head("a\nb\nc\n", 2)).toEqual({ text: "a\nb", left: 1 });
+  expect(endSaid({ outcome: "interrupted_by_user" })).toEqual({ text: "Stopped", bad: false });
+  expect(endSaid({ outcome: "disconnected", continued: true })).toMatchObject({ bad: true, text: expect.stringContaining("you asked it to go on") });
+  expect(progressSaid({ status: "working", title: "Build", msg: "compiling", progress: 40 })).toBe("Build · compiling · 40%");
+  expect(progressSaid({ status: "working" })).toBe("");
+});
+
+test("events are followed by one loop, which neither spins without a daemon nor asks one from before", async () => {
+  // Without a daemon the command answers at once, each time as another run.
+  const heard: any[] = [], pauses: number[] = [], loop = follower((event: any) => heard.push(event));
+  let calls = 0;
+  loop.wanted = Date.now();
+  await loop.run(async () => ({ cursor: `x${++calls}-0`, events: [], reset: true }), async (ms: number) => { pauses.push(ms); if (pauses.length === 5) loop.wanted = 0; });
+  expect(calls).toBe(6);
+  expect(pauses).toEqual([1000, 2000, 5000, 15000, 15000]);
+  expect(loop.state).toBe("off");
+  expect(loop.running).toBe(false);
+  // What was read is read again once for the first cursor and once for the reset, and no more.
+  expect(loop.log.map((one: any) => one.reset)).toEqual([true, true]);
+
+  // A daemon that waits: every round reaches whoever waits for it, and what was missed is a reset.
+  const on = follower((event: any) => heard.push(event.type));
+  const rounds = [{ cursor: "r-0", events: [] }, { cursor: "r-2", events: [{ type: "delta" }, { type: "entry" }] }, { cursor: "r-3", events: [{ type: "update" }] }];
+  on.wanted = Date.now();
+  const first = on.next(0);
+  await on.run(async (args: string[]) => {
+    if (!rounds.length) { on.wanted = 0; return new Promise(() => {}); }
+    expect(args.slice(0, 2)).toEqual(on.cursor ? ["events", "--cursor"] : ["events"]);
+    await new Promise((done) => setTimeout(done, 1));
+    return rounds.shift();
+  }, async () => {}, () => (rounds.length ? Date.now() : Date.now() + 60000)).catch(() => {});
+  expect(await first).toEqual({ n: 1, reset: true, events: [] });
+  expect(await on.next(1)).toEqual({ n: 3, reset: false, events: [{ type: "delta" }, { type: "entry" }, { type: "update" }] });
+  expect(heard).toEqual(["delta", "entry", "update"]);
+  expect((await on.next(-5)).reset).toBe(true);
+
+  // A daemon from before there were events is not asked again.
+  const old = follower();
+  old.wanted = Date.now();
+  await old.run(async () => { throw Object.assign(new Error("unknown operation"), { code: "unknown_op" }); }, async () => {});
+  expect([old.state, old.idle(), old.running]).toEqual(["old", false, false]);
+
+  // Copies in one window: one of them follows, and all hear.
+  const d = timelines([toBot(1, "Hi")]);
+  const tab = await open({ props: { bot: "ada" }, look: { bots: [apart(), bob] }, answers: d.answers });
+  const other = await open({ window: tab.window, props: { bot: "ada" } });
+  await d.follow(tab);
+  await d.follow(tab);
+  expect(tab.calls.filter((call: string[]) => call[0] === "events" && call.length === 1)).toHaveLength(1);
+  await d.happen(tab, added(wrote(2, "Hello", "msg:0")));
+  expect(tab.text("bots-msg-e-2")).toBe("Hello");
+  expect(other.text("bots-msg-e-2")).toBe("Hello");
+});
+
+test("a chat shows a turn while it happens: each text as it is written, and the tools between them", async () => {
+  const d = timelines([toBot(1, "Build it")]);
+  const s = await open({ props: { bot: "ada" }, look: { bots: [apart(), bob] }, answers: d.answers });
+  expect(s.calls).toContainEqual(["timeline", "bot:ada", "--limit", "200"]);
+  expect(s.calls.some((call: string[]) => call[0] === "history")).toBe(false);
+  expect(s.text("bots-msg-m-m-1")).toBe("Build it");
+  await d.follow(s);
+  expect(s.calls.filter((call: string[]) => call[0] === "events").at(-1).slice(1)).toEqual(["--cursor", "r-0", "--wait", "20000"]);
+  expect(s.waits.filter(([what]: string[]) => what.startsWith("events")).at(-1)[1]).toBe(30000);
+
+  // The first words are there as soon as they are told, and the bot is at work before any look says so.
+  s.effects.length = 0;
+  await d.happen(s, { type: "turn_started", turn: "m-1" }, { type: "status", status: "working", source: "reported" }, { type: "delta", turn: "m-1", part: "first:0", text: "Let me " });
+  expect(s.text("bots-msg-w-m-1-first:0")).toBe("Let me");
+  expect(s.text("bots-working")).toBe("Working");
+  expect(find(s.draw(), "bots-stop")).not.toBeNull();
+  // It stays at its end while more is written.
+  expect(s.effects).toContainEqual(["scroll", 2]);
+  await d.happen(s, { type: "delta", turn: "m-1", part: "first:0", text: "look." });
+  expect(s.text("bots-msg-w-m-1-first:0")).toBe("Let me look.");
+  await d.happen(s, added(wrote(2, "Let me look.", "first:0")));
+  expect(find(s.draw(), "bots-msg-w-m-1-first:0")).toBeNull();
+  expect(s.text("bots-msg-e-2")).toBe("Let me look.");
+
+  // A tool is one line, and says how it went once it is over. What it was given and what it returned show when asked for.
+  await d.happen(s, added(used(3, "Bash", { command: "make test" })));
+  expect(s.text("bots-tools-e-3")).toBe("Bash make test Running…");
+  await d.happen(s, changed("e-3", { status: "done", duration_ms: 1200, output: "ok: 12 passed", output_clipped: true }), added(used(5, "Read", { file_path: "src/a.rs" }, { status: "failed", duration_ms: 20, output: "no such file" })));
+  expect(s.text("bots-tools-e-3")).toBe("Bash make test 1.2 s Read src/a.rs Failed · 20 ms");
+  await s.click("bots-tool-e-3");
+  expect(s.text("bots-tools-e-3")).toContain('Given { "command": "make test" } Returned ok: 12 passed The rest was cut');
+  // Many in a row are one line, until it is opened.
+  await d.happen(s, added(used(6, "Grep", { pattern: "todo" }, { status: "done", duration_ms: 300 })), added(used(7, "Edit", { file_path: "src/a.rs" }, { status: "done", duration_ms: 500 })));
+  expect(s.text("bots-tools-e-3")).toBe("4 tools · 2.0 s · 1 failed");
+  await s.click("bots-card-tools-e-3");
+  expect(s.text("bots-tools-e-3")).toContain("Edit src/a.rs 500 ms");
+
+  // What it writes after the tools is a bubble of its own, and the turn's end takes the sign that it works.
+  await d.happen(s, { type: "delta", turn: "m-1", part: "second:0", text: "All " }, added(wrote(8, "All green.", "second:0")), changed("e-8", { reply: "m-2" }),
+    added(endOf(9, "completed")), { type: "turn_ended", turn: "m-1", outcome: "completed", error: null, entry: "e-9" }, { type: "status", status: "idle", source: "reported" });
+  expect(find(s.draw(), "bots-log-bot:ada").children.map((one: any) => textOf(one)).filter(Boolean)).toEqual([expect.stringContaining("Build it"), "Let me look.", expect.stringContaining("4 tools"), "All green."]);
+  expect(find(s.draw(), "bots-working")).toBeNull();
+  expect(find(s.draw(), "bots-stop")).toBeNull();
+
+  // Scrolled up, it stays where the person reads.
+  Object.assign(s.area, { y: 100, height: 300, content: 1000 });
+  s.effects.length = 0;
+  await d.happen(s, added(toBot(10, "And now?")), added(wrote(11, "Nothing more.", "msg:0")));
+  expect(s.effects.filter(([what]: string[]) => what === "scroll")).toEqual([]);
+
+  // A cursor that cannot be continued from: the timeline is read again.
+  d.page = leaf([toBot(1, "From the start")]);
+  const reads = () => s.calls.filter((call: string[]) => call[0] === "timeline" && call[1] === "bot:ada").length, before = reads();
+  s.answers.events = () => new Promise((done) => { s.answers.events = () => new Promise(() => {}); done(ok({ cursor: "q-0", events: [], reset: true })); });
+  await d.happen(s, { type: "status", status: "idle" });
+  await s.settle();
+  expect(reads()).toBe(before + 1);
+  expect(s.text("bots-msg-m-m-1")).toBe("From the start");
+});
+
+test("with a daemon from before, or none that runs, a chat is read as it was", async () => {
+  const entries = [{ event: "queued", at: "t1", message: { message_id: "m1", bot: "ada", from: "user", kind: "message", state: "queued", text: "hi" } }];
+  const old = await open({ props: { bot: "ada" }, answers: { history: ok({ entries }), timeline: no("unknown_op", "unknown operation timeline.list"), events: no("unknown_op", "unknown operation events.since") } });
+  expect(old.text("bots-msg-in-m1")).toBe("hi Queued");
+  old.view.tick(old.cx, false);
+  await old.settle();
+  await old.beat();
+  // Asked once, and never to follow.
+  expect(old.calls.filter((call: string[]) => call[0] === "timeline" && call[1] === "bot:ada")).toHaveLength(1);
+  expect(old.calls.filter((call: string[]) => call[0] === "events").length).toBeLessThanOrEqual(1);
+  const d = timelines([toBot(1, "Hi")]);
+  const off = await open({ props: { bot: "ada" }, answers: { ...d.answers, history: ok({ entries }), status: no("not_running", "daemon is not running") } });
+  await off.beat();
+  expect(off.text("bots-msg-in-m1")).toBe("hi Queued");
+  expect(off.calls.some((call: string[]) => call[0] === "events" || (call[0] === "timeline" && call[1] !== "seen"))).toBe(false);
+});
+
+test("what a bot asks to be allowed is a card in its chat, which keeps what came of it", async () => {
+  const wanted = entryOf(2, "ap-1", "bot:ada", "approval", { tool: "Bash", args: { command: "rm -rf build" }, reason: "It deletes the build folder", state: "pending" });
+  const d = timelines([toBot(1, "Clean up")]);
+  const look = { bots: [apart({}, { status: "blocked", approvals: 1 }), bob], waiting: [wants("ap-1")] };
+  const s = await open({ props: { bot: "ada" }, look, answers: { ...d.answers, "approval allow": ok({ allowed: true }), "approval deny": ok({ allowed: false }) } });
+  await d.follow(s);
+  await d.happen(s, added(wanted));
+  // Once: where it was asked, and not over the place to write as well.
+  expect(s.text("bots-approval-ap-1")).toBe("Wants to use Bash It deletes the build folder Details Deny Allow");
+  expect(s.text("bots-msg-ap-1")).toBe("Wants to use Bash It deletes the build folder Details Deny Allow");
+  expect(s.text().match(/Wants to use Bash|wants to use Bash/g)).toHaveLength(1);
+  await s.click("bots-approval-details-ap-1");
+  expect(s.text("bots-approval-ap-1")).toContain('{ "command": "rm -rf build" } Hide details');
+  await s.click("bots-approval-allow-ap-1");
+  expect(s.calls).toContainEqual(["approval", "allow", "ap-1"]);
+  await d.happen(s, changed("ap-1", { state: "allowed" }));
+  expect(s.text("bots-approval-ap-1")).toBe('Bash Allowed It deletes the build folder { "command": "rm -rf build" } Hide details');
+  for (const id of ["bots-approval-allow-ap-1", "bots-approval-deny-ap-1"]) expect(find(s.draw(), id)).toBeNull();
+  // One that was refused, and one that nobody waits for any more, say so.
+  await d.happen(s, added({ ...wanted, seq: 4, id: "ap-2", body: { ...wanted.body, state: "denied", denied_because: "not now" } }), added({ ...wanted, seq: 5, id: "ap-3", body: { ...wanted.body, state: "expired" } }));
+  expect(s.text("bots-approval-ap-2")).toContain("Bash Denied: not now");
+  expect(s.text("bots-approval-ap-3")).toContain("Bash Expired: nobody waits for it any more");
+  await d.happen(s, added({ ...wanted, seq: 6, id: "ap-4" }));
+  await s.click("bots-approval-deny-ap-4");
+  expect(s.calls).toContainEqual(["approval", "deny", "ap-4"]);
+});
+
+test("what is written to a bot at work goes out at once, and says that it changed the work", async () => {
+  const d = timelines([toBot(1, "Build it")], { live: { status: { status: "working", source: "reported" }, turn: "m-1", started_at: WHEN, parts: [{ part: "first:0", text: "Compiling" }], stopping: false } });
+  let sent: Function = () => {};
+  const send = (args: string[]) => new Promise((done) => { sent = () => done(ok({ message: { message_id: "m-2", state: "delivered" }, duplicate: false, delivery: null })); d.sent = args; });
+  const s = await open({ props: { bot: "ada" }, look: { bots: [apart({}, { status: "working" }), bob] }, answers: { ...d.answers, send } });
+  await d.follow(s);
+  // Opened in the middle of a turn, it shows what was written of it so far.
+  expect(s.text("bots-msg-w-m-1-first:0")).toBe("Compiling");
+  s.view.composer.type("Only the parser, please");
+  // There is something to send: the button sends, and does not stop.
+  expect(find(s.draw(), "bots-send-stop")).toBeNull();
+  await s.click("bots-send");
+  expect(d.sent.slice(0, 3)).toEqual(["send", "ada", "--client-id"]);
+  expect(s.waits.find(([what]: string[]) => what === "send ada")[1]).toBe(190000);
+  expect(s.text()).toContain("Only the parser, please Sending…");
+  // Its entry comes while the daemon still waits for the work to take it: it is the same message, once.
+  const mine = toBot(3, "Only the parser, please", { delivery: "queued", client_id: d.sent[3] });
+  await d.happen(s, added(mine), added(wrote(4, "Compiling", "first:0", { partial: true })), added(endOf(5, "redirected")), { type: "turn_ended", turn: "m-1", outcome: "redirected" },
+    changed(mine.id, { steered: "redirected" }), changed(mine.id, { delivery: "delivered", error: null }), { type: "turn_started", turn: "m-3" });
+  expect(s.text().match(/Only the parser, please/g)).toHaveLength(1);
+  expect(s.text("bots-msg-m-m-3")).toBe("Only the parser, please Redirected the work: what it was at was stopped for this");
+  // What it had written stays, marked, and the turn says why it ended. Nothing to go on with: the person's message is the way on.
+  expect(s.text("bots-msg-e-4")).toBe("Compiling Not finished: its turn ended while it wrote this");
+  expect(s.text("bots-msg-e-5")).toStartWith("Stopped for your next message");
+  expect(find(s.draw(), "bots-continue")).toBeNull();
+  sent();
+  await s.settle();
+  expect(s.text().match(/Only the parser, please/g)).toHaveLength(1);
+  // A harness that takes it into its turn says so.
+  await d.happen(s, added(toBot(6, "And faster", { steered: "steered" })));
+  expect(s.text("bots-msg-m-m-6")).toBe("And faster Went into the work under way");
+});
+
+test("stopping shows until the daemon says how it went, also for a stop that was begun elsewhere", async () => {
+  const d = timelines([toBot(1, "Build it")], { live: { status: { status: "working", source: "reported" }, turn: "m-1", started_at: WHEN, parts: [], stopping: false } });
+  let over: Function = () => {};
+  const look = { bots: [apart({}, { status: "working" }), bob] };
+  const s = await open({ props: { bot: "ada" }, look, answers: { ...d.answers, "bot stop": () => new Promise((done) => { over = (report: object) => done(ok(report)); }) } });
+  await d.follow(s);
+  await s.click("bots-stop");
+  // Not stopped yet, and nothing says so.
+  expect(s.text("bots-stop")).toBe("Stopping…");
+  expect(s.text("bots-working")).toBe("Stopping…");
+  expect(find(s.draw(), "bots-send-stop")).toBeNull();
+  expect(s.text()).not.toContain("Stopped");
+  await d.happen(s, { type: "stopping" });
+  expect(s.text()).not.toContain("Stopped");
+  // The event tells every window; this one says it once, from the answer.
+  await d.happen(s, added(endOf(2, "interrupted_by_user")), { type: "turn_ended", turn: "m-1", outcome: "interrupted_by_user" }, { type: "status", status: "idle", source: "reported" }, { type: "stopped", report: halt() });
+  expect(s.view.notice).toBeNull();
+  s.look.bots = [apart(), bob];
+  over(halt());
+  await s.settle();
+  expect(s.text()).toContain("Stopped: 1 turn.");
+  expect(s.text("bots-msg-e-2")).toStartWith("Stopped ·");
+  // What the person stopped is not gone on with.
+  expect(find(s.draw(), "bots-continue")).toBeNull();
+  expect(find(s.draw(), "bots-stop")).toBeNull();
+
+  // Begun elsewhere: it says stopping in between, and stopped only for a report that confirms it.
+  const far = await open({ props: { bot: "ada" }, look, answers: d.answers });
+  d.page = leaf([toBot(1, "Build it")], { live: { status: { status: "working", source: "reported" }, turn: "m-1", started_at: WHEN, parts: [], stopping: true } });
+  far.view.line.limit = null;
+  await far.view.converse();
+  await d.follow(far);
+  expect(far.text("bots-stop")).toBe("Stopping…");
+  expect(far.text("bots-working")).toBe("Stopping…");
+  const left = [{ kind: "cloud_task", id: "s-9", bot: "ada", title: "Fix it", why: "it goes on in the cloud" }];
+  await d.happen(far, { type: "stopped", report: halt({ stopped: false, remaining: left }) });
+  expect(far.text()).toContain("Not confirmed as stopped: the job in the cloud Fix it (it goes on in the cloud).");
+  expect(far.view.notice.bad).toBe(true);
+  expect(far.text("bots-stop")).toBe("Stop");
+  await d.happen(far, { type: "stopping" }, { type: "stopped", report: halt({ tasks: 1 }) });
+  expect(far.view.notice).toEqual({ text: "Stopped: 1 turn, 1 job." });
+});
+
+test("a turn that failed or was cut off keeps what was written, and can be gone on with", async () => {
+  const entries = [toBot(1, "Build it"), wrote(2, "First I", "msg:0", { partial: true }), endOf(3, "failed", { error: "no credit left" })];
+  const d = timelines(entries, { continue: { turn: "e-3", outcome: "failed" } });
+  const s = await open({ props: { bot: "ada" }, look: { bots: [apart(), bob] }, answers: { ...d.answers, "bot continue": ok({ message: { message_id: "m-4", state: "queued" }, turn: "e-3" }) } });
+  await d.follow(s);
+  expect(s.text("bots-msg-e-2")).toBe("First I Not finished: its turn ended while it wrote this");
+  expect(s.text("bots-msg-e-3")).toStartWith("The turn failed: no credit left ·");
+  expect(s.text("bots-msg-e-3")).toEndWith("Continue");
+  await s.click("bots-continue");
+  expect(s.calls).toContainEqual(["bot", "continue", "ada"]);
+  // The daemon's words to the bot are not the person's: one line says what they did.
+  await d.happen(s, added(toBot(4, "[nightherd] Your last turn ended before it was done (no credit left). Carry on from where it stopped.", { continues: true })), changed("e-3", { continued: true }));
+  expect(find(s.draw(), "bots-continue")).toBeNull();
+  expect(s.text("bots-msg-e-3")).toContain("you asked it to go on");
+  expect(s.text("bots-msg-m-m-4")).toStartWith("You asked it to go on ·");
+  expect(s.text()).not.toContain("[nightherd]");
+  // Cut off: the same way on. Stopped by the person, or for their next message: none.
+  await d.happen(s, added(endOf(5, "disconnected")));
+  expect(s.text("bots-msg-e-5")).toStartWith("Cut off: its program or the daemon ended before the turn was over ·");
+  expect(find(s.draw(), "bots-continue")).not.toBeNull();
+  await d.happen(s, added(endOf(6, "interrupted_by_user")));
+  expect(find(s.draw(), "bots-continue")).toBeNull();
+});
+
+test("a bot in a terminal has its answers, the daemon's tools it ran and what it says of its work in its chat", async () => {
+  const entries = [
+    toBot(1, "Build it"),
+    entryOf(2, "e-2", "bot:bob", "tool", { name: "list_bots", status: "done", input: {}, duration_ms: 12, output: "ada\tname: Ada", via: "daemon" }),
+    entryOf(3, "r-m-3", "bot:bob", "text", { text: "Built.", source: "reply", via: "hook" }),
+    entryOf(4, "r-m-4", "bot:bob", "text", { text: "$ make\nok", source: "reply", via: "screen", screen: true }),
+    entryOf(5, "n-m-5", "system", "system", { type: "notice", text: "You asked to stop. Stopped: 1 turn." }),
+    entryOf(6, "m-m-6", "task:s-1", "text", { text: "[herdr subagent] A job ended.\n```json\n{\"title\":\"Logs\",\"state\":\"done\",\"report\":\"Read them.\"}\n```", source: "task", delivery: "delivered", from: "s-1" }),
+    entryOf(7, "s-m-7", "bot:bob", "text", { text: "Green?", source: "question", to: "ada" }),
+    entryOf(8, "m-m-8", "system", "system", { text: "What is worth remembering?", source: "reflection", delivery: "queued" }),
+  ].map((one) => ({ ...one, conv: "bot:bob" }));
+  const d = timelines(entries, { conv: "bot:bob" });
+  const terminals = [ofBot("bob", "t2", "working")];
+  const s = await open({ props: { bot: "bob" }, look: { bots: [ada, { ...bob, driver: "terminal" }] }, terminals, answers: d.answers });
+  await d.follow(s);
+  expect(s.text("bots-msg-r-m-3")).toBe("Built.");
+  // What was read off its screen is a guess, and says so.
+  expect(s.text("bots-msg-r-m-4")).toContain("Read off its terminal's screen");
+  // The daemon's tools look as a session's do.
+  expect(s.text("bots-tools-e-2")).toBe("list_bots {} 12 ms");
+  await s.click("bots-tool-e-2");
+  expect(s.text("bots-tools-e-2")).toContain("Given to Nightherd's tool");
+  // What is no part of the talk reads as it always did.
+  expect(s.text("bots-msg-n-m-5")).toBe("Stopped Nightherd You asked to stop. Stopped: 1 turn.");
+  expect(s.text("bots-msg-m-m-6")).toStartWith("Logs Subagent Read them.");
+  expect(s.text("bots-msg-s-m-7")).toBe("Asked Ada Green?");
+  expect(s.text("bots-msg-m-m-8")).toStartWith("Asked what is worth remembering · queued");
+  // While it works: what its program reports of that, the way to watch it, and its screen.
+  expect(s.text("bots-working")).toBe("Watch");
+  await d.happen(s, { conv: "bot:bob", type: "status", status: "working", source: "reported", title: "Build", msg: "compiling", progress: 40 });
+  expect(s.text("bots-working")).toBe("Watch Build · compiling · 40%");
+  expect(find(s.draw(), "bots-working").click).toBeDefined();
+  await s.click("bots-peek");
+  expect(textOf(find(s.draw(), "bots-screen"))).toContain("$ screen");
+});
+
+test("what was seen is kept by the daemon for every window, and what the windows kept goes there once", async () => {
+  const d = timelines([toBot(1, "Hi"), wrote(2, "Hello", "msg:0")], { last: 2, marks: { seen: { "bot:ada": 1, "room:design": 3 }, last: { "bot:ada": 2, "bot:bob": 4, "room:design": 3 } } });
+  // The windows had counted: all of @bob's was seen, and one of @ada's was not.
+  const s = await open({ look: { bots: [{ ...ada, message_count: 2 }, { ...bob, message_count: 3 }] }, data: { "bots.seen": { "bot:ada": 1, "bot:bob": 3 } }, answers: d.answers });
+  expect(s.calls.filter((call: string[]) => call[0] === "timeline" && call[2])).toEqual([["timeline", "seen", "bot:bob"]]);
+  expect(s.data.get("bots.seenMoved")).toBe(true);
+  s.view.tick(s.cx, true);
+  await s.settle();
+  // New is what the daemon says, not what was counted here.
+  expect(s.view.fresh("bot:ada")).toBe(1);
+  expect(s.view.fresh("bot:bob")).toBe(0);
+  expect(textOf(find(s.draw(), "bots-bot:ada"))).toBe("Ada not running claude · opus 1 queued");
+  // Opening the chat tells the daemon, for all windows.
+  await s.click("bots-bot:ada");
+  expect(s.calls).toContainEqual(["timeline", "seen", "bot:ada"]);
+  expect(s.view.store.marks.seen["bot:ada"]).toBe(2);
+  expect(s.data.get("bots.seen")).toEqual({ "bot:ada": 1, "bot:bob": 3 });
+  // What comes while it shows is seen; in another conversation it is new at once.
+  await d.follow(s);
+  const before = s.calls.length;
+  Object.assign(d.marks.last, { "bot:ada": 4, "bot:bob": 9 });
+  s.draw();
+  await d.happen(s, added(wrote(4, "More", "msg:1")), { ...added({ ...wrote(9, "Psst", "msg:0"), conv: "bot:bob", author: "bot:bob" }), conv: "bot:bob" });
+  expect(s.calls.slice(before)).toContainEqual(["timeline", "seen", "bot:ada"]);
+  expect(s.view.fresh("bot:bob")).toBe(1);
+  // Seen in another window.
+  await d.happen(s, { conv: "bot:bob", type: "seen", seq: 9 });
+  expect(s.view.fresh("bot:bob")).toBe(0);
+  // Not a second time.
+  const again = await open({ window: s.window, look: s.look, answers: d.answers });
+  expect(again.calls.filter((call: string[]) => call[0] === "timeline" && call[2] === "bot:bob")).toHaveLength(1);
+
+  // A home that no window ever looked at: nothing counts as new.
+  const first = timelines([], { marks: { seen: {}, last: { "bot:ada": 5 } } });
+  const fresh = await open({ answers: first.answers });
+  expect(fresh.calls).toContainEqual(["timeline", "seen", "bot:ada"]);
 });

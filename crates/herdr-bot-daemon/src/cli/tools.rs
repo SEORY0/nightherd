@@ -107,6 +107,21 @@ pub(super) fn calling_bot(context: &Context, named: Option<&str>, command: &str)
     }
 }
 
+/// What tells the daemon that `bot` used a tool, for the bot's chat: nothing
+/// else shows what a bot in a terminal does with the daemon. None for a bot in
+/// a session, whose harness reports its tools itself, and for `reply`. The
+/// daemon keeps it only from the bot itself: what you run for a bot is not
+/// what the bot did.
+pub(super) fn note(name: &str, given: &Value, bot: &str, ok: bool, output: &str, began: Instant) -> Option<Request> {
+    let in_session = std::env::var(herdr_bot_daemon::service::SESSION_VARIABLE).is_ok_and(|session| !session.is_empty());
+    if in_session || name == catalog::REPLY {
+        return None;
+    }
+    let ms = began.elapsed().as_millis() as u64;
+    let request = Request::new("tool.note").with("bot", bot).with("tool", name).with("args", given.clone());
+    Some(by_caller(request.with("ok", ok).with("output", output).with("ms", ms)))
+}
+
 /// Runs one tool for `bot` and prints what the bot is told of it.
 pub(super) fn call(context: &Context, name: &str, given: &Value, bot: &str) -> Result<()> {
     let Some(request) = catalog::request(name, given, bot) else {
@@ -114,8 +129,18 @@ pub(super) fn call(context: &Context, name: &str, given: &Value, bot: &str) -> R
             "unknown tool {name:?}; see nightherd-botd tool list"
         ));
     };
-    let body = context.ask(&request)?;
-    let text = catalog::said(name, &body, bot);
+    let began = Instant::now();
+    let asked = context.ask(&request);
+    let said = match &asked {
+        Ok(body) => (true, catalog::said(name, body, bot)),
+        Err(Failure::Usage(e) | Failure::Failed(_, e)) => (false, e.clone()),
+    };
+    if let Some(note) = note(name, given, bot, said.0, &said.1, began) {
+        // The tool is run either way.
+        let _ = context.ask(&note);
+    }
+    let body = asked?;
+    let text = said.1;
     context.print(
         json!({ "tool": name, "text": text, "result": body }),
         |_| text.clone(),

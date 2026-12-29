@@ -41,6 +41,7 @@ use crate::work;
 
 mod assistant;
 mod channels;
+mod chat;
 mod choices;
 mod cloud;
 mod identity;
@@ -91,6 +92,9 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(60);
 /// How often it looks whether something works, and how long the machine then stays awake.
 const AWAKE_LOOK_MS: u64 = 15_000;
 const AWAKE_REST_MS: u64 = 90_000;
+/// How long a message of the person to a bot at work waits for a delivery to
+/// that bot which is under way, before it is left to the daemon's next look.
+const STEER_WAIT: Duration = Duration::from_secs(8);
 
 /// When to try again after a failed attempt.
 #[derive(Clone, Copy, Debug)]
@@ -293,6 +297,8 @@ pub struct Service {
     options: ServiceOptions,
     /// Bots a delivery is under way for.
     flushing: Slots,
+    /// Bots whose message goes to them now, not at the next look.
+    hurried: Mutex<HashSet<String>>,
     /// Held from looking for a bot's terminal to starting one, so two callers never start two.
     launching: Mutex<()>,
     /// Subagents a step is under way for.
@@ -328,6 +334,11 @@ pub struct Service {
     me: OnceLock<Weak<Service>>,
     /// When the record of work was last tidied.
     work_looked_ms: AtomicU64,
+    /// What the chats show, and what happens there while it happens. Both are
+    /// the store's own, held here too so that neither needs the store's lock.
+    timeline: Arc<crate::timeline::Timeline>,
+    events: Arc<crate::events::Events>,
+    chat: chat::Chat,
 }
 
 impl Service {
@@ -352,12 +363,15 @@ impl Service {
         };
         registry::write_index(home)?;
         let program = std::env::current_exe().map(|exe| exe.to_string_lossy().into_owned());
+        let timeline = store.timeline.clone();
+        let events = timeline.events().clone();
         let service = Self {
             home: home.clone(),
             store: Mutex::new(store),
             core,
             options,
             flushing: Slots::default(),
+            hurried: Mutex::default(),
             launching: Mutex::default(),
             tending: Slots::default(),
             since: Mutex::default(),
@@ -377,6 +391,9 @@ impl Service {
             program: program.unwrap_or_else(|_| "nightherd-botd".into()),
             me: OnceLock::new(),
             work_looked_ms: AtomicU64::new(0),
+            timeline,
+            events,
+            chat: chat::Chat::default(),
         };
         // Deliveries of room messages that a crash kept from being queued.
         {
@@ -526,6 +543,11 @@ impl Service {
             "queue.list" => self.queue_list(params),
             "queue.flush" => self.queue_flush(params),
             "history.list" => self.history_list(params),
+            "events.since" => self.events_since(params),
+            "timeline.list" => self.timeline_list(params),
+            "timeline.seen" => self.timeline_seen(params),
+            "turn.continue" => self.turn_continue(params),
+            "tool.note" => self.tool_note(params),
             "room.create" => self.room_create(params),
             "room.list" => self.room_list(params),
             "room.show" => self.room_show(params),
@@ -1140,7 +1162,7 @@ impl Service {
             false => self.reply_tools(&config, params.text("text")?),
         };
         // The turn that the daemon follows in its terminal ends with this.
-        self.terminal_replied(&bot);
+        self.terminal_replied(&bot, failed);
         if text.trim().is_empty() && config.reply_tools {
             // Nothing but calls of tools: what they return is its next message.
             return Ok(json!({ "bot": bot, "message_id": null, "duplicate": false, "accepted": "tools" }));
@@ -1155,7 +1177,9 @@ impl Service {
         if current && turn.is_none() {
             turn = store.turn_now(&bot);
         }
-        let (id, new) = store.reply(&bot, NewReply { id, text, failed, turn, by_routine: false, screen: false }, self.now())?;
+        let via = Some(if current { "reply" } else { "hook" });
+        let new = NewReply { id, text, failed, turn, by_routine: false, screen: false, shows: Default::default(), via };
+        let (id, new) = store.reply(&bot, new, self.now())?;
         self.bring_answers(&mut store);
         self.reflect(&mut store, &config)?;
         Ok(json!({ "bot": bot, "message_id": id, "duplicate": !new }))
@@ -1211,15 +1235,20 @@ impl Service {
         };
         let mut delivery = None;
         // What the person writes to a bot at work changes its direction now, not after its turn.
+        // In a terminal the daemon may not know of work that it did not begin:
+        // core is asked, so that such work is not waited out either.
         let steers = kind == Kind::Message
             && match in_session {
                 true => self.session_status(&bot).is_some_and(|status| status != harness::SessionStatus::Idle),
-                false => self.terminal_works(&bot),
+                false => true,
             };
         if (deliver || steers) && message.state == State::Queued {
             // A bot in a terminal that turns out not to work takes it at the next look, as ever.
             let only_steer = !deliver && !in_session;
-            delivery = match self.flush(&bot, false, only_steer) {
+            // A delivery to the bot that is under way is waited for: after it
+            // the message goes in at once, not at the daemon's next look.
+            let wait = if steers { STEER_WAIT } else { Duration::ZERO };
+            delivery = match self.flush_after(&bot, false, only_steer, wait) {
                 Ok(flushed) if only_steer && flushed.outcome != Outcome::Delivered => None,
                 Ok(flushed) => Some(flushed),
                 Err(e) if deliver => return Err(e),
@@ -1229,6 +1258,11 @@ impl Service {
             if let Some(now) = self.store().get(&bot, &message.message_id) {
                 message = now.clone();
             }
+        }
+        // What the person writes to a bot without a terminal does not wait for the next look.
+        // Whoever sent it is not kept waiting while a session opens: the daemon delivers it.
+        if in_session && kind == Kind::Message && message.state == State::Queued {
+            self.hurried.lock().unwrap().insert(bot);
         }
         Ok(json!({ "message": message, "duplicate": duplicate, "delivery": delivery }))
     }
@@ -1371,6 +1405,7 @@ impl Service {
         }
         store.channels.forget(&Reader::Room(id.clone()), self.now())?;
         store.rooms.delete(&id)?;
+        store.timeline.remove(&crate::timeline::room_conv(&id))?;
         Ok(json!({ "deleted": id }))
     }
 
@@ -1462,7 +1497,14 @@ impl Service {
         let duplicate = known.is_some();
         let message = match known {
             Some(message) => message,
-            None => store.rooms.post(id, new, self.now())?,
+            None => {
+                let message = store.rooms.post(id, new, self.now())?;
+                // The room's own chat shows it. Its log stays what counts.
+                if let Err(e) = store.timeline.mirror_room(id, &message) {
+                    eprintln!("nightherd-botd: cannot add to the timeline of the room {id}: {e}");
+                }
+                message
+            }
         };
         for target in message.targets.iter().filter(|t| t.missing()) {
             self.route(store, id, &message.message_id, &target.bot)?;
@@ -1544,10 +1586,19 @@ impl Service {
 
     /// `only_steer`: nothing is typed into a terminal unless its bot works.
     fn flush(&self, bot: &str, ignore_backoff: bool, only_steer: bool) -> Result<Flushed, ServiceError> {
+        self.flush_after(bot, ignore_backoff, only_steer, Duration::ZERO)
+    }
+
+    /// The same, after a delivery to the bot that is under way, if that ends within `wait`.
+    fn flush_after(&self, bot: &str, ignore_backoff: bool, only_steer: bool, wait: Duration) -> Result<Flushed, ServiceError> {
         let mut flushed = Flushed::new(bot, Outcome::Empty);
         // Held to the end: `bot.delete` takes the same slot, so the bot and the
         // message stay the ones looked up here.
-        let Some(_flushing) = Flushing::begin(&self.flushing, bot) else {
+        let slot = Flushing::begin(&self.flushing, bot).or_else(|| match wait.is_zero() {
+            true => None,
+            false => Flushing::wait(&self.flushing, bot, Instant::now() + wait),
+        });
+        let Some(_flushing) = slot else {
             flushed.outcome = Outcome::Busy;
             return Ok(flushed);
         };
@@ -1638,7 +1689,7 @@ impl Service {
                 flushed.error = Some("this herdr-core cannot stop work under way; the message waits for the end of the turn".into());
                 return Ok(flushed);
             } else {
-                let stopped = self.stop_terminal(&config);
+                let stopped = self.stop_terminal(&config, true);
                 let now = match stopped {
                     Ok(harness::Stopped::Killed) => None,
                     Ok(_) => self.find_terminal(bot).ok().flatten(),
@@ -1693,7 +1744,8 @@ impl Service {
         };
         let (preface, told) = preface.unzip();
         let mut text = recall.map(|recall| recall + "\n\n").unwrap_or_default() + &preface.unwrap_or_default();
-        if redirected || owed.is_some_and(|owed| owed.message_id == message.message_id) {
+        let says_redirected = redirected || owed.is_some_and(|owed| owed.message_id == message.message_id);
+        if says_redirected {
             text = text + harness::REDIRECTED + " ";
         }
         text += &self.prompt(&message, &config);
@@ -1721,6 +1773,12 @@ impl Service {
                     m.state = State::Delivered;
                     m.last_error = None;
                 })?;
+                // The chat shows that the message took effect on the work under way.
+                if steered {
+                    self.steered(bot, &message.message_id, "steered");
+                } else if says_redirected {
+                    self.steered(bot, &message.message_id, "redirected");
+                }
                 self.reflect(&mut self.store(), &config)?;
             }
             Err(CoreError::Failed(error)) => {
@@ -1862,20 +1920,14 @@ impl Service {
                 if self.flushing.taken(&bot) {
                     continue;
                 }
-                let service = Arc::clone(self);
-                thread::spawn(move || match service.flush_bot(&bot, false) {
-                    // A missing or broken bot.json shows in `bot.list`, not here every tick.
-                    Err(e) if !["not_found", "bad_data"].contains(&e.code) => {
-                        eprintln!("nightherd-botd: cannot deliver to {bot}: {}", e.message);
-                    }
-                    _ => {}
-                });
+                self.deliver_apart(bot);
             }
             let next = Instant::now() + self.options.flush_interval;
             while Instant::now() < next && !stop.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(50).min(self.options.flush_interval));
                 // Answers and questions of the sessions do not wait for the next look.
                 self.pump();
+                self.deliver_hurried();
             }
         }
         self.hang_up_all();
@@ -1883,6 +1935,34 @@ impl Service {
         if let Some(hold) = &self.options.awake {
             let _ = hold(false);
         }
+    }
+}
+
+impl Service {
+    /// Delivers to the bots that were just written to. One whose delivery is
+    /// under way is tried again when that is over, in the order of its queue.
+    fn deliver_hurried(self: &Arc<Self>) {
+        let ready: Vec<String> = {
+            let mut hurried = self.hurried.lock().unwrap();
+            let ready: Vec<String> = hurried.iter().filter(|bot| !self.flushing.taken(bot)).cloned().collect();
+            hurried.retain(|bot| !ready.contains(bot));
+            ready
+        };
+        for bot in ready {
+            self.deliver_apart(bot);
+        }
+    }
+
+    /// One delivery, which the daemon's look does not wait for.
+    fn deliver_apart(self: &Arc<Self>, bot: String) {
+        let service = Arc::clone(self);
+        thread::spawn(move || match service.flush_bot(&bot, false) {
+            // A missing or broken bot.json shows in `bot.list`, not here every tick.
+            Err(e) if !["not_found", "bad_data"].contains(&e.code) => {
+                eprintln!("nightherd-botd: cannot deliver to {bot}: {}", e.message);
+            }
+            _ => {}
+        });
     }
 }
 

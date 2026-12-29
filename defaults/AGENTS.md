@@ -1268,6 +1268,18 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   `.shared/prompts/base.md` in the bots' home; `nightherd-botd bot context <id>` shows what a bot is told.
   What a bot asks with answers to pick from is a card in its chat (`nightherd-botd choice list` has those that
   wait). Answering is the person's: leave it to them.
+  `nightherd-botd timeline bot:<id>` (or `room:<id>`) shows a conversation as a chat does: each text, the tools a
+  bot used, what waits to be allowed, and how each turn ended. `nightherd-botd events --cursor <cursor>` waits for
+  what happens next (the first cursor is from `events` without one, or from `timeline --json`), and
+  `timeline seen [<conv>]` has up to where the person has read. `bot continue <id>` has a bot go on with a turn
+  that failed or was cut off, not with one that the person stopped. These are the person's: a bot's session is
+  refused them.
+  A bot's chat in the window is that timeline, followed as it happens: what the bot writes shows while it writes
+  it, each tool is a line that opens to what it was given and what it returned, and what it asks to be allowed
+  is a card with Allow, Deny and Details. A message to a bot at work goes out at once and says below it how it
+  changed the work; Stop says "Stopping…" until the daemon confirms that all has stopped, or lists what has not;
+  a turn that failed or was cut off has Continue, until the person writes or the bot is at a later turn. Up to where each conversation was read is the daemon's, the
+  same in every window.
   A bot is drawn as a shape in a color whose eyes show what it is at. Clicking the picture beside its chat changes
   both, as does `bot update <bot> --shape star --color red` (the shapes are in the mod's `shapes/`).
   In another layout the palette's Bots and `mod.open {"name": "bots"}` open the

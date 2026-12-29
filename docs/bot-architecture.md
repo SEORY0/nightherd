@@ -64,6 +64,9 @@ $HERDR_BOT_HOME/
     ep/<key>.sock       the endpoint of one bot's session, while it runs (Phase 16)
     refused.jsonl       what a bot asked for that is not a bot's (Phase 16)
     tasks/<id>.jsonl    the jobs a bot handed to subagents (Phase 4)
+    timeline/bot-<id>.jsonl   what a chat shows of a bot's conversation (Phase 17)
+    timeline/room-<id>.jsonl  the same for a room (Phase 17)
+    timeline/seen.json  up to where the person has seen each conversation (Phase 17)
     routines/<id>.jsonl what a bot does by itself, and its runs (Phase 5)
     channels/<id>.json  a connection to a messenger, with its links (Phase 6)
     channels/<id>.jsonl what came in and what goes out there (Phase 6)
@@ -345,7 +348,8 @@ The default layout shows it (Phase 9). In others, open it with **Bots** or **Bot
 #### In a chat
 
 - **Status** comes from the app's own terminals with the label `herdr.bot`, on this computer.
-- **Unread** counts are kept as the shared value `bots.seen`, per app home, so every view of the mod agrees on them.
+- **Unread** counts are kept as the shared value `bots.seen`, per app home, so every view of the mod agrees on them. Since Phase 17 the daemon keeps what was
+  seen, for every window, and `bots.seen` is only read for a daemon from before.
 - **Enter** sends, **Shift+Enter** starts a new line. What is sent shows in the chat at once and goes out in order, while the next can be written. What got no answer
   and is not in the log either is back where it was written, and sending it again uses the same `client_id`.
 - **Stop** stops all that a bot is at (`bot stop`, since Phase 16; before that it ended the turn with `hc interrupt`). On a member of a room it is `room stop --interrupt`, which
@@ -1617,7 +1621,7 @@ The `bots` mod shows these bots where it showed the others. It is no new look: a
   keeps the entries with `keys`: those get Deny and Allow beside the way to the terminal, under the one id `terminal:<bot>` that the first page always had. Without `keys`
   it is "Open" as before.
 - **Stop.** Stop is `bot stop <id>`, with two minutes to answer. "Stopped: …" is said only when `stopped` is true; otherwise `remaining` is listed and stays until the next
-  thing is done. A message of up to 40 letters to a bot gets the same two minutes, since it may be a word to stop; its `stopped` is said the same way. Stopping a member of a
+  thing is done. A message to a bot gets 190 seconds (since Phase 17: it may be a word to stop, or go into work under way); its `stopped` is said the same way. Stopping a member of a
   room is `room stop <room> <bot> --interrupt`. Only for a daemon from before this phase (`unknown_op`, `usage`) does the window press the stop key in a terminal itself.
 - **No terminal.** A bot without one has no Peek, Terminal or Start, no row among the terminals' bots, and the button to the terminals does not lead to it. "Watch" in its
   chat is a plain "Working". What is beside its chat says "Runs without a terminal" in place of its terminal. Its jobs are watched in their terminals as before.
@@ -1687,6 +1691,283 @@ TRY_HARNESS=claude TRY_MODEL=haiku cargo test -p herdr-bot-daemon --test harness
 - What codex runs in the background after a turn cannot be seen or stopped alone: that is only in its experimental protocol. Closing the session ends it.
 - An ACP agent that cannot allow something just once cannot be allowed it here.
 
+## Phase 17: chat as it happens
+
+Until here a chat was told of a turn when it was over. Since this phase it shows a turn while it happens: the daemon keeps a timeline for each
+conversation and tells the events that follow it, and the `bots` mod draws a bot's chat from both (see "In the window" below).
+
+Nothing here is new to bots. `events.since`, `timeline.list`, `timeline.seen` and `turn.continue` are not taken at the endpoint of a bot's
+session, and the last two are refused to a bot that asks through the daemon. The store stays what routines, channels, `ask_bot` and reflection
+read: an answer is still one `replied` line there, whatever the timeline shows of it.
+
+### Conversations and their timelines
+
+A conversation is `bot:<id>` (the person and one bot, with all that reaches that bot) or `room:<id>`. Its timeline is
+`.state/timeline/bot-<id>.jsonl` or `room-<id>.jsonl` (a colon cannot be in a file's name on Windows): one JSON line for each entry, and one for
+each change of an entry later. Reading folds the changes into their entries. Every line has a `seq` that rises by one in its conversation.
+
+Every line of a bot's log and of a room's transcript is mirrored into the timeline as it is written. When the store opens, lines that are not
+there yet are added: all of them for a home from before this phase, so what was said earlier is in the chat, and those that a crash kept out.
+Only the timeline has what the store never knew: each text between tools, the tools, what was asked to be allowed, and how turns ended. It
+is removed with its bot or room.
+
+An entry, as `timeline.list` and the `entry` event have it:
+
+```json
+{
+  "seq": 7,
+  "id": "e-7",
+  "conv": "bot:ada",
+  "at": "2026-12-22T09:00:00.000Z",
+  "author": "bot:ada",
+  "kind": "text",
+  "turn": "m-1a29b0c3c00-93081b56cf213e0c",
+  "reply_to": null,
+  "body": { "text": "Done", "part": "second:0", "reply": "m-1a29b0c3c00-9ee38353c7d95de3" },
+  "updated_at": "2026-12-22T09:00:01.000Z"
+}
+```
+
+- `id` is what updates name. `m-<message id>` is a message to the bot or a question it asked, `s-<message id>` what it sent to another bot,
+  `r-<message id>` an answer, `n-<message id>` a notice, `a-...` an approval (the id that `approval.decide` takes), and `e-<seq>` anything else.
+- `author` is `user`, `bot:<id>`, `system`, `task:<id>`, `routine:<id>` or `channel:<sender>`.
+- `turn` is the id of the message that began the turn it belongs to, or null. A message is of the turn that it begins.
+- `reply_to` is kept for later phases and is null.
+- `updated_at` is there once something changed about it.
+
+`body` by `kind`:
+
+| `kind` | `body` |
+| --- | --- |
+| `text`, a message to the bot | `text`, `source` (`message`, `dm`, `question`, `answer`, `room`, `task`, `routine`, `channel`), `delivery` (`queued`, `delivering`, `delivered`, `failed`, `cancelled`), `error`; `from` when it is not the person's; `client_id` of a message of the person's own, when its sender gave it one; `outside: true` when it may come from outside; `room` for a room's message (then `text` is what was said there); `continues: true` for one that `turn.continue` wrote; `steered` once it went into work under way: `steered` (the harness took it into its turn) or `redirected` (the turn was stopped for it) |
+| `text`, what a bot in a session wrote | `text`, `part`; `partial: true` when its turn ended before it was written to the end; `reply` (the id of the store's answer) on the last one of a turn |
+| `text`, an answer by other ways | `text`, `source` (`reply`, or `routine` for a routine's own run), `via` (`hook`, `reply`, `screen`, `session`), `failed: true`, `screen: true` (taken from the terminal's screen: a guess) |
+| `text`, what the bot sent to another one | `text`, `source`, `to` |
+| `text`, in a room | `text`, `source: "room"`, `hop`, and `via` when it came through a channel |
+| `tool` | `name`, `status` (`running`, `done`, `failed`), `input`, `call`; once it is over `duration_ms` and `output`; `input_clipped`, `output_clipped` when they were cut; `via: "daemon"` for a daemon's tool that a bot in a terminal ran |
+| `approval` | `tool`, `args`, `reason`, `state` (`pending`, `allowed`, `denied`, `expired`); `denied_because`; `args_clipped` |
+| `choice` | `question`, `options`, `several`, `state` (`open`, `answered`, `skipped`, `closed`); `outside: true` when it was asked after something from outside; once answered `picked`, `answer`, `answer_id`, `delivery` |
+| `system`, a notice | `type: "notice"`, `text` |
+| `system`, the end of a turn | `type: "turn"`, `outcome` (below), `error`, and `continued: true` once it was gone on with |
+| `system`, what the daemon itself gave the bot | as a message, with `source` `reflection` or `tool` |
+
+A tool whose turn ended before it did is `failed`. An approval that nobody waits for any more (its turn ended, or the daemon did) is `expired`.
+`approval.list` and `approval.decide` are as before.
+
+### Events
+
+`events.since` is how a chat follows: it answers with what happened after a cursor, and waits for the first event when there is none yet, up
+to `wait_ms` and never more than 20 seconds. Without a cursor it answers at once with the cursor to begin from. While it waits the store is
+free, other requests go on, and the daemon takes in what the sessions say every 25 ms, so a text shows as fast as it is written.
+
+```json
+{ "cursor": "1a29b0c3c00945ad923dd6844a7-15", "events": [ ... ], "reset": false }
+```
+
+A cursor is the daemon's run and a number. The daemon keeps the last 4096 events (8 MiB at most) in memory and gives 256 at a time. For a
+cursor of another run, or one older than what is kept, the answer has `reset: true`, no events and the cursor of now: load the timelines again
+with `timeline.list` and go on from the cursor that it gives.
+
+Every event has `cursor`, `conv`, `type` and `at`:
+
+| `type` | Also | When |
+| --- | --- | --- |
+| `entry` | `entry`: all of it | an entry was added to the timeline |
+| `update` | `id`, `seq`, `body`: only what changed, to be laid over the entry's `body` | a tool ended, a message was delivered, an approval was decided... |
+| `delta` | `turn`, `part`, `text`: more of a text that is being written | at most every 80 ms for each text. Not kept in the timeline |
+| `status` | `status` (`idle`, `working`, `blocked`, `error`, `exited`...), `source` (`reported`, `tracked`, `inferred`), and what is known of `detail`, `kind`, `title`, `msg`, `progress` | the bot's status changed, or what it reports of its work |
+| `turn_started` | `turn` | |
+| `turn_ended` | `turn`, `outcome`, `error`, `entry`: the id of the turn's entry | |
+| `stopping` | | `bot.stop` began |
+| `stopped` | `report`: what `bot.stop` answers | `bot.stop` is over. Stopped it is when `report.stopped` is true; otherwise `report.remaining` says what is not |
+| `seen` | `seq` | the person saw the conversation up to there, in any window |
+
+A `delta` adds to the text of its `part`. The `entry` of a text with the same `part` and `turn` replaces what was written of it so far.
+`title`, `msg` and `progress` of a bot in a terminal are asked from herdr-core only while somebody followed the events within the last 45
+seconds.
+
+One turn of a session that writes, uses a tool and writes again:
+
+```json
+{"cursor":"r-1","conv":"bot:ada","type":"entry","at":"...","entry":{"seq":1,"id":"m-m-1","conv":"bot:ada","at":"...","author":"user","kind":"text","turn":"m-1","reply_to":null,"body":{"text":"Build it","source":"message","delivery":"queued"}}}
+{"cursor":"r-2","conv":"bot:ada","type":"update","at":"...","id":"m-m-1","seq":2,"body":{"delivery":"delivering","error":null}}
+{"cursor":"r-3","conv":"bot:ada","type":"update","at":"...","id":"m-m-1","seq":3,"body":{"delivery":"delivered","error":null}}
+{"cursor":"r-4","conv":"bot:ada","type":"turn_started","at":"...","turn":"m-1"}
+{"cursor":"r-5","conv":"bot:ada","type":"status","at":"...","status":"working","source":"reported"}
+{"cursor":"r-6","conv":"bot:ada","type":"delta","at":"...","turn":"m-1","part":"first:0","text":"Look"}
+{"cursor":"r-7","conv":"bot:ada","type":"entry","at":"...","entry":{"seq":4,"id":"e-4","conv":"bot:ada","at":"...","author":"bot:ada","kind":"text","turn":"m-1","reply_to":null,"body":{"text":"Look","part":"first:0"}}}
+{"cursor":"r-8","conv":"bot:ada","type":"entry","at":"...","entry":{"seq":5,"id":"e-5","conv":"bot:ada","at":"...","author":"bot:ada","kind":"tool","turn":"m-1","reply_to":null,"body":{"name":"Bash","status":"running","input":{"command":"make"},"call":"c1"}}}
+{"cursor":"r-9","conv":"bot:ada","type":"update","at":"...","id":"e-5","seq":6,"body":{"status":"done","duration_ms":1200,"output":"made"}}
+{"cursor":"r-10","conv":"bot:ada","type":"delta","at":"...","turn":"m-1","part":"second:0","text":"Do"}
+{"cursor":"r-11","conv":"bot:ada","type":"entry","at":"...","entry":{"seq":7,"id":"e-7","conv":"bot:ada","at":"...","author":"bot:ada","kind":"text","turn":"m-1","reply_to":null,"body":{"text":"Done","part":"second:0"}}}
+{"cursor":"r-12","conv":"bot:ada","type":"update","at":"...","id":"e-7","seq":8,"body":{"reply":"m-2"}}
+{"cursor":"r-13","conv":"bot:ada","type":"entry","at":"...","entry":{"seq":9,"id":"e-9","conv":"bot:ada","at":"...","author":"system","kind":"system","turn":"m-1","reply_to":null,"body":{"type":"turn","outcome":"completed"}}}
+{"cursor":"r-14","conv":"bot:ada","type":"turn_ended","at":"...","turn":"m-1","outcome":"completed","error":null,"entry":"e-9"}
+{"cursor":"r-15","conv":"bot:ada","type":"status","at":"...","status":"idle","source":"reported"}
+```
+
+### Opening a chat
+
+`timeline.list` gives a page of a conversation, oldest first, and all that a chat needs to go on from there:
+
+```json
+{
+  "conv": "bot:ada",
+  "entries": [ ... ],
+  "more": true,
+  "cursor": "1a29b0c3c00945ad923dd6844a7-15",
+  "live": {
+    "status": { "status": "working", "source": "reported" },
+    "turn": "m-1a29b0c3c00-93081b56cf213e0c",
+    "started_at": "2026-12-22T09:00:00.000Z",
+    "parts": [ { "part": "msg:0", "text": "Hel" } ],
+    "stopping": false
+  },
+  "seen": 4,
+  "last": 7,
+  "continue": null
+}
+```
+
+`cursor` is from before the page was read: an event after it may say what the page already has, and none is missing. `live` is the turn under
+way, with what it wrote so far of texts that are no entries yet, so a chat that is opened in the middle of a turn shows it. `more` says that
+there are older entries: ask again with `before` set to the lowest `seq`. `limit` is 100 unless given, and 1000 at most.
+
+`seen` is up to where the person has seen the conversation, and `last` the `seq` of the last thing said to them there (not their own
+messages, and not how a turn ended): there is something unread while `last` is above `seen`. `timeline.seen` with a `conv` moves `seen` to
+`seq`, or to the end, never back; it always answers with `seen` and `last` of every conversation. The marks are in `.state/timeline/seen.json`,
+so every window has the same.
+
+### In a session
+
+What a bot without a terminal writes is told in `delta` events while it writes. Each text that is finished is an entry of its own: what
+it says before a tool and after it are two bubbles with the tool between them. A tool is an entry when it starts and is updated when it
+ends. The store gets the turn's answer once, as before, and the last text's entry names it in `reply`.
+
+### In a terminal
+
+A bot in a terminal has no events of its own. Its answer is an entry however it got here (`via`: the harness's hook, the `reply` tool, or its
+screen, which is marked as a guess). The daemon's tools that it runs through `nightherd-botd mcp` or `nightherd-botd tool` are `tool` entries:
+those commands tell the daemon after each call (`tool.note`), and the daemon keeps that only from the bot itself. What it does with its own
+tools is on its screen and nowhere else. Its status, and `title`, `msg` and `progress` if its program reports them, are `status` events.
+
+### A message into work
+
+What the person writes while a bot works changes the work at once, on every path, and its entry says how in `steered`:
+
+| The bot runs | What happens | `steered` |
+| --- | --- | --- |
+| in a session of codex | the turn takes it in | `steered` |
+| in a session of claude, or of an ACP agent | the turn is stopped, and a new one begins with it | `redirected` |
+| in a session whose turn refuses it | the turn is stopped, as above | `redirected` |
+| in a terminal | the turn is stopped (the registry's stop keys, then `hc interrupt`), and it is typed | `redirected` |
+
+Since this phase a bot in a terminal is asked at once, also without `deliver`, and the request waits up to 8 seconds for the terminal to
+take it. Two things still wait: a terminal that is `blocked` (it asks the person something on its screen, and typing there would answer
+that), and a core from before `hc read`, which cannot stop a turn. What is not the person's own message (other bots, rooms, channels,
+jobs, routines, a picked answer) waits for the turn to end, as before.
+
+### How a turn ended
+
+Every turn ends with a `system` entry and a `turn_ended` event that say how:
+
+| `outcome` | |
+| --- | --- |
+| `completed` | |
+| `interrupted_by_user` | the person stopped it (`bot stop`, `bot interrupt`, a word to stop), or the bot itself with `stop_all` |
+| `redirected` | it was stopped for a message of the person's, which began the next turn |
+| `failed` | the harness said so; `error` has why |
+| `disconnected` | its program or terminal ended, or the daemon did, while it was under way |
+
+What a session had written of a text when its turn ended early stays, as an entry with `partial: true`.
+
+A turn that `failed` or was `disconnected` can be gone on with, until the person says something else: `timeline.list` then has
+`continue: {"turn": <entry id>, "outcome": ...}`. `turn.continue` sends the bot a message of the person's that tells it to carry on (its entry has
+`continues: true`), once for each turn. A turn that the person stopped or redirected cannot be continued: `not_found`.
+
+### Stopping
+
+`bot.stop` tells `stopping` when it begins and `stopped` with its report when it is over, so a chat says "stopping" in between and "stopped"
+only for a report whose `stopped` is true. `live.stopping` of `timeline.list` is true in between.
+
+### IPC and command line
+
+| Command | Op | Parameters | Answer |
+| --- | --- | --- | --- |
+| `timeline <conv> [--limit <n>] [--before <seq>]` | `timeline.list` | `conv`, `limit`, `before` | `conv`, `entries`, `more`, `cursor`, `live`, `seen`, `last`, `continue` |
+| `timeline seen [<conv> [--seq <n>]]` | `timeline.seen` | `conv`, `seq`, `caller` | `seen`, `last`: a `seq` for each conversation |
+| `events [--cursor <cursor>] [--conv <conv>] [--wait <ms>]` | `events.since` | `cursor`, `conv`, `wait_ms` | `cursor`, `events`, `reset` |
+| `bot continue <id>` | `turn.continue` | `bot`, `caller` | as `message.send`, and `turn`: the entry of the turn that it goes on with |
+| | `tool.note` | `bot`, `tool`, `args`, `ok`, `output`, `ms`, `caller` | `bot`, `noted` |
+
+The client waits 10 seconds longer for `events.since` than the daemon is asked to. A command that stands in for a daemon that does not run
+never waits: nothing happens in it. For `message.send` the client waits 180 seconds, as for `bot.stop`: a message into work under way is
+answered once the work took it or was stopped for it, and a word to stop once all has stopped.
+
+### In the window
+
+The `bots` mod draws a bot's chat from its timeline and follows it by the events. Rooms, and every chat with a daemon from before this phase
+(`unknown_op` or `usage` for `timeline` or `events`) or with none that runs, are read from `room history` and `history` as before.
+
+- **Following.** `store.js` has one loop for all copies of the mod in a window: `events --cursor <cursor> --wait 20000`, with 30 seconds for the
+  command. It runs while a chat shows (a copy says so every second, and whoever sees that nobody follows begins), and ends 8 seconds after the
+  last one. Each copy waits for the loop's next round and applies the events of its open chat at once. The first cursor, and an answer with
+  `reset`, make every chat read its timeline again. An answer that comes at once with nothing in it means that no daemon runs: the loop then
+  waits 1, 2, 5 and then 15 seconds between its questions instead of spinning, and a daemon that knows no events is not asked again. The look
+  at everything (`overview`, every 2.5 to 8.5 seconds) stays as it was, and is asked for early when a turn begins or ends.
+- **Reading.** `timeline bot:<id> --limit 200`, and `--before` for more than the daemon gives at once. Events that come while it is read are
+  kept and applied after it; those up to the page's `cursor` are passed over. While events come the timeline is not read again, except for
+  "Show older" and for a message that was sent and is not in it yet.
+- **Texts.** Each text of a session is a bubble of its own. A `delta` grows the bubble of its `part` (from `live.parts` when the chat is opened
+  in the middle of a turn), and the part's `entry` takes its place. `partial` says below the bubble that the turn ended while it was written.
+  Messages to the bot from other bots, rooms, jobs, routines and channels, notices, the daemon's own questions and questions with options are
+  drawn as they were, from the same texts.
+- **Tools.** Tools that follow each other are one card with a line for each: name (without `mcp__<server>__`), the argument that says most,
+  and `Running…`, the time it took, or `Failed`. A click shows what it was given and the first 40 lines of what it returned. More than
+  three in a row fold into one line ("5 tools · 12 s · 1 failed"). A daemon's tool that a bot in a terminal ran looks the same.
+- **Approvals.** An `approval` entry is a card where it was asked: the tool, the reason, Details for the arguments, and Deny and Allow while it
+  is `pending` (`approval deny|allow <id>`). After that it says Allowed, Denied (with `denied_because`) or Expired. The card over the place to
+  write is left out for what the timeline has. What a bot asks in its terminal is as before: Deny and Allow where the daemon knows the keys,
+  else the way to the terminal.
+- **A message into work.** What is written while a bot works is sent at once (`send`, with 190 seconds to answer, since the daemon answers
+  after the work took it or was stopped for it). Its bubble is there from the click on, is the entry with its `client_id` once that comes,
+  and says below it "Went into the work under way" (`steered`) or "Redirected the work" (`redirected`).
+- **Stop.** While `bot stop` runs, and between `stopping` and `stopped` for a stop that was begun elsewhere (`live.stopping`), the button and
+  the sign that the bot works say "Stopping…". "Stopped: …" is said only for a report whose `stopped` is true, from the command's answer or,
+  for a stop begun elsewhere, from the `stopped` event; otherwise what `remaining` lists is said and stays.
+- **How a turn ended.** A turn that `completed` says nothing. Others are a line: "Stopped", "Stopped for your next message", "The turn
+  failed: …", "Cut off: …". Continue (`bot continue <id>`) is beside a turn that `failed` or was `disconnected` while `continue` of
+  `timeline.list` names it, and never beside one the person stopped. The message that `turn.continue` writes is one line, "You asked it to go on".
+- **Terminals.** Answers are bubbles however they came; one from the screen says so. While the bot works, the way to its terminal ("Watch")
+  also says `title`, `msg` and `progress` of the last `status` event. Peek and Terminal are as before.
+- **Seen.** `overview` is followed by `timeline seen`; with its marks, something is new in a conversation while `last` is above `seen` (a dot,
+  where a count was), and the open chat tells `timeline seen <conv>` when something was said in it. `entry` and `seen` events move the marks
+  before the next look. Once per app home (`bots.seenMoved`) what the windows had counted in `bots.seen` goes to the daemon: a conversation
+  with nothing new there is seen to its end, and where no window ever looked, all are.
+- **Scrolling.** A chat stays at its end while more is written, and where the person scrolled to otherwise, as before.
+- **Notifications** are posted with `notify()` and what Settings > Alerts chose, not as system notifications of the mod's own, so there is
+  nothing for `nextSystemNotificationClick` to open yet.
+
+### Limits
+
+- A room's chat is read from `room history` as before; only that something was said there comes by an event.
+- What a message's delivery went through ("How it got there") is not in a timeline: only how it stands now.
+- Where the daemon keeps what was seen, the lists show that something is new, not how much.
+- Only Linux was tried. For Windows it is compiled.
+- What a tool is called with is kept up to 4 KiB and what it returns up to 8 KiB; what is asked to be allowed up to 16 KiB. A timeline itself
+  only grows, as the bot's log does.
+- Timeline lines are not synced to the disk one by one. After a crash of the machine, what only the timeline had of the last moments (tools,
+  texts between them, how a turn ended) can be missing; messages and answers are added again from the store.
+- A turn's partial text is kept once the turn ends. Of a turn that was under way when the daemon ended, what was not a finished text is gone.
+- A message from before this phase has no `steered`, and a turn from before it no entry for how it ended. An answer that was caught up on
+  has no `via`.
+- A bot's own tools in a terminal (its shell, its editor) are not in the timeline, and a terminal's turn that the person typed themselves
+  has an end only if the daemon followed it.
+- In a bot's conversation a room's message shows what was said there, not what the bot was told around it.
+- `events.since` and `timeline.list` are open to whoever can reach the daemon's endpoint, as `history.list` is: only a session's endpoint
+  refuses them.
+- A status is told when the daemon looks, which for a terminal is at a request, at an event of herdr-core, or at the daemon's tick.
+
 ## Roadmap
 
 | Phase | Goal |
@@ -1708,6 +1989,7 @@ TRY_HARNESS=claude TRY_MODEL=haiku cargo test -p herdr-bot-daemon --test harness
 | **14** | Coding work in cloud sessions of Claude Code, which go on while the machine is off. |
 | **15** | Questions with answers to pick from: a card in the chat instead of a dialog in a terminal, and the answer as a message. |
 | **16** | Harnesses: one way to run Claude Code, Codex and ACP agents without a terminal. Bots on a harness that was tried for real run in a session of the daemon's, with approvals that wait for the person; the others stay in terminals unless asked. |
+| **17** | Chat as it happens, the daemon's half: a timeline for each conversation and events that follow it, with texts while they are written, tools, approvals, how a message went into work, how each turn ended, and what the person has seen. |
 
 `nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.

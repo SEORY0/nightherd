@@ -13,6 +13,7 @@ pub mod cloud;
 pub mod context;
 pub mod core;
 pub mod daemon;
+pub mod events;
 pub mod files;
 pub mod guard;
 pub mod harness;
@@ -37,6 +38,7 @@ pub mod skills;
 pub mod store;
 pub mod tasks;
 pub mod time;
+pub mod timeline;
 pub mod tools;
 pub mod work;
 

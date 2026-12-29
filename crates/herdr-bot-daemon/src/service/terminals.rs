@@ -23,6 +23,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use super::chat::{Ending, LISTENING};
 use super::{Flushing, HERDR, Reply, Service, ServiceError, Slots};
 use crate::config::{BotConfig, Driver};
 use crate::core::{BOT_LABEL, Report, Status, Terminal};
@@ -136,6 +137,9 @@ struct TurnNow {
     /// Something else was typed in since.
     #[serde(default)]
     mixed: bool,
+    /// Its harness said that it ended in an error.
+    #[serde(default)]
+    failed: bool,
     /// What the terminal showed before. Gone after a restart of the daemon.
     #[serde(skip)]
     before: Option<String>,
@@ -153,6 +157,8 @@ enum Ended {
     /// Its screen stood still.
     Still,
     Stopped,
+    /// Stopped for a message of the person, which is typed next.
+    Redirected,
 }
 
 /// A bot's terminal as the daemon takes it.
@@ -340,13 +346,19 @@ impl Service {
     /// conversation and ended before it took anything may have ended for that:
     /// the next one begins anew.
     pub(super) fn terminal_gone(&self, bot: &str) {
-        self.track(bot, |tracked| {
+        let turn = self.track(bot, |tracked| {
             if tracked.resuming {
                 tracked.handle = None;
                 tracked.resuming = false;
             }
-            tracked.turn = None;
+            tracked.turn.take()
         });
+        // Its terminal ended under the turn.
+        if let Some(turn) = turn {
+            let why = "the bot's terminal ended during this turn";
+            self.turn_over(bot, &turn.message_id, Ending::Disconnected, Some(why));
+            self.status_changed(bot, json!({ "status": "exited", "source": "tracked" }));
+        }
     }
 
     // Looking
@@ -492,11 +504,34 @@ impl Service {
             tracked.status = Some(status);
             tracked.clone()
         });
+        let source = source_of(&tracked, known, terminal.status);
+        self.terminal_status(config, terminal, status, source);
         View {
             status,
-            source: source_of(&tracked, known, terminal.status),
+            source,
             turn: tracked.turn.map(|turn| turn.message_id),
         }
+    }
+
+    /// Says what the bot is at in its terminal to whoever follows its chat.
+    /// While somebody does, and the bot is at something, also what its
+    /// program says of its work: `kind`, `title`, `msg` and `progress`.
+    fn terminal_status(&self, config: &BotConfig, terminal: &Terminal, status: Status, source: StatusSource) {
+        let mut said = json!({ "status": status, "source": source });
+        let at_work = matches!(status, Status::Working | Status::Blocked);
+        if at_work && terminal.status != Status::Unknown && self.events.listened(LISTENING) {
+            let record = self.core.get(&terminal.address).ok().flatten();
+            let Report { kind, progress, title, msg, .. } = record.map(|record| record.report).unwrap_or_default();
+            for (name, value) in [("kind", kind), ("title", title), ("msg", msg)] {
+                if let Some(value) = value {
+                    said[name] = json!(value);
+                }
+            }
+            if let Some(progress) = progress {
+                said["progress"] = json!(progress);
+            }
+        }
+        self.status_changed(&config.id, said);
     }
 
     /// Ends the turn that the daemon follows in the bot's terminal. One that
@@ -512,7 +547,7 @@ impl Service {
         screen: Option<String>,
     ) {
         let bot = config.id.as_str();
-        let captures = !hooked(config, known) && !matches!(how, Ended::Reply | Ended::Stopped);
+        let captures = !hooked(config, known) && !matches!(how, Ended::Reply | Ended::Stopped | Ended::Redirected);
         let waits = self.tracked(bot).turn.is_some_and(|turn| !turn.replied);
         let screen = match screen {
             Some(screen) => Some(screen),
@@ -530,22 +565,29 @@ impl Service {
             tracked.ready = true;
             tracked.turn.take()
         });
-        let Some(turn) = turn.filter(|turn| captures && !turn.replied) else {
-            return;
-        };
-        let Some(screen) = screen else { return };
-        let text = terminal::capture(
-            turn.before.as_deref().unwrap_or_default(),
-            &screen,
-            &turn.typed,
-            known.ready.as_deref(),
-        );
-        if let Err(e) = self.screen_reply(config, &turn, text) {
-            eprintln!(
-                "nightherd-botd: cannot note what the terminal of {bot} showed: {}",
-                e.message
+        let Some(turn) = turn else { return };
+        if let Some(screen) = screen.filter(|_| captures && !turn.replied) {
+            let text = terminal::capture(
+                turn.before.as_deref().unwrap_or_default(),
+                &screen,
+                &turn.typed,
+                known.ready.as_deref(),
             );
+            if let Err(e) = self.screen_reply(config, &turn, text) {
+                eprintln!(
+                    "nightherd-botd: cannot note what the terminal of {bot} showed: {}",
+                    e.message
+                );
+            }
         }
+        // After its answer, so that the chat has both in that order.
+        let ending = match how {
+            Ended::Stopped => Ending::InterruptedByUser,
+            Ended::Redirected => Ending::Redirected,
+            _ if turn.failed => Ending::Failed,
+            _ => Ending::Completed,
+        };
+        self.turn_over(bot, &turn.message_id, ending, None);
     }
 
     /// Records what a terminal showed as the answer of a turn that had none.
@@ -570,6 +612,8 @@ impl Service {
             }),
             by_routine: false,
             screen: true,
+            shows: Default::default(),
+            via: Some("screen"),
         };
         let mut store = self.store();
         store.reply(&config.id, new, self.now())?;
@@ -579,10 +623,12 @@ impl Service {
     }
 
     /// The bot handed in an answer: the turn that the daemon follows ends with it.
-    pub(super) fn terminal_replied(&self, bot: &str) {
+    /// `failed`: its harness says that the turn ended in an error.
+    pub(super) fn terminal_replied(&self, bot: &str, failed: bool) {
         self.track(bot, |tracked| {
             if let Some(turn) = tracked.turn.as_mut() {
                 turn.replied = true;
+                turn.failed |= failed;
             }
         });
     }
@@ -622,7 +668,7 @@ impl Service {
         steered: bool,
     ) {
         let now = self.now();
-        self.track(bot, |tracked| {
+        let began = self.track(bot, |tracked| {
             tracked.recall = false;
             tracked.resuming = false;
             tracked.redirect = None;
@@ -634,7 +680,7 @@ impl Service {
                 // What it writes from here on comes after this input.
                 turn.mixed = true;
                 turn.typed = clip_end(typed, TYPED_BYTES);
-                return;
+                return false;
             }
             tracked.still = None;
             tracked.status = Some(Status::Working);
@@ -646,9 +692,15 @@ impl Service {
                 seen_working: terminal.status == Status::Working,
                 idle_since_ms: None,
                 mixed: false,
+                failed: false,
                 before,
             });
+            true
         });
+        if began {
+            self.turn_starts(bot, &message.message_id);
+            self.status_changed(bot, json!({ "status": Status::Working, "source": "tracked" }));
+        }
     }
 
     /// The bot's terminal had to end to stop its work for this message of the
@@ -879,7 +931,9 @@ impl Service {
     /// by the stop keys of its harness or core's own, and by ending the
     /// terminal when that does not help in time. `Idle` when nothing was
     /// under way, or the bot has no terminal.
-    pub(super) fn stop_terminal(&self, config: &BotConfig) -> Result<Stopped, ServiceError> {
+    ///
+    /// `redirect`: it is stopped for a message of the person, which is typed next.
+    pub(super) fn stop_terminal(&self, config: &BotConfig, redirect: bool) -> Result<Stopped, ServiceError> {
         let Some(terminal) = self.find_terminal(&config.id)? else {
             self.terminal_gone(&config.id);
             return Ok(Stopped::Idle);
@@ -903,11 +957,10 @@ impl Service {
             &known,
             self.options.terminal.stop,
         )?;
-        match stopped {
-            Stopped::Killed => self.terminal_gone(&config.id),
-            Stopped::Idle | Stopped::Turn => {
-                self.close_turn(config, &known, &terminal, Ended::Stopped, None)
-            }
+        let how = if redirect { Ended::Redirected } else { Ended::Stopped };
+        self.close_turn(config, &known, &terminal, how, None);
+        if stopped == Stopped::Killed {
+            self.terminal_gone(&config.id);
         }
         Ok(stopped)
     }

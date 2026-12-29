@@ -322,6 +322,54 @@ fn a_message_reaches_the_session_and_its_answer_is_recorded() {
 }
 
 #[test]
+fn what_the_person_writes_does_not_wait_for_the_daemons_next_look() {
+    let mut fakes = Fakes::new("claude");
+    // A look that this test does not live to see twice.
+    let options = ServiceOptions {
+        flush_interval: Duration::from_secs(600),
+        ..fakes.options()
+    };
+    fakes.rig.service = None;
+    let service = Service::open(&fakes.rig.home(), fakes.rig.core.clone(), options);
+    fakes.rig.service = Some(Arc::new(service.unwrap()));
+    fakes.ok("bot.create", json!({"id": "a", "harness": "claude"}));
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flusher = {
+        let (service, stop) = (fakes.service().clone(), stop.clone());
+        thread::spawn(move || service.run_flusher(&stop))
+    };
+    // The first look found nothing to deliver.
+    thread::sleep(Duration::from_millis(300));
+
+    // Without `deliver`, as `send` asks: nobody waits while the session opens.
+    let sent = fakes.ok("message.send", json!({"bot": "a", "text": "hello"}));
+    assert_eq!(
+        (&sent["message"]["state"], &sent["delivery"]),
+        (&json!("queued"), &Value::Null),
+        "{sent}"
+    );
+    let start = Instant::now();
+    fakes.until("the answer", || fakes.replies("a").len() == 1);
+    // Nor does the next one, to a session that is open and idle.
+    fakes.until("the end of the turn", || fakes.status("a") == "idle");
+    let second = fakes.ok("message.send", json!({"bot": "a", "text": "again"}));
+    fakes.until("the next answer", || fakes.replies("a").len() == 2);
+    assert!(start.elapsed() < Duration::from_secs(60), "waited for a look");
+    // In the order they were written.
+    let id = |sent: &Value| sent["message"]["message_id"].as_str().unwrap().to_owned();
+    let answered: Vec<String> = fakes
+        .replies("a")
+        .iter()
+        .map(|reply| Fakes::answers(reply).0)
+        .collect();
+    assert_eq!(answered, [id(&sent), id(&second)]);
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    flusher.join().unwrap();
+}
+
+#[test]
 fn starting_a_bot_opens_its_session() {
     let fakes = Fakes::new("codex");
     // Not tried for real: only on request.

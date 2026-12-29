@@ -72,10 +72,51 @@ fn version_and_help_print() {
     assert!(text(tmp.path(), &["version"]).starts_with("nightherd-botd "));
     assert!(json(tmp.path(), &["version"])["version"].is_string());
     let help = text(tmp.path(), &["--help"]);
-    for word in ["serve", "status", "core ensure", "bot create", "send", "dm", "queue flush", "history", "room send"] {
+    for word in ["serve", "status", "core ensure", "bot create", "send", "dm", "queue flush", "history", "room send", "timeline <conv>", "timeline seen", "events [--cursor", "bot continue"] {
         assert!(help.contains(word), "{word}");
     }
     assert_eq!(text(tmp.path(), &["bot", "create", "--help"]), help);
+}
+
+#[test]
+fn a_conversation_from_the_command_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    text(home, &["bot", "create", "ada"]);
+    text(home, &["send", "ada", "Hello"]);
+    let shown = text(home, &["timeline", "bot:ada"]);
+    assert!(shown.contains("\tuser\ttext\tHello [queued]"), "{shown}");
+    let listed = json(home, &["timeline", "bot:ada", "--limit", "1"]);
+    assert_eq!(listed["entries"][0]["body"]["text"], "Hello", "{listed}");
+    assert!(listed["cursor"].is_string() && listed["live"].is_object(), "{listed}");
+    assert_eq!(json(home, &["timeline", "bot:ada", "--before", "1"])["entries"], json!([]));
+
+    // Without a daemon nothing happens that could be waited for.
+    let begun = json(home, &["events"]);
+    assert_eq!(begun["events"], json!([]), "{begun}");
+    let cursor = begun["cursor"].as_str().unwrap();
+    let start = Instant::now();
+    let next = json(home, &["events", "--cursor", cursor, "--conv", "bot:ada", "--wait", "8000"]);
+    assert!(start.elapsed() < Duration::from_secs(6), "{:?}", start.elapsed());
+    assert_eq!(next["reset"], true, "{next}");
+    assert!(text(home, &["events", "--cursor", cursor]).starts_with("reset: "));
+
+    assert_eq!(text(home, &["timeline", "seen"]), "bot:ada\tseen 0\tlast 0\n");
+    assert_eq!(text(home, &["timeline", "seen", "bot:ada"]), "bot:ada\tseen 1\tlast 0\n");
+    assert_eq!(json(home, &["timeline", "seen"])["seen"]["bot:ada"], 1);
+    // Nothing broke that could be gone on with.
+    assert_eq!(json(home, &["bot", "continue", "ada"])["code"], "not_found");
+    let wrong = [
+        &["timeline"][..],
+        &["timeline", "bot:ada", "more"],
+        &["timeline", "seen", "--seq", "1"],
+        &["events", "--wait", "soon"],
+        &["bot", "continue"],
+    ];
+    for wrong in wrong {
+        assert_eq!(run(home, wrong).status.code(), Some(2), "{wrong:?}");
+    }
+    assert_eq!(run(home, &["timeline", "bot:nobody"]).status.code(), Some(1));
 }
 
 #[test]
@@ -843,6 +884,84 @@ fn a_bot_runs_the_daemons_tools_from_its_shell() {
     assert!(text(home, &["bot", "update", "ada", "--about", "x"]).starts_with("updated ada"));
     text(home, &["soul", "write", "ada", "You are Ada."]);
     assert_eq!(json(home, &["soul", "show", "ada"])["text"], "You are Ada.");
+}
+
+/// The real `tool` command, run as a bot in a terminal would run it, through a
+/// daemon that asks (a stand-in for) herdr-core whose terminal that is.
+#[cfg(unix)]
+#[test]
+fn a_tool_that_a_bot_in_a_terminal_runs_is_in_its_chat() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let (home, hc) = (tmp.path(), tmp.path().join("hc"));
+    // t1 is the terminal of ada. Nothing else is known there.
+    let script = r#"#!/bin/sh
+case "$1" in
+  --version) echo "hc 0.1.23" ;;
+  server) echo '{}' ;;
+  ls) echo '{"terminals":[{"address":"t1","state":"live","status":"working","labels":{"herdr.bot":"ada"}}]}' ;;
+  get) for last; do :; done
+    case "$last" in
+      t1) echo '{"address":"t1","state":"live","status":"working","labels":{"herdr.bot":"ada"}}' ;;
+      *) echo '{"error":{"kind":"not_found","message":"no such terminal"}}'; exit 1 ;;
+    esac ;;
+esac
+"#;
+    std::fs::write(&hc, script).unwrap();
+    std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    text(home, &["bot", "create", "ada", "--driver", "terminal"]);
+    text(home, &["bot", "create", "bob", "--driver", "terminal", "--about", "finds papers"]);
+    let mut serve = bin(home);
+    let serve = serve.args(["--hc", hc.to_str().unwrap(), "serve"]).stderr(Stdio::null());
+    let _daemon = Daemon(serve.spawn().unwrap());
+    let start = Instant::now();
+    while !ipc::daemon_running(&BotHome::at(home).unwrap()) {
+        assert!(start.elapsed() < Duration::from_secs(10), "daemon did not start");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let tools = |home: &Path| -> Vec<Value> {
+        let shown = json(home, &["timeline", "bot:ada"]);
+        let entries = shown["entries"].as_array().unwrap().iter();
+        entries.filter(|entry| entry["kind"] == "tool").cloned().collect()
+    };
+
+    // The bot itself, from its terminal: nobody names it.
+    let mut own = bin(home);
+    let own = own.env("HC_TERMINAL_ID", "t1").args(["tool", "list_bots"]).output().unwrap();
+    assert!(own.status.success(), "{own:?}");
+    assert_eq!(String::from_utf8_lossy(&own.stdout), "bob\tname: bob; is for: finds papers\n");
+    let used = tools(home);
+    assert_eq!(used.len(), 1, "{used:?}");
+    let (entry, body) = (&used[0], &used[0]["body"]);
+    assert_eq!((&entry["author"], &entry["conv"]), (&json!("bot:ada"), &json!("bot:ada")));
+    assert_eq!((&body["name"], &body["status"], &body["via"]), (&json!("list_bots"), &json!("done"), &json!("daemon")));
+    assert!(body["output"].as_str().unwrap().starts_with("bob\t"), "{body}");
+    assert!(body["duration_ms"].is_u64(), "{body}");
+
+    // One that fails is there as failed, with what the bot was told.
+    let mut wrong = bin(home);
+    let wrong = wrong.env("HC_TERMINAL_ID", "t1").args(["tool", "ask_bot", "bot=nobody", "question=Hi"]).output().unwrap();
+    assert!(!wrong.status.success(), "{wrong:?}");
+    let used = tools(home);
+    assert_eq!(used.len(), 2, "{used:?}");
+    assert_eq!((&used[1]["body"]["name"], &used[1]["body"]["status"]), (&json!("ask_bot"), &json!("failed")));
+    assert_eq!(used[1]["body"]["input"], json!({ "bot": "nobody", "question": "Hi" }));
+
+    // What the person runs for the bot is not what the bot did, and its answer is no tool.
+    text(home, &["tool", "list_bots", "--bot", "ada"]);
+    let mut answer = bin(home);
+    let answer = answer.env("HC_TERMINAL_ID", "t1").args(["tool", "reply", "text=Done."]).output().unwrap();
+    assert!(answer.status.success(), "{answer:?}");
+    assert_eq!(tools(home).len(), 2);
+    // A message of the person's keeps the key its window gave it, so that a chat knows its own.
+    text(home, &["send", "ada", "--client-id", "app-1", "--", "Hi"]);
+    let shown = json(home, &["timeline", "bot:ada"]);
+    let mine = shown["entries"].as_array().unwrap().iter().find(|entry| entry["author"] == "user").unwrap();
+    assert_eq!((&mine["body"]["text"], &mine["body"]["client_id"]), (&json!("Hi"), &json!("app-1")));
+    // Those who follow the chat were told of each.
+    let events = json(home, &["events", "--cursor", &format!("{}-0", json(home, &["events"])["cursor"].as_str().unwrap().rsplit_once('-').unwrap().0), "--wait", "0"]);
+    let told = events["events"].as_array().unwrap().iter();
+    assert_eq!(told.filter(|event| event["type"] == "entry" && event["entry"]["kind"] == "tool").count(), 2, "{events}");
 }
 
 #[test]

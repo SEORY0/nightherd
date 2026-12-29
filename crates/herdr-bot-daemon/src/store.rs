@@ -20,6 +20,7 @@ use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::changes::Changes;
 use crate::channels::store::{Channels, Reader};
@@ -31,7 +32,9 @@ use crate::replies::MAX_REPLY_BYTES;
 use crate::tasks::Tasks;
 use crate::rooms::{Rooms, delivery_prefix};
 use crate::routines::{Routines, says_nothing};
+use crate::events::Events;
 use crate::time;
+use crate::timeline::{Shows, Timeline, Was, bot_conv, room_conv};
 use crate::work::WorkTree;
 
 /// `hc send` takes the text as one argument, and Windows caps a command line at 32,767 characters.
@@ -334,6 +337,10 @@ pub struct NewReply {
     pub by_routine: bool,
     /// Taken from the screen of the bot's terminal, not handed in by the bot.
     pub screen: bool,
+    /// How it shows in the bot's timeline.
+    pub shows: Shows,
+    /// How it got here, for the timeline: `hook`, `reply` or `session`.
+    pub via: Option<&'static str>,
 }
 
 /// How the turn that a message started ended.
@@ -385,6 +392,8 @@ pub struct Store {
     pub routines: Routines,
     pub channels: Channels,
     pub work: WorkTree,
+    /// What the chats show (see `timeline`). Every line of a log is mirrored there.
+    pub timeline: Arc<Timeline>,
     _lock: FileLock,
 }
 
@@ -410,6 +419,7 @@ impl Store {
             routines: Routines::open(state.join("routines"))?,
             channels: Channels::open(state.join("channels"), now)?,
             work: WorkTree::open(state.join("work.jsonl"))?,
+            timeline: Arc::new(Timeline::open(state.join("timeline"), Arc::new(Events::new(run_id(now))))),
             _lock: lock,
         };
         for id in registry::trashed(home)? {
@@ -430,8 +440,64 @@ impl Store {
                 store.logs.insert(bot.to_owned(), log);
             }
         }
+        store.catch_up();
         store.recover(now)?;
         Ok(Some(store))
+    }
+
+    /// Brings the timelines up to the logs: all of a log from before there
+    /// were timelines, and lines that a crash kept from being mirrored. Not
+    /// being able to leaves a chat without them until the next start.
+    fn catch_up(&self) {
+        self.timeline.quiet(true);
+        for (bot, log) in &self.logs {
+            let conv = bot_conv(bot);
+            let mirrored = self.timeline.mirrored(&conv);
+            if log.next_seq.saturating_sub(1) <= mirrored {
+                continue;
+            }
+            // As they stood before each line, to tell what a line changed.
+            let mut was: HashMap<String, Was> = HashMap::new();
+            let mut open: Vec<String> = Vec::new();
+            let caught = read_lines(&self.path(bot), |line| {
+                let entry: HistoryEntry = serde_json::from_slice(line)?;
+                let message = &entry.message;
+                if entry.seq > mirrored
+                    && let Err(e) = self.timeline.mirror(bot, &entry, was.get(&message.message_id), &open, &Shows::Bubble, None, None)
+                {
+                    return Err(serde::de::Error::custom(e));
+                }
+                match (entry.event, message.kind) {
+                    (Event::Sent, _) => {}
+                    (Event::Replied, Kind::Choice) => open.push(message.message_id.clone()),
+                    (Event::Replied, _) => {}
+                    (event, kind) => {
+                        if event == Event::Queued && kind == Kind::Choice {
+                            open.retain(|id| Some(id) != message.client_id.as_ref());
+                        } else if event == Event::Queued && kind == Kind::Message {
+                            open.clear();
+                        }
+                        was.insert(message.message_id.clone(), (message.state, message.last_error.clone()));
+                    }
+                }
+                Ok(())
+            });
+            if let Err(e) = caught {
+                eprintln!("nightherd-botd: cannot bring the timeline of {bot} up to its log: {e}");
+            }
+        }
+        for room in self.rooms.list() {
+            let conv = room_conv(&room.id);
+            let mirrored = self.timeline.mirrored(&conv);
+            let messages = self.rooms.messages(&room.id).unwrap_or_default();
+            for message in messages.iter().filter(|message| message.seq > mirrored) {
+                if let Err(e) = self.timeline.mirror_room(&room.id, message) {
+                    eprintln!("nightherd-botd: cannot bring the timeline of the room {} up to its log: {e}", room.id);
+                    break;
+                }
+            }
+        }
+        self.timeline.quiet(false);
     }
 
     /// Whether some process owns the store of `home` now.
@@ -482,6 +548,11 @@ impl Store {
 
     /// Appends one line, then applies it. On an error neither the file nor memory changed.
     fn append(&mut self, bot: &str, event: Event, message: Message, now: u64) -> io::Result<()> {
+        self.append_shown(bot, event, message, now, &Shows::Bubble, None)
+    }
+
+    /// The same, with how an answer shows in the timeline and how it got here.
+    fn append_shown(&mut self, bot: &str, event: Event, message: Message, now: u64, shows: &Shows, via: Option<&str>) -> io::Result<()> {
         let mut entry = HistoryEntry {
             seq: self.logs.get(bot).map_or(1, |log| log.next_seq.max(1)),
             at: time::rfc3339(now),
@@ -493,6 +564,19 @@ impl Store {
             entry.message.choice = None;
         }
         append_line(&self.path(bot), &serde_json::to_vec(&entry)?)?;
+        // The turn of an answer that does not say which it ends: the one under way.
+        let names = event != Event::Replied || entry.message.client_id.is_some();
+        let turn = if names { None } else { self.turn_now(bot).and_then(|turn| turn.message_id) };
+        let log = self.logs.entry(bot.to_owned()).or_default();
+        // As it stood before, for the timeline: what this line changed.
+        let changes = !matches!(event, Event::Sent | Event::Replied);
+        let known = log.messages.iter().rfind(|m| changes && m.message_id == entry.message.message_id);
+        let was: Option<Was> = known.map(|m| (m.state, m.last_error.clone()));
+        let open: Vec<String> = log.open.iter().map(|(asked, _)| asked.message_id.clone()).collect();
+        // The line is written. A timeline that cannot follow is caught up at the next start.
+        if let Err(e) = self.timeline.mirror(bot, &entry, was.as_ref(), &open, shows, via, turn.as_deref()) {
+            eprintln!("nightherd-botd: cannot add to the timeline of {bot}: {e}");
+        }
         let log = self.logs.entry(bot.to_owned()).or_default();
         log.apply(bot, entry);
         Ok(())
@@ -552,7 +636,7 @@ impl Store {
     /// Records what `bot` answered, or the error its turn ended in. It is for
     /// reading only and never queued. `false` if that id is recorded already.
     pub fn reply(&mut self, bot: &str, new: NewReply, now: u64) -> io::Result<(String, bool)> {
-        let NewReply { id, text, failed, turn, by_routine, screen } = new;
+        let NewReply { id, text, failed, turn, by_routine, screen, shows, via } = new;
         validate_bot_id(bot)?;
         validate_length(&text, MAX_REPLY_BYTES)?;
         let id = id.unwrap_or_else(|| new_message_id(now));
@@ -568,7 +652,7 @@ impl Store {
             screen,
             ..Message::new(id.clone(), kind, bot.to_owned(), USER.into(), text, now)
         };
-        self.append(bot, Event::Replied, message, now)?;
+        self.append_shown(bot, Event::Replied, message, now, &shows, via)?;
         Ok((id, true))
     }
 
@@ -952,6 +1036,7 @@ impl Store {
         self.routines.forget_bot(bot)?;
         self.channels.forget(&Reader::Bot(bot.to_owned()), now)?;
         self.work.forget_bot(bot, now)?;
+        self.timeline.remove(&bot_conv(bot))?;
         self.logs.remove(bot);
         match fs::remove_file(self.path(bot)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -1139,6 +1224,12 @@ pub fn new_id(kind: char, now: u64) -> String {
     // Each RandomState is keyed differently: std's only source of randomness.
     let random = std::hash::RandomState::new().build_hasher().finish();
     format!("{kind}-{now:011x}-{random:016x}")
+}
+
+/// Tells the events of this run of the daemon from those of any other.
+fn run_id(now: u64) -> String {
+    let random = std::hash::RandomState::new().build_hasher().finish();
+    format!("{now:x}{random:016x}")
 }
 
 /// Transcripts are private to the account.

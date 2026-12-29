@@ -479,6 +479,10 @@ impl Service {
             CoreEvent::Status { address, status } => {
                 let terminal = terminals.entry(address.clone()).or_insert_with(unknown);
                 let before = terminal.status.replace(status);
+                // For whoever follows the chat of the bot whose terminal it is.
+                if let Some(bot) = terminal.labels.get(BOT_LABEL).filter(|_| !address.contains('/') && before != Some(status)) {
+                    self.status_changed(bot, json!({ "status": status, "source": "reported" }));
+                }
                 (address, terminal.clone(), Box::new(move |t| t.status(before, status)), json!({ "status": status }))
             }
             CoreEvent::Labels { address, labels } => {
