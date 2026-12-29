@@ -9,7 +9,7 @@ import * as library from "../defaults/mods/bots/library.js";
 import * as looks from "../defaults/mods/bots/look.js";
 import * as storeModule from "../defaults/mods/bots/store.js";
 
-const { clock, complete, fromChannel, fromRoom, hints, items, notices, segments, squeeze, typing, unread } = transcript as any;
+const { clock, complete, fromChannel, fromRoom, hints, items, noticeOf, notices, runsApart, segments, sessionWord, squeeze, stopSaid, structured, typing, unread } = transcript as any;
 const { client, places } = clientModule as any;
 const { lookout } = storeModule as any;
 const mods = new URL("../defaults/mods/", import.meta.url);
@@ -97,7 +97,7 @@ function open_window(options: Options = {}) {
     return null;
   };
   const it: any = {
-    node, terminals: options.terminals ?? [], panes: options.panes ?? [], calls: [], effects: [], area: { y: 0, height: 0, content: 0 }, // where every scroll area is
+    node, terminals: options.terminals ?? [], panes: options.panes ?? [], calls: [], waits: [], effects: [], area: { y: 0, height: 0, content: 0 }, // where every scroll area is
     look: { bots: [ada, bob], rooms: [design], routines: [], tasks: [], channels: [], waiting: [], problems: [], autostart: null, settings: { coding: { agent: "claude", agents: ["claude", "codex"], autonomy: "ask", projects: [], packs: [], cloud: false } }, ...options.look },
     answers: {
       status: ok({ version: "0" }), overview: () => ok(it.look), activity: ok({ activity: [], more: false }), history: ok({ entries: [] }), "room history": ok({ room: design, messages: [] }),
@@ -141,8 +141,9 @@ function open_window(options: Options = {}) {
     InputState: { new: field }, TextareaState: { new: field }, Input: { new: element }, Textarea: { new: element }, Popup: { new: (_id: string, trigger: any) => element().child(trigger) },
     TextView: { markdown: (_id: string, text: string) => element().child(text) },
     ScrollHandle: { new: () => ({ offset: () => ({ y: it.area.y }), viewport_size: () => ({ height: it.area.height }), content_size: () => ({ height: it.area.content }), scroll_to_item: (i: number) => it.effects.push(["scroll", i]) }) },
-    exec: async (command: string, args: string[]) => {
+    exec: async (command: string, args: string[], options: { timeout?: number } = {}) => {
       it.calls.push(args.slice(1));
+      it.waits.push([args.slice(1, 3).join(" "), options.timeout]); // how long each command may take
       const key = Object.keys(it.answers).filter((k) => args.slice(1).join(" ").startsWith(k)).sort((a, b) => b.length - a.length)[0];
       const answer = typeof it.answers[key] === "function" ? await it.answers[key](args.slice(1), command) : it.answers[key];
       if (!answer) throw new Error(`unexpected ${args.join(" ")}`);
@@ -591,9 +592,32 @@ test("a room shows who was reached and who the loop guard stopped, and sends wit
   expect(sent.at(-1)).toBe("please @bob");
 });
 
-test("stopping a member takes back its queue and ends its turn where it can", async () => {
+test("stopping a member takes back its queue, and the daemon ends its turn where it can", async () => {
   const terminals = [{ address: "t1", state: "live", status: "working", labels: { "herdr.bot": "ada" } }];
-  const answers = { "room stop": ok({ cancelled: ["m1", "m2"] }) };
+  const answers = { "room stop": ([, , , bot]: string[]) => ok({ cancelled: bot === "ada" ? ["m1", "m2"] : [], stopped: bot === "ada" ? "turn" : "idle" }) };
+  const s = await open({ props: { room: "design" }, terminals, answers });
+  await s.click("bots-stop-ada");
+  expect(s.calls).toContainEqual(["room", "stop", "design", "ada", "--interrupt"]);
+  expect(s.text()).toContain("@ada: 2 waiting messages taken back. Its turn has ended.");
+  await s.click("bots-stop-bob"); // nothing under way
+  expect(s.text()).toContain("@bob: 0 waiting messages taken back.");
+  expect(s.text()).not.toContain("Its turn has ended.");
+  // The window presses no key itself: the daemon knows how each bot is stopped.
+  expect(s.effects.filter(([what]: string[]) => what === "hc")).toHaveLength(0);
+});
+
+test("a member without a terminal is stopped like any other, and one that had to be ended is said", async () => {
+  const look = { bots: [{ ...ada, driver: "structured", session: { status: "working" } }, bob] };
+  const s = await open({ props: { room: "design" }, look, answers: { "room stop": ok({ cancelled: ["m1"], stopped: "killed", terminal: null }) } });
+  expect(s.text("bots-member-ada")).toContain("working");
+  await s.click("bots-stop-ada");
+  expect(s.text()).toContain("@ada: 1 waiting message taken back. Its turn did not end in time, so its program was ended.");
+  expect(s.effects.filter(([what]: string[]) => what === "hc")).toHaveLength(0);
+});
+
+test("with a daemon from before the update, a member in a terminal is still stopped there", async () => {
+  const terminals = [{ address: "t1", state: "live", status: "working", labels: { "herdr.bot": "ada" } }];
+  const answers = { "room stop": (args: string[]) => args.includes("--interrupt") ? no("usage", "unknown option --interrupt") : ok({ cancelled: ["m1", "m2"] }) };
   const s = await open({ props: { room: "design" }, terminals, answers });
   await s.click("bots-stop-ada");
   expect(s.calls).toContainEqual(["room", "stop", "design", "ada"]);
@@ -620,6 +644,7 @@ test("bots and rooms are made from their forms", async () => {
   expect(find(s.draw(), "bots-create").click).toBeUndefined();
   s.view.newId.type("bob");
   s.view.newModel.type("gpt");
+  await s.click("bots-harness");
   await s.click("bots-harness-codex");
   await s.click("bots-create");
   expect(s.calls).toContainEqual(["bot", "create", "bob", "--harness", "codex", "--model", "gpt"]);
@@ -1079,11 +1104,16 @@ test("what waits for the person is on the first page with its answers, and both 
   expect(moves(w).at(-1)).toEqual(["agent.focus", { terminal: "t2" }]);
 });
 
+const halt = (more: object = {}) => ({ bot: "ada", stopped: true, turns: 1, tasks: 0, runs: 0, messages: 0, remaining: [], ...more });
+
 test("a bot at work is watched and stopped from its chat", async () => {
-  const w = await shell({ terminals: [ofBot("ada", "t1", "working")], data: chat("ada") });
+  const w = await shell({ terminals: [ofBot("ada", "t1", "working")], data: chat("ada"), answers: { "bot stop": ok(halt({ messages: 2 })) } });
   await w.press("page", "bots-send-stop");
-  expect(w.effects).toContainEqual(["hc", "--json", "interrupt", "t1"]);
-  expect(w.text("page")).toContain("Its turn has ended.");
+  // The daemon stops it, in a terminal as without one, and only what it confirms is said.
+  expect(w.calls).toContainEqual(["bot", "stop", "ada"]);
+  expect(w.waits.find(([what]: string[]) => what === "bot stop")[1]).toBeGreaterThanOrEqual(60000);
+  expect(w.effects.filter(([what]: string[]) => what === "hc")).toHaveLength(0);
+  expect(w.text("page")).toContain("Stopped: 1 turn, 2 waiting messages.");
   // With something written, the same button sends it.
   w.parts.page.view.composer.type("And then?");
   expect(find(w.parts.page.draw(), "bots-send-stop")).toBeNull();
@@ -1238,6 +1268,11 @@ test("one look is shared, and a late one takes nothing back", async () => {
   const later = (s: number) => shared.due(Date.now() + s * 1000);
   expect([later(3), later(9)]).toEqual([false, true]);
   shared.tasks = [{ id: "s-1" }];
+  expect(later(3)).toBe(true);
+  // So it is while a session works or waits to be allowed something, which shows nowhere else.
+  shared.tasks = [];
+  expect(later(3)).toBe(false);
+  shared.bots = [{ id: "new", driver: "structured", session: { status: "working" } }];
   expect(later(3)).toBe(true);
 });
 
@@ -1958,4 +1993,297 @@ test("coding work and a new bot get the packs that the person chose", async () =
   expect(form.text()).toContain("pstack: Takes longer.");
   await form.click("bots-create");
   expect(form.calls).toContainEqual(["bot", "create", "cy", "--harness", "claude", "--packs=everyday,pstack"]);
+});
+
+// Phase 16: bots that run without a terminal, and what the daemon follows of those in one.
+
+const apart = (more: object = {}, session: object = {}) => ({ ...ada, driver: "structured", terminal: null, session: { status: "idle", approvals: 0, error: null, ...session }, ...more });
+const wants = (id: string, more: object = {}) => ({ kind: "approval", id, bot: "ada", title: "Bash", text: "rm -rf build", at: "2026-12-22T05:00:00.000Z", ...more });
+const registry = [
+  { id: "claude", name: "Claude Code", argv: ["claude"], structured: { protocol: "claude-stream-json", argv: ["claude"] }, verified: "live", built_in: true, terminal: { mcp_config_option: "--mcp-config", steer_while_working: false } },
+  { id: "codex", name: "Codex", argv: ["codex"], structured: { protocol: "codex-app-server", argv: ["codex", "app-server"] }, verified: "protocol-only", built_in: true, terminal: { steer_while_working: true } },
+  { id: "amp", name: "Amp", argv: ["amp"], structured: null, verified: "unverified", built_in: true, terminal: { steer_while_working: false } },
+  { id: "mine", name: "Mine", argv: ["mine"], structured: null, verified: "unverified", built_in: false, terminal: { steer_while_working: false } },
+];
+
+test("what a session is at, how a stop went and what a notice is are put in the window's words", () => {
+  expect([undefined, { status: "none" }, { status: "exited", error: "its program was ended" }, { status: "idle" }].map(sessionWord)).toEqual(["idle", "idle", "idle", "idle"]);
+  expect(["working", "blocked", "error"].map((status) => sessionWord({ status }))).toEqual(["working", "blocked", "error"]);
+  expect([{ driver: "structured" }, { driver: "acp" }, { driver: "terminal" }, { driver: null }, {}, null].map(structured)).toEqual([true, true, false, false, false, false]);
+  expect(registry.map(runsApart)).toEqual([true, false, false, false]);
+
+  expect(stopSaid(halt({ tasks: 2, runs: 1, messages: 1 }))).toEqual({ text: "Stopped: 1 turn, 2 jobs, 1 routine run, 1 waiting message.", bad: false });
+  expect(stopSaid(halt({ turns: 0 }))).toEqual({ text: "Nothing was running.", bad: false });
+  // Never "stopped" for what the daemon does not confirm.
+  const left = [{ kind: "turn", bot: "bob", why: "core does not answer" }, { kind: "cloud_task", id: "s-9", bot: "ada", title: "Fix it", why: "it goes on in the cloud" }];
+  expect(stopSaid(halt({ stopped: false, remaining: left }))).toEqual({ text: "Stopped: 1 turn. Not confirmed as stopped: the turn of @bob (core does not answer); the job in the cloud Fix it (it goes on in the cloud).", bad: true });
+  expect(stopSaid(halt({ stopped: false, turns: 0 })).bad).toBe(true);
+  expect(stopSaid({}).bad).toBe(true);
+
+  expect(noticeOf("[nightherd] Ada now runs without a terminal: its answers come here.")).toEqual({ title: "Runs without a terminal now", text: "Ada now runs without a terminal: its answers come here.", bad: false });
+  expect(noticeOf("You asked to stop. Stopped: 1 turn.").title).toBe("Stopped");
+  expect(noticeOf("The bot stopped all of its work. Nothing was running.").title).toBe("Stopped");
+  expect(noticeOf("You asked to stop. Stopped: 1 turn. Not confirmed as stopped: job s-1 (gone).")).toMatchObject({ title: "Not everything stopped", bad: true });
+  expect(noticeOf("Something else").title).toBe("A note");
+});
+
+test("a bot without a terminal shows what its session is at, and one that is closed is there all the same", async () => {
+  const bots = [apart({}, { status: "working" }), { ...bob, driver: "structured", session: { status: "none", last_active_at: "2026-12-22T04:00:00.000Z" } }];
+  const s = await open({ look: { bots } });
+  expect(textOf(find(s.draw(), "bots-bot:ada"))).toContain("Ada working claude · opus");
+  // Closed after a while without work: it opens with the next message.
+  expect(textOf(find(s.draw(), "bots-bot:bob"))).toBe("Bob idle codex");
+  expect((await open({ look: { bots: [apart({}, { status: "exited", error: "its program ended with exit code 1" })] } })).view.status("ada")).toBe("idle");
+  expect((await open({ look: { bots: [apart({}, { status: "blocked", approvals: 1 })] } })).view.status("ada")).toBe("blocked");
+  const failed = await open({ look: { bots: [apart({}, { status: "error", error: "claude is not installed" })] } });
+  expect(failed.view.status("ada")).toBe("error");
+  expect(textOf(find(failed.draw(), "bots-bot:ada"))).toContain("Ada could not start");
+  // Its session lives in the daemon.
+  expect((await open({ look: { bots: [apart()] }, answers: { status: no("not_running", "no daemon") } })).view.status("ada")).toBe("offline");
+  // A terminal left from before it ran without one says nothing about it.
+  expect((await open({ look: { bots: [apart()] }, terminals: [ofBot("ada", "t1", "working")] })).view.status("ada")).toBe("idle");
+  // Before its next start decides how it runs, it is a bot in a terminal as it was.
+  expect((await open({ look: { bots: [{ ...ada, driver: null, session: null }] } })).view.status("ada")).toBe("off");
+});
+
+test("a program that reports nothing shows what the daemon follows or infers of its turn", async () => {
+  const silent = (status: string | null, source: string | null, address = "t1") => ({ ...bob, driver: "terminal", command: ["mine"], terminal: { address, status, source, turn: null } });
+  const terminals = [{ address: "t1", state: "live", status: null, labels: { "herdr.bot": "bob" } }];
+  expect((await open({ terminals, look: { bots: [ada, silent("working", "tracked")] } })).view.status("bob")).toBe("working");
+  expect((await open({ terminals, look: { bots: [ada, silent("idle", "inferred")] } })).view.status("bob")).toBe("idle");
+  expect((await open({ terminals: [{ ...terminals[0], status: "unknown" }], look: { bots: [ada, silent("idle", "tracked")] } })).view.status("bob")).toBe("idle");
+  // Nothing known yet, or of a terminal that is gone: as before.
+  expect((await open({ terminals, look: { bots: [ada, silent(null, null)] } })).view.status("bob")).toBe("unknown");
+  expect((await open({ terminals, look: { bots: [ada, silent("working", "tracked", "t0")] } })).view.status("bob")).toBe("unknown");
+  expect((await open({ look: { bots: [ada, silent("working", "tracked")] } })).view.status("bob")).toBe("off");
+  // What its program reports itself comes first.
+  expect((await open({ terminals: [ofBot("bob", "t1", "blocked")], look: { bots: [ada, silent("working", "tracked")] } })).view.status("bob")).toBe("blocked");
+});
+
+test("answers from a session, from a terminal and off its screen are in the chat, and a notice says what it is", async () => {
+  const reply = (id: string, text: string, more: object = {}) => ({ event: "replied", at: "2026-12-22T05:00:00.000Z", message: { message_id: id, bot: "user", from: "ada", kind: "reply", state: "delivered", text, ...more } });
+  const entries = [
+    reply("n1", "[nightherd] Ada now runs without a terminal: its answers, and what it asks before it uses a tool, come here. To go back to a terminal: nightherd-botd bot update ada --driver terminal", { kind: "notice", bot: "ada", from: "user" }),
+    reply("a1", "Done."), reply("a2", "$ make\nok", { screen: true }), reply("a3", "the turn failed: no credit\n\n[interrupted]", { state: "failed" }),
+    reply("n2", "You asked to stop. Stopped: 1 turn.", { kind: "notice", bot: "ada", from: "user" }),
+    reply("n3", "You asked to stop. Stopped: 1 turn. Not confirmed as stopped: job s-1 (its terminal is gone).", { kind: "notice", bot: "ada", from: "user" }),
+    { event: "queued", at: "2026-12-22T05:02:00.000Z", message: { message_id: "t1", bot: "ada", from: "herdr", kind: "tool", state: "queued", text: "[nightherd] What the tools in your answer returned:\n\n- list_bots: ada, bob" } },
+  ];
+  expect(items(entries).map((one: any) => Boolean(one.screen))).toEqual([false, false, true, false, false, false, false]);
+  const s = await open({ props: { bot: "ada" }, look: { bots: [apart(), bob] }, answers: { history: ok({ entries }) } });
+  expect(s.text("bots-msg-out-a1")).toBe("Done.");
+  expect(s.text("bots-msg-out-a2")).toContain("Read off its terminal's screen");
+  expect(s.text("bots-msg-out-a1")).not.toContain("screen");
+  expect(s.text("bots-msg-out-a3")).toContain("Failed");
+  // Not every notice is about the terminal that is gone, and none shows the daemon's mark.
+  expect(s.text("bots-msg-out-n1")).toContain("Runs without a terminal now Nightherd");
+  expect(s.text("bots-msg-out-n1")).toContain("bot update ada --driver terminal");
+  expect(s.text("bots-msg-out-n2")).toBe("Stopped Nightherd You asked to stop. Stopped: 1 turn.");
+  expect(s.text("bots-msg-out-n3")).toContain("Not everything stopped Nightherd");
+  expect(s.text()).not.toContain("[nightherd]");
+  expect(s.text("bots-msg-in-t1")).toContain("What its tools returned Nightherd");
+});
+
+test("what a session waits to be allowed is in its chat and on the first page, with a yes and a no", async () => {
+  const look = { bots: [apart({}, { status: "blocked", approvals: 1 }), bob], waiting: [wants("ap-1")] };
+  const answers = { "approval allow": () => { s.look.waiting = []; return ok({ allowed: true }); }, "approval deny": no("not_found", "nothing waits for this any more") };
+  const s: any = await open({ props: { bot: "ada" }, look, answers });
+  expect(s.text("bots-approval-ap-1")).toBe("Ada wants to use Bash rm -rf build Deny Allow");
+  // It asks nothing in a terminal.
+  expect(find(s.draw(), "bots-approval")).toBeNull();
+  expect(s.text()).not.toContain("in its terminal");
+  expect(s.view.needs().map((one: any) => [one.kind, one.id])).toEqual([["approval", "ap-1"]]);
+  await s.click("bots-approval-deny-ap-1");
+  expect(s.calls).toContainEqual(["approval", "deny", "ap-1"]);
+  expect(s.text()).toContain("nothing waits for this any more");
+  await s.click("bots-approval-allow-ap-1");
+  expect(s.calls).toContainEqual(["approval", "allow", "ap-1"]);
+  expect(find(s.draw(), "bots-approval-ap-1")).toBeNull();
+
+  const home: any = await open({ look, answers: { "approval deny": ok({ allowed: false }), "approval allow": ok({ allowed: true }) } });
+  expect(home.text()).toContain("One thing needs you");
+  expect(home.text("bots-need-ap-1")).toContain("Ada wants to use Bash rm -rf build");
+  expect(find(home.draw(), "bots-need-open-terminal:ada")).toBeNull();
+  await home.click("bots-need-deny-ap-1");
+  expect(home.calls).toContainEqual(["approval", "deny", "ap-1"]);
+  await home.click("bots-need-allow-ap-1");
+  expect(home.calls).toContainEqual(["approval", "allow", "ap-1"]);
+});
+
+test("what a bot asks in its terminal is answered from here only where the daemon knows the keys", async () => {
+  const asks = (keys: boolean) => ({ id: "terminal:bob", bot: "bob", terminal: "t2", tool: "permission", kind: "permission", reason: "Run make?", title: null, args: null, at: "2026-12-22T05:00:00.000Z", keys });
+  const waits = { ...bob, driver: "terminal", terminal: { address: "t2", status: "blocked", source: "reported", turn: null } };
+  const open_ = (keys: boolean, more: object = {}) => open({ look: { bots: [ada, waits] }, terminals: [ofBot("bob", "t2", "blocked")], answers: { "approval list": ok({ approvals: [asks(keys)] }), "approval allow": ok({ allowed: true, keys: ["y"] }), "approval deny": ok({ allowed: false, keys: ["n"] }) }, ...more });
+  const keyed: any = await open_(true);
+  // Once, under the name it always had.
+  expect(keyed.view.needs().map((one: any) => [one.kind, one.id, one.keys])).toEqual([["terminal", "terminal:bob", true]]);
+  expect(keyed.text("bots-need-terminal:bob")).toBe("Bob needs you Run make? Open Deny Allow");
+  await keyed.click("bots-need-allow-terminal:bob");
+  expect(keyed.calls).toContainEqual(["approval", "allow", "terminal:bob"]);
+  const chat_: any = await open_(true, { props: { bot: "bob", overlay: "o1" } });
+  expect(chat_.text("bots-approval-terminal:bob")).toBe("Bob needs you Run make? Look Deny Allow");
+  expect(find(chat_.draw(), "bots-approval")).toBeNull();
+  await chat_.click("bots-approval-deny-terminal:bob");
+  expect(chat_.calls).toContainEqual(["approval", "deny", "terminal:bob"]);
+  await chat_.click("bots-approval-open-terminal:bob");
+  expect(chat_.effects.at(-1)).toEqual(["terminal.peek", { terminal: "t2" }]);
+
+  // Without keys it is answered in the terminal, as before.
+  const plain: any = await open_(false);
+  expect(plain.view.needs().map((one: any) => [one.kind, one.id, one.keys])).toEqual([["terminal", "terminal:bob", false]]);
+  expect(plain.text("bots-need-terminal:bob")).toBe("Bob needs you Asks something in its terminal Open");
+  const there: any = await open_(false, { props: { bot: "bob", overlay: "o1" } });
+  expect(there.text("bots-approval")).toContain("It asks something in its terminal.");
+  await there.click("bots-respond");
+  expect(there.effects.at(-1)).toEqual(["terminal.peek", { terminal: "t2" }]);
+  // The daemon is asked only while a terminal waits.
+  expect((await open()).calls).not.toContainEqual(["approval", "list"]);
+});
+
+test("stop says that a bot stopped only when the daemon confirms it, and else what remains", async () => {
+  const look = { bots: [apart({}, { status: "working" }), bob] };
+  const sure = await open({ props: { bot: "ada" }, look, answers: { "bot stop": ok(halt()) } });
+  await sure.click("bots-stop");
+  expect(sure.calls).toContainEqual(["bot", "stop", "ada"]);
+  expect(sure.text()).toContain("Stopped: 1 turn.");
+  const left = [{ kind: "turn", bot: "bob", why: "core does not answer" }];
+  const unsure = await open({ props: { bot: "ada" }, look, answers: { "bot stop": ok(halt({ stopped: false, remaining: left })) } });
+  await unsure.click("bots-send-stop");
+  expect(unsure.text()).toContain("Not confirmed as stopped: the turn of @bob (core does not answer).");
+  expect(unsure.view.notice.bad).toBe(true);
+  // What the daemon refuses is said as it is, and no key is pressed anywhere.
+  const refused = await open({ props: { bot: "ada" }, look, answers: { "bot stop": no("unknown_op", "unknown operation bot.stop") } });
+  await refused.click("bots-stop");
+  expect(refused.text()).toContain("unknown operation bot.stop");
+  expect(refused.effects.filter(([what]: string[]) => what === "hc")).toHaveLength(0);
+});
+
+test("with a daemon from before the update, Stop still ends the turn in the bot's terminal", async () => {
+  const s = await open({ props: { bot: "ada" }, look: { bots: [{ ...ada, driver: "terminal" }, bob] }, terminals: [ofBot("ada", "t1", "working")], answers: { "bot stop": no("unknown_op", "unknown operation bot.stop") } });
+  await s.click("bots-stop");
+  expect(s.effects).toContainEqual(["hc", "--json", "interrupt", "t1"]);
+  expect(s.text()).toContain("Its turn has ended.");
+});
+
+test("a word to stop that is sent as a message is waited for, and what came of it is said", async () => {
+  const stopped = halt({ messages: 1 });
+  const answers = { send: (args: string[]) => ok({ message: { message_id: "m9", state: "cancelled" }, duplicate: false, delivery: null, ...(args.at(-1) === "stop" ? { stopped } : {}) }) };
+  const s = await open({ props: { bot: "ada" }, look: { bots: [apart({}, { status: "working" }), bob] }, answers });
+  // While it works, what is written is sent: it is steered into the work, or stops it.
+  s.view.composer.type("stop");
+  expect(find(s.draw(), "bots-send-stop")).toBeNull();
+  await s.click("bots-send");
+  expect(s.calls.find((call: string[]) => call[0] === "send")?.slice(-2)).toEqual(["--", "stop"]);
+  expect(s.waits.find(([what]: string[]) => what === "send ada")[1]).toBeGreaterThanOrEqual(60000);
+  expect(s.text()).toContain("Stopped: 1 turn, 1 waiting message.");
+  // Anything longer is a message like any other.
+  s.view.composer.type("And then look at the tests, all of them, before you go on with it");
+  await s.click("bots-send");
+  expect(s.waits.filter(([what]: string[]) => what === "send ada").at(-1)[1]).toBe(30000);
+});
+
+test("a bot without a terminal has nothing to peek at, to open or to start, and its work is not led to", async () => {
+  const look = { bots: [apart({}, { status: "working" }), bob] };
+  const s = await open({ props: { bot: "ada" }, look, terminals: [ofBot("ada", "t9", "idle")] });
+  for (const id of ["bots-peek", "bots-terminal", "bots-start"]) expect(find(s.draw(), id)).toBeNull();
+  expect(find(s.draw(), "bots-stop")).not.toBeNull();
+  // That it works is said, with no way to a terminal.
+  expect(s.text("bots-working")).toBe("Working");
+  expect(find(s.draw(), "bots-working").click).toBeUndefined();
+  s.view.peeking = true;
+  await s.view.converse();
+  expect(s.effects.filter(([what]: string[]) => what === "hc")).toHaveLength(0);
+  s.view.watch("ada");
+  expect(s.text()).toContain("Ada runs without a terminal: what it does shows in its chat.");
+  expect(s.effects.some(([what]: string[]) => what === "terminal.peek" || what === "agent.focus")).toBe(false);
+
+  const w = await shell({ look, data: chat("ada") });
+  expect(w.parts.side.view.next()).toBeNull();
+  expect(w.parts.crew.view.face.rows()).toEqual([]);
+  expect(w.text("crew")).not.toContain("Ada");
+  expect(w.text("foot", "bots-switch")).toBe("herdr Terminals and files");
+  expect(w.text("side", "bots-side-bot-ada")).toBe("Ada Working…");
+  expect(w.text("panel")).toContain("Runs without a terminal working");
+  expect(find(w.parts.panel.draw(), "bots-about-terminal")).toBeNull();
+  // The button to the terminals leads there, and to no terminal of this bot.
+  await w.press("foot", "bots-switch");
+  expect(w.showing().slice(0, 2)).toEqual(["work", "main"]);
+  // Its jobs are still watched where they run.
+  const busy = await shell({ look: { ...look, tasks: [fix] }, terminals: [ofJob], data: chat("ada") });
+  expect(busy.parts.crew.view.face.rows().map((row: any) => row.key)).toEqual(["s-1"]);
+  await busy.press("foot", "bots-switch");
+  expect(busy.showing()).toEqual(["work", "bot-work", "bot-terminal"]);
+});
+
+test("a session that could not be opened says why, and leads back to a terminal", async () => {
+  const error = "claude is not installed. To run it in a terminal instead: nightherd-botd bot update ada --driver terminal";
+  const s = await open({ props: { bot: "ada" }, look: { bots: [apart({}, { status: "error", error }), bob] }, answers: { "bot update": ok({}) } });
+  expect(s.text("bots-failed")).toContain(`Ada could not start ${error}`);
+  await s.click("bots-failed-terminal");
+  expect(s.calls).toContainEqual(["bot", "update", "ada", "--driver", "terminal"]);
+  const w = await shell({ look: { bots: [apart({}, { status: "error", error }), bob] }, data: chat("ada") });
+  expect(w.text("side", "bots-side-bot-ada")).toBe(`Ada ${error}`);
+  // It is no question in a terminal, so nothing of it is among what waits.
+  expect(w.parts.side.view.needs()).toEqual([]);
+});
+
+test("a new bot runs on a program of the daemon's list, which says how each is run", async () => {
+  const programs = [{ key: "claude", name: "Claude Code", installed: true }, { key: "codex", name: "Codex", installed: true }, { key: "amp", name: "Amp", installed: false }];
+  const s = await open({ programs, answers: { "harness list": ok({ harnesses: registry, problems: [] }), "bot create": ok({ bot: {} }) } });
+  await s.click("bots-new-bot");
+  s.view.newId.type("cy");
+  // Claude first, which runs without a terminal.
+  expect(s.text("bots-harness")).toBe("Claude Code");
+  expect(s.text()).toContain("It runs without a terminal");
+  await s.click("bots-harness");
+  expect(s.text("bots-harness-claude")).toBe("Claude Code Without a terminal");
+  expect(s.text("bots-harness-codex")).toBe("Codex In a terminal");
+  // What the person added themselves is offered; what is not installed is not.
+  expect(s.text("bots-harness-mine")).toBe("Mine In a terminal");
+  expect(find(s.draw(), "bots-harness-amp")).toBeNull();
+  await s.click("bots-harness-codex");
+  expect(s.text()).toContain("It runs in a terminal of its own. Without one it was not tried with a real account yet");
+  s.view.menus.closed = null; // not the same press that closed the list
+  await s.click("bots-harness");
+  await s.click("bots-harness-mine");
+  expect(s.text()).toContain("It runs in a terminal of its own.");
+  await s.click("bots-create");
+  // How it runs is the daemon's rule: the window names only the program.
+  expect(s.calls).toContainEqual(["bot", "create", "cy", "--harness", "mine"]);
+  // A daemon that has no list yet offers the two that always were.
+  const old = await open();
+  await old.click("bots-new-bot");
+  await old.click("bots-harness");
+  expect(["claude", "codex", "amp"].map((id) => Boolean(find(old.draw(), `bots-harness-${id}`)))).toEqual([true, true, false]);
+});
+
+test("a bot's settings say how its program is run, switch that, and let it call tools from its answers", async () => {
+  const setup = (bots: object[]) => open({ props: { part: "panel" }, layout: shipped, data: at("bot", "ada", { "bots.tab": "setup" }), look: { bots }, answers: { "harness list": ok({ harnesses: registry, problems: [] }), "bot update": ok({}), "bot start": ok({}) } });
+  const s = await setup([apart({ directory: "/b/ada" }), bob]);
+  expect(s.text("bots-setup-driver")).toBe("Without a terminal");
+  // It has the daemon's tools by itself.
+  expect(find(s.draw(), "bots-setup-reply-tools")).toBeNull();
+  await s.click("bots-setup-driver");
+  await s.click("bots-setup-driver-structured"); // as it is
+  expect(s.calls.some((call: string[]) => call[1] === "update")).toBe(false);
+  s.view.menus.closed = null; // not the same press that closed the list
+  await s.click("bots-setup-driver");
+  await s.click("bots-setup-driver-terminal");
+  expect(s.calls).toContainEqual(["bot", "update", "ada", "--driver", "terminal"]);
+
+  const back = await setup([{ ...ada, driver: "terminal", directory: "/b/ada" }, bob]);
+  expect(back.text("bots-setup-driver")).toBe("In a terminal");
+  await back.click("bots-setup-driver");
+  await back.click("bots-setup-driver-structured");
+  expect(back.calls).toContainEqual(["bot", "update", "ada", "--driver", "structured"]);
+
+  // A program that speaks no protocol, or one of the person's own, runs in a terminal and has no tools unless they are read from its answers.
+  const own = await setup([{ ...ada, harness: "mine", driver: "terminal", directory: "/b/ada" }, bob]);
+  expect(find(own.draw(), "bots-setup-driver")).toBeNull();
+  expect(own.text()).toContain("In a terminal");
+  await own.click("bots-setup-reply-tools");
+  expect(own.calls).toContainEqual(["bot", "update", "ada", "--reply-tools"]);
+  const on = await setup([{ ...ada, harness: "mine", driver: "terminal", reply_tools: true, directory: "/b/ada" }, bob]);
+  await on.click("bots-setup-reply-tools");
+  expect(on.calls).toContainEqual(["bot", "update", "ada", "--no-reply-tools"]);
 });

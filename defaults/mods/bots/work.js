@@ -6,7 +6,7 @@ import { WORDS } from "./about.js";
 import { SESSIONS, agentOf, away, logo, worker } from "./coding.js";
 import { avatar, card, edge, lit, pill, round } from "./look.js";
 import { TASK_WORDS, isOpen, taskColor } from "./subagents.js";
-import { clock, workedOn } from "./transcript.js";
+import { clock, structured, workedOn } from "./transcript.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
 const HEAD = 30, ROW = 34, EDGE = 6;
@@ -34,7 +34,8 @@ export class Crew {
     for (const bot of host.bots) {
       const word = host.status(bot.id);
       const jobs = host.jobs(bot.id);
-      if (["working", "blocked"].includes(word) || (seen?.bot.id === bot.id && !seen.task)) all.push({ key: bot.id, bot, word, title: bot.name });
+      // One without a terminal has only its jobs here: what it does itself shows in its chat.
+      if (!structured(bot) && (["working", "blocked"].includes(word) || (seen?.bot.id === bot.id && !seen.task))) all.push({ key: bot.id, bot, word, title: bot.name });
       for (const task of jobs) all.push({ key: task.id, bot, task, word: taskColor(task.state), title: task.title });
     }
     return all;
@@ -43,7 +44,7 @@ export class Crew {
   view(t, cx) {
     const { h_flex, v_flex } = this.ui, { host } = this, { app } = host;
     const width = host.node("sidebar")?.size?.px, rail = typeof width === "number" && width < 160;
-    const rows = this.rows(), resting = host.bots.filter((bot) => !rows.some((row) => row.key === bot.id));
+    const rows = this.rows(), resting = host.bots.filter((bot) => !structured(bot) && !rows.some((row) => row.key === bot.id));
     const shown = Math.min(rows.length, MOST) + (rows.length > MOST ? 0.5 : 0);
     const height = !host.bots.length ? EDGE : rail ? EDGE + (shown || 0) * ROW + EDGE : EDGE + HEAD + shown * ROW + (rows.length ? EDGE : 0);
     if (host.node("bots-work")?.size?.px !== height) cx.timer.after(0, () => app.run("layout.resize", { id: "bots-work", px: height }));
@@ -172,6 +173,13 @@ export class WorkOver {
     const chat = host.button(t, "bots-over-chat", "Open the chat", (_e, cx) => host.go({ kind: "bot", id: bot.id }, cx), { primary: true });
     const own = host.button(t, "bots-over-own", `Look at ${bot.name}`, () => host.watch(bot.id));
     const frame = v_flex().id("bots-over").size_full().min_h(0).overflow_y_scroll().items_center().px(24).py(32).gap(16);
+    if (!task && structured(bot)) {
+      return frame.justify_center()
+        .child(avatar(this.ui, t, bot, host.mood(bot.id), 72, t.background))
+        .child(div().text_size(16).font_semibold().text_color(t.foreground).child(`${bot.name} runs without a terminal`))
+        .child(div().max_w(380).text_center().text_size(12.5).line_height("19px").text_color(t.muted).child("Its answers, and what it asks before it uses a tool, come to its chat."))
+        .child(h_flex().gap(8).child(chat));
+    }
     if (!task) {
       const starting = host.doing.has(`start:${bot.id}`), word = host.status(bot.id);
       return frame.justify_center()

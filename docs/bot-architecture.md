@@ -348,7 +348,8 @@ The default layout shows it (Phase 9). In others, open it with **Bots** or **Bot
 - **Unread** counts are kept as the shared value `bots.seen`, per app home, so every view of the mod agrees on them.
 - **Enter** sends, **Shift+Enter** starts a new line. What is sent shows in the chat at once and goes out in order, while the next can be written. What got no answer
   and is not in the log either is back where it was written, and sending it again uses the same `client_id`.
-- **Stop** ends the turn that a bot is at (`hc interrupt`). On a member of a room it runs `room stop` first, which takes back what the room has queued for it.
+- **Stop** stops all that a bot is at (`bot stop`, since Phase 16; before that it ended the turn with `hc interrupt`). On a member of a room it is `room stop --interrupt`, which
+  takes back what the room has queued for it and ends the turn that a message of the room began.
 - **Approvals** are answered in the terminal: a blocked bot shows a card that leads there. What a bot asks with answers to pick from is answered in the chat (Phase 15).
 - **No daemon**: lists and history still work, because the CLI then reads the store itself. Nothing is delivered until
   "Start the daemon" (`core ensure`). A missing `nightherd-botd` and other failures are shown in place.
@@ -1601,6 +1602,31 @@ Each of these leaves a notice in the bot's chat that says how it went, except `b
 
 `bot interrupt <id>` (`bot.interrupt`, the person's) stops only what the bot is at now: `stopped` is `idle`, `turn` or `killed`. What it started goes on and what waits comes next.
 
+### In the window
+
+The `bots` mod shows these bots where it showed the others. It is no new look: answers still arrive when a turn ends.
+
+- **Status.** For a bot without a terminal, `status()` takes `session.status` from `overview`: `idle`, `working`, `blocked` or `error` ("could not start"). `none` and `exited`
+  read as `idle`: the session opens with the next message. With the daemon down it is "daemon offline", since a session lives there. For a bot in a terminal, what herdr-core
+  reports comes first; where it reports nothing, the window takes `terminal.status` of `overview` (`tracked` or `inferred`), if that is about the terminal the window sees.
+- **Chat.** Answers of a session and of a terminal are bubbles as before. One with `screen` has a line below it that says it was read off the terminal's screen. A failed answer
+  says `Failed`. A notice (kind `notice`) is a card named after what it says ("Runs without a terminal now", "Stopped", "Not everything stopped"), and what tools from an
+  answer returned (kind `tool`) is a card too. Neither shows the `[nightherd]` in front.
+- **Approvals.** `waiting` of kind `approval` is a card over the place to write and a line under "Needs you", each with Deny and Allow (`approval deny|allow <id>`). Such a bot
+  is never listed as asking in its terminal. For a bot that is `blocked` in a terminal, the window asks `approval list` (only while `overview` has such a terminal) and
+  keeps the entries with `keys`: those get Deny and Allow beside the way to the terminal, under the one id `terminal:<bot>` that the first page always had. Without `keys`
+  it is "Open" as before.
+- **Stop.** Stop is `bot stop <id>`, with two minutes to answer. "Stopped: …" is said only when `stopped` is true; otherwise `remaining` is listed and stays until the next
+  thing is done. A message of up to 40 letters to a bot gets the same two minutes, since it may be a word to stop; its `stopped` is said the same way. Stopping a member of a
+  room is `room stop <room> <bot> --interrupt`. Only for a daemon from before this phase (`unknown_op`, `usage`) does the window press the stop key in a terminal itself.
+- **No terminal.** A bot without one has no Peek, Terminal or Start, no row among the terminals' bots, and the button to the terminals does not lead to it. "Watch" in its
+  chat is a plain "Working". What is beside its chat says "Runs without a terminal" in place of its terminal. Its jobs are watched in their terminals as before.
+- **A session that cannot open.** `session.error` is over the place to write, with a button for `bot update <id> --driver terminal`.
+- **Making and setting up.** The form for a new bot offers the programs of `harness list` that are installed (and all the person added), each with whether a bot on it runs
+  without a terminal (`structured` and `verified: live`) or in one. It passes only `--harness`: the daemon decides the driver. A bot's settings have "Runs in" (`bot update
+  <id> --driver structured|terminal`, for a harness with a protocol and no command of the person's own; a restart is offered after it) and, for a bot in a terminal whose
+  program has no tools by MCP, a switch for `reply_tools`.
+
 ### Trying them
 
 `tests/stops.rs` stops a bot whose work reaches into another bot and a subagent, with work of that bot's own beside; starts the daemon again; takes core away; and tries the
@@ -1643,9 +1669,9 @@ TRY_HARNESS=claude TRY_MODEL=haiku cargo test -p herdr-bot-daemon --test harness
 - That a silent program is ready, or done, is a guess from a still screen unless the registry has a `ready` pattern for it or it hands in its answers. One that thinks for more
   than 30 seconds without writing anything is taken for done, and gets the next message. What was taken from its screen may have more in it than the answer, or less.
 - A message of the person's stops a turn only with a core that has `hc read`; an older one makes it wait. Resuming was tried with stand-ins only, and `approval_keys` with none.
-- The window shows what a tool from an answer returned as a plain message, and has no switch for `reply_tools` yet.
-- The window shows a bot without a terminal as before: its answers arrive when a turn ends, not while it writes, and approvals are decided on the command line. "Watch" has no terminal
-  to show.
+- In the window, the answers of a bot without a terminal arrive when a turn ends, not while it writes, and nothing shows what it does meanwhile. An approval shows the
+  tool and a summary of what it is called with, not all of it.
+- The window was tried with a stand-in for the window (`scripts/bots.test.ts`), not in the app itself.
 - Subagents, coding work and the fresh runs of routines still start in terminals, with the harnesses that come with the app. A bot without a terminal can start them; they are not
   below a terminal of its own then.
 - A routine that waits for an event of herdr-core (a terminal's status) does not see a bot without a terminal.
@@ -1654,7 +1680,7 @@ TRY_HARNESS=claude TRY_MODEL=haiku cargo test -p herdr-bot-daemon --test harness
 - A stop reaches what the daemon began or was asked for. What a harness runs by itself (its own background shells, its own subagents) ends with its turn or not, as the
   harness has it. A turn that the person typed into a terminal themselves has no place in the work tree: what a bot starts from it is not tied to anything.
 - Words to stop are a fixed list in English and Korean. Anything else is read by the bot, which is told to call `stop_all`.
-- The window's Stop still ends the turn with `hc interrupt` itself; it does not call `bot stop` or `bot interrupt` yet.
+- The window's Stop is `bot stop`: it also takes back what waits and ends the bot's jobs. It has no button that ends only the turn (`bot interrupt`).
 - A failure to open a session is retried like any failed delivery before the message is given up.
 - claude's turn is stopped for a message of the person's, so what it was writing ends with `[interrupted]`, and what it was running is stopped.
 - If a harness ends by itself, something it had started in a process group of its own can stay. When the daemon ends it, that is found and ended too, unless its parent had ended before.

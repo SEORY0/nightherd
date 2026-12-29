@@ -9,6 +9,7 @@ import { captions } from "./head.js";
 import { avatar, brief, card, chevron, colorOf, dropdown, entry, flip, folderName, herd, label, link, lit, pill, plate, round, tilde, toggle, until } from "./look.js";
 import { outcome } from "./routines.js";
 import { TASK_WORDS, isOpen, taskColor } from "./subagents.js";
+import { structured } from "./transcript.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
 /** How far a bot goes before it asks: what it is called, and what that means. */
@@ -17,7 +18,7 @@ export const AUTONOMY = {
   edits: ["Edits freely", "Changes files in its folder, asks for the rest"],
   auto: ["On its own", "A reviewer of its harness decides what you have to see"],
 };
-export const WORDS = { working: "working", blocked: "needs you", done: "done", idle: "idle", starting: "starting", unknown: "no status", off: "not running", offline: "daemon offline" };
+export const WORDS = { working: "working", blocked: "needs you", done: "done", idle: "idle", starting: "starting", unknown: "no status", off: "not running", offline: "daemon offline", error: "could not start" };
 
 /** Sets it. A bot that does things without asking needs a folder that is not its own notes, so that is asked for first. */
 export function setAutonomy(host, bot, value, cx) {
@@ -140,7 +141,9 @@ class Beside {
   /** What was changed about it is told to its program only when that starts. */
   stale(t, bot) {
     const { div, h_flex } = this.ui, { host } = this, restarting = host.doing.has(`start:${bot.id}`);
-    if (!host.terminal(bot.id) || !host.store.changed.has(bot.id)) return [];
+    // A session that is open has what the bot was before, as a terminal does.
+    const runs = host.terminal(bot.id) || (structured(bot) && ["idle", "working", "blocked"].includes(bot.session?.status));
+    if (!runs || !host.store.changed.has(bot.id)) return [];
     return [h_flex().flex_none().gap(8).items_center().py(10).px(12).rounded(13).bg(t.raised)
       .child(div().flex_1().min_w(0).text_size(12).text_color(t.muted).child("What you changed counts from its next start on."))
       .child(host.button(t, "bots-about-restart", restarting ? "Starting…" : "Restart", (_e, cx) => this.restart(cx), { off: restarting }))];
@@ -198,10 +201,15 @@ export class AboutPage extends Beside {
       }, { color, off: host.doing.has(`routine:${one.id}`) })],
     });
     const peeking = app.shared("bots.peek") === bot.id, small = (id, icon, name, onClick, options) => round(this.ui, t, id, icon, name, (e, cx) => { cx.stop_propagation(); onClick(e, cx); }, { size: 28, bare: true, ...options });
-    const runs = entry(this.ui, t, "bots-about-terminal", terminal ? {
+    const bad = word === "blocked" || word === "error", stops = word === "working" ? [small("bots-stop", "mods/bots/stop.svg", "Stop all it is at", (_e, cx) => host.stop(bot, null, cx), { glyph: 11 })] : [];
+    // Without a terminal there is nothing to look at or to start: the daemon talks to its program, and says here what that is at.
+    const runs = structured(bot) ? entry(this.ui, t, "bots-about-session", {
+      icon: I("terminal"), title: "Runs without a terminal", note: word === "error" ? bot.session?.error || WORDS[word] : word === "offline" ? "The daemon does not run" : WORDS[word], noteColor: bad ? t.blocked : t.muted,
+      tip: word === "error" ? bot.session?.error : "Its answers, and what it asks before it uses a tool, come to its chat", end: stops,
+    }) : entry(this.ui, t, "bots-about-terminal", terminal ? {
       icon: I("terminal"), title: "Its terminal", note: WORDS[word], noteColor: word === "blocked" ? t.blocked : t.muted, tip: "Look at it in herdr", onClick: () => host.watch(bot.id),
       end: [small("bots-peek", I("monitor"), peeking ? "Hide its screen" : "Show its screen below the chat", () => app.setShared("bots.peek", peeking ? null : bot.id), { on: peeking }),
-        ...(word === "working" ? [small("bots-stop", "mods/bots/stop.svg", "End its turn", (_e, cx) => host.stop(bot, null, cx), { glyph: 11 })] : []), chevron(this.ui, t)],
+        ...stops, chevron(this.ui, t)],
     } : {
       icon: I("terminal"), title: "Not running", note: word === "offline" ? "The daemon does not run" : "It starts with the next message",
       end: [host.button(t, "bots-start", starting ? "Starting…" : "Start", (_e, cx) => host.startBot(bot.id, cx), { off: starting })],
@@ -258,6 +266,11 @@ export class SetupPage extends Beside {
     });
   }
 
+  /** Whether its program runs in a terminal or without one. It counts from the next start of its program on. */
+  drive(cx, bot, driver) {
+    if (bot.driver !== driver) this.update(cx, ["--driver", driver], true);
+  }
+
   // Drawing
 
   /** A line of what can be changed: its name on the left, what it is on the right. */
@@ -286,6 +299,19 @@ export class SetupPage extends Beside {
       tip: bot.working_directory ? `${tilde(bot.working_directory, user)}: choose where it works` : "Choose where it works", onClick: (_e, cx) => setFolder(host, bot, cx),
     });
     const coding = codingLines(host, this.ui, t, "about", (name, value) => this.line(t, name, value).when(name === "Projects", (row) => row.items_start().py(10)));
+    // How its program is run. Only one that speaks a protocol can do without a terminal; a command of the person's own is started as it is.
+    const known = host.harnesses.find((one) => one.id === bot.harness), apart = structured(bot), tried = !known || known.verified === "live";
+    const ways = apart || (known?.structured && !bot.command) ? [
+      { key: "structured", label: "Without a terminal", note: tried ? "Its answers and what it asks come to its chat" : "Its answers and what it asks come to its chat. Not tried with a real account yet", on: apart, pick: (cx) => this.drive(cx, bot, bot.driver === "acp" ? "acp" : "structured") },
+      { key: "terminal", label: "In a terminal", note: "You see all it does there, and answer it there", on: bot.driver === "terminal", pick: (cx) => this.drive(cx, bot, "terminal") },
+    ] : [];
+    const way = apart ? "Without a terminal" : bot.driver === "terminal" || !ways.length ? "In a terminal" : "Chosen at its next start";
+    const driver = ways.length ? dropdown(this.ui, t, host.menus, "bots-setup-driver", pill(this.ui, t, "bots-setup-driver", { icon: I("terminal"), label: way, more: true, tip: "How its program is run", onClick: (_e, cx) => flip(host.menus, "bots-setup-driver", cx) }), ways, { width: 290 })
+      : div().text_size(13).text_color(t.foreground).child(way);
+    // For a program in a terminal that has no tools of the daemon by itself. Only the person turns it on: an answer may also be what its screen showed.
+    const own = !apart && (Boolean(bot.reply_tools) || Boolean(bot.command) || !(["claude", "codex"].includes(bot.harness) || known?.terminal?.mcp_config_option));
+    const tools = h_flex().flex_1().min_w(0).gap(9).items_center().child(div().flex_1().min_w(0).text_size(12).line_height("17px").text_color(t.dim).child("Runs the tools it names in its answers, for a program that has none"))
+      .child(toggle(this.ui, t, "bots-setup-reply-tools", Boolean(bot.reply_tools), "Tools from its answers", (_e, cx) => this.update(cx, [bot.reply_tools ? "--no-reply-tools" : "--reply-tools"]), { color, off: host.doing.has(`bot:${bot.id}`) }));
     return this.frame(`bots-setup-${bot.id}`)
       .child(this.section(t, "Who it is", [], plate(this.ui, t)
         .child(this.line(t, "Name", this.text(t, "name", bot.name)))
@@ -297,7 +323,9 @@ export class SetupPage extends Beside {
         .child(this.line(t, "Asks", autonomy(host, this.ui, t, bot, "about")))
         .child(this.line(t, "Folder", folder))
         .child(this.line(t, "Runs", h_flex().min_w(0).flex_1().gap(10).items_center().child(div().flex_none().text_size(13).text_color(t.foreground).child(bot.command ? "its own command" : bot.harness))
-          .when(!bot.command, (el) => el.child(this.text(t, "model", bot.model || "default model", !bot.model))))), ...this.stale(t, bot)))
+          .when(!bot.command, (el) => el.child(this.text(t, "model", bot.model || "default model", !bot.model)))))
+        .child(this.line(t, "Runs in", driver))
+        .when(own, (el) => el.child(this.line(t, "Tools", tools))), ...this.stale(t, bot)))
       .when(coding.length > 0, (el) => el.child(this.section(t, "Coding work, for all bots", [], plate(this.ui, t).children(coding))))
       .child(h_flex().id("bots-setup-notes").flex_none().px(11).gap(7).items_center().tooltip(bot.directory).child(svg(I("file-text")).size(12).flex_none().text_color(t.dim))
         .child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(`@${bot.id} · notes in ${brief(bot.directory, user, 24)}`)));
