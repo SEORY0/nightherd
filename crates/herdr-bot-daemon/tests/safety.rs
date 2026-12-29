@@ -384,6 +384,89 @@ fn a_secret_is_held_back_from_a_message_and_masked_in_the_chat() {
     assert_eq!(own["messages"][0]["text"], format!("@a {text}"));
 }
 
+/// `nightherd-botd vault set <name>` as a process of its own, with the value
+/// on its standard input: nothing of it passes through this process.
+fn stored_by_the_command_line(home: &std::path::Path, name: &str, value: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nightherd-botd"));
+    command
+        .env("HERDR_BOT_HOME", home)
+        .env("HERDR_BOT_HC", home.join("no-hc-here"))
+        // Never the keychain of whoever runs the tests.
+        .env("NIGHTHERD_VAULT_BACKEND", "file")
+        .env("NIGHTHERD_REVIEWER", "off")
+        .current_dir(home);
+    for said in ["HC_TERMINAL_ID", "HERDR_BOT_SESSION", "HERDR_BOT_ENDPOINT"] {
+        command.env_remove(said);
+    }
+    let mut child = command
+        .args(["vault", "set", name])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(format!("{value}\n").as_bytes()).unwrap();
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn what_the_command_line_stored_is_hidden_by_the_daemon() {
+    let mut rig = Rig::new();
+    rig.bot("a", json!({}));
+    let shown = |rig: &Rig, text: String| {
+        rig.ok("bot.reply", json!({"bot": "a", "text": text}));
+        rig.ok("timeline.list", json!({"conv": "bot:a"}))["entries"].to_string()
+    };
+    // Values of this test alone, which nothing in this process puts into a
+    // vault: only reading the vault tells the daemon what to hide.
+    let (wifi, slack, later) = (
+        "purple-monkey-dishwasher-41",
+        // Not the look of a token, which the guard would mask by itself.
+        "made-up-for-the-connection-41",
+        "seven-green-bottles-on-a-wall",
+    );
+
+    // The daemon is not running, the command line stores, the daemon starts.
+    rig.service = None;
+    let home = rig.home().root().to_path_buf();
+    stored_by_the_command_line(&home, "wifi.password", wifi);
+    // As `channel connect` names the tokens of a connection.
+    stored_by_the_command_line(&home, "channel.work.bot", slack);
+    rig.restart();
+    let chat = shown(&rig, format!("The wifi is {wifi} and Slack is {slack}"));
+    assert!(
+        chat.contains("The wifi is [secret] and Slack is [secret]"),
+        "{chat}"
+    );
+    assert!(!chat.contains(wifi) && !chat.contains(slack), "{chat}");
+
+    // While the daemon runs: another process stores, and tells it the name.
+    // That process writes the vault of another home here, which is then put
+    // in place of this one, since the home is held by the daemon of this test.
+    let other = tempfile::tempdir().unwrap();
+    stored_by_the_command_line(other.path(), "door.code", later);
+    for file in ["secrets.enc", "key"] {
+        let from = other.path().join(".state/vault").join(file);
+        std::fs::copy(from, rig.home().state_dir().join("vault").join(file)).unwrap();
+    }
+    assert_eq!(
+        rig.ok("vault.note", json!({"name": "door.code"}))["name"],
+        "door.code"
+    );
+    let chat = shown(&rig, format!("The door opens with {later}"));
+    assert!(chat.contains("The door opens with [secret]"), "{chat}");
+    assert!(!chat.contains(later), "{chat}");
+
+    // A home without a vault gets none from being opened.
+    let bare = Rig::new();
+    assert!(!bare.home().state_dir().join("vault").exists());
+}
+
 #[test]
 fn a_bot_prepares_drafts_and_only_the_person_settles_them() {
     let mut rig = Rig::new();

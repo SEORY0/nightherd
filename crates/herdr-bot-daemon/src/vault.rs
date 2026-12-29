@@ -239,6 +239,58 @@ impl Vault {
         Ok(value)
     }
 
+    /// Takes every secret that is there into what this process hides and
+    /// keeps out of a bot's environment (see `hide` and `scrub`): another
+    /// process, such as the command line, may have put them there. A home
+    /// without a vault is left as it is: nothing is made, and the system is
+    /// not asked. The system is asked only with `system`, which the daemon
+    /// that serves says: a command that stands in for it ends at once, and
+    /// would ask the keychain each time it is run. The file is read either
+    /// way. Stops asking the system at the first secret it does not give,
+    /// since a store that is locked or gone would be waited for at each one.
+    /// Fails with the first error. No error has a value in it.
+    pub fn learn(&self, system: bool) -> io::Result<()> {
+        let mut failed = None;
+        // The file, whatever was chosen: reading it asks nothing of the system.
+        if self.dir.join("secrets.enc").exists() {
+            match self.sealed() {
+                Ok(all) => all.values().for_each(|value| known(value)),
+                Err(e) => failed = Some(e),
+            }
+        }
+        // What the system keeps, if it is already said where that is.
+        if system
+            && self.dir.join("names.json").exists()
+            && self.settled()
+            && self.backend()? != Backend::File
+        {
+            for name in self.index()? {
+                match os::get(&self.service, &name) {
+                    Ok(Some(value)) => known(&value),
+                    Ok(None) => {}
+                    Err(e) => {
+                        failed.get_or_insert(io::Error::new(e.kind(), format!("{name}: {e}")));
+                        break;
+                    }
+                }
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Whether `backend` answers without asking the system or writing the choice.
+    fn settled(&self) -> bool {
+        let said = |word: String| !word.is_empty();
+        match self.choice {
+            Choice::Only(_) => true,
+            Choice::Auto => {
+                std::env::var(BACKEND_VARIABLE).is_ok_and(said)
+                    || fs::read_to_string(self.dir.join("backend"))
+                        .is_ok_and(|word| Backend::parse(&word).is_some())
+            }
+        }
+    }
+
     /// `false` when there was none.
     pub fn delete(&self, name: &str) -> io::Result<bool> {
         validate_name(name)?;

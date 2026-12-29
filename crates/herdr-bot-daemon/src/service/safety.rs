@@ -58,6 +58,7 @@ impl Service {
             );
         }
         self.sweep_handoffs();
+        self.learn_secrets();
         // Looked at first, so that a home without such files never asks for a vault.
         if !self.home.state_dir().join("secrets").is_dir() {
             return;
@@ -74,6 +75,18 @@ impl Service {
                 ),
                 "set",
             );
+        }
+    }
+
+    /// Secrets that another process put into the vault, such as `vault set`
+    /// and `channel connect` of the command line, are hidden in chats and kept
+    /// out of a bot's environment only once this process has read them.
+    /// A home without a vault is not asked for one. Only the daemon that
+    /// serves reads what the system keeps: a command that stands in for it
+    /// (no sessions) ends with its answer, and reads the file at most.
+    fn learn_secrets(&self) {
+        if let Err(e) = self.vault.learn(self.options.sessions) {
+            eprintln!("nightherd-botd: cannot read the vault to hide its secrets: {e}");
         }
     }
 
@@ -121,6 +134,14 @@ impl Service {
                 "not_found",
                 format!("no secret {name:?} in the vault"),
             ));
+        }
+        // Read here, so that this process hides it from now on: it was
+        // stored by the command line, which is another process. Not by a
+        // command that stands in for the daemon: it ends with this answer.
+        if self.options.sessions
+            && let Err(e) = self.vault.get(&name)
+        {
+            eprintln!("nightherd-botd: cannot read the secret {name:?} to hide it: {e}");
         }
         self.audited(audit::PERSON, None, "secret", name.clone(), "set");
         Ok(json!({ "name": name, "backend": self.vault.backend()?.word() }))
