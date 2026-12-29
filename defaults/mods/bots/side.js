@@ -6,7 +6,7 @@ import { WORDS } from "./about.js";
 import { away, briefly, worker } from "./coding.js";
 import { avatar, herd, lit, round } from "./look.js";
 import { oneLine } from "./routines.js";
-import { structured, unread } from "./transcript.js";
+import { structured } from "./transcript.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
 /** Narrower than this the sidebar is a rail of pictures. */
@@ -79,7 +79,7 @@ export class SideList {
   }
 
   fresh({ kind, one }) {
-    return this.on({ kind, one }) ? 0 : unread(one.message_count, this.host.seen()?.[`${kind}:${one.id}`]);
+    return this.on({ kind, one }) ? 0 : this.host.fresh(`${kind}:${one.id}`, one);
   }
 
   face(t, { kind, one }, size, on) {
@@ -105,7 +105,7 @@ export class SideList {
       .child(this.face(t, row, 54, on))
       .child(h_flex().mt(9).max_w_full().gap(5).items_center().child(div().id("bots-side-main").flex_none().tooltip("Your main bot").child(svg("mods/bots/main-bot.svg").size(11).text_color(t.ansi3)))
         .child(div().min_w(0).truncate().text_size(13).font_medium().text_color(t.foreground).child(one.name))
-        .when(fresh > 0, (el) => el.child(host.count(t, fresh))))
+        .when(fresh > 0, (el) => el.child(host.news(t, fresh))))
       .child(div().max_w_full().truncate().text_size(12).text_color(color).child(text));
   }
 
@@ -141,7 +141,7 @@ export class SideList {
         .child(div().truncate().text_size(13).text_color(t.foreground).when(fresh > 0, (el) => el.font_semibold()).child(one.name))
         .child(div().truncate().text_size(12).text_color(color).child(text)))
       .when(review > 0, (el) => el.child(div().flex_none().size(7).rounded(4).bg(t.accent).tooltip(`${review} to review`)))
-      .when(fresh > 0, (el) => el.child(host.count(t, fresh)));
+      .when(fresh > 0, (el) => el.child(host.news(t, fresh)));
   }
 
   none(t) {

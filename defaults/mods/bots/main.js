@@ -35,6 +35,7 @@ import { RoutinesPage, notification } from "./routines.js";
 import { SideFoot, SideList, SideTop } from "./side.js";
 import { everyone, lookout } from "./store.js";
 import { SubagentsPage, taskColor, TASK_WORDS } from "./subagents.js";
+import { apply, earlier, opened, shown } from "./timeline.js";
 import { complete, items, runsApart, segments, sessionWord, squeeze, stopSaid, structured, unread } from "./transcript.js";
 import { Crew, WorkHead, WorkOver } from "./work.js";
 
@@ -63,8 +64,10 @@ const silent = new Map();
 const SILENT = 45000;
 /** A stop returns once the work has stopped, which a program that does not listen takes a while to. */
 const STOPS = 120000;
-/** A message this short may be a word to stop, which the daemon answers only after the stop. */
-const BRIEF = 40;
+/** A message to a bot at work is answered once the work took it in, or was stopped for it; a word to stop, once all has stopped. */
+const SENDS = 190000;
+/** So many entries of a timeline the daemon gives at once. */
+const MOST = 1000;
 /** The programs a bot ran on before the daemon had a list of them. */
 const FIRST = [{ id: "claude", name: "Claude Code" }, { id: "codex", name: "Codex" }];
 
@@ -106,6 +109,8 @@ export default class Bots extends View {
     this.selected = p.bot ? { kind: "bot", id: p.bot } : p.room ? { kind: "room", id: p.room } : null;
     this.form = null; // "bot" | "room"
     this.log = null; // { items, room, more } of the selected one
+    this.line = null; // a bot's conversation as the daemon's timeline has it, followed by its events
+    this.held = null; // the events that came while it was read
     this.logError = null;
     this.limit = PAGE;
     this.notice = null; // { text, bad }
@@ -173,10 +178,19 @@ export default class Bots extends View {
       }
       // Another copy looked.
       if (this.store.version !== this.taken) { this.take(); cx.notify(); }
+      this.follow(cx);
       if (++ticks % 3 === 0) this.tick(cx, this.store.due());
     });
     // A sidebar may be hidden, and each view is behind the other one at times.
     if (listens) cx.spawn(async (cx) => { for (;;) this.command(await nextCommand(), cx); });
+    // What happens in the open chat, as it happens.
+    if (this.talk && this.part !== "panel") cx.spawn(async (cx) => {
+      for (let n = this.store.follow.n; ;) {
+        const round = await this.store.follow.next(n);
+        n = round.n;
+        this.hear(round, cx);
+      }
+    });
   }
 
   // The parts of the default layout
@@ -381,7 +395,8 @@ export default class Bots extends View {
         if (this.face) return void await this.face.load?.();
         if (this.part && !this.onTop()) return;
         if (this.part !== "panel") await this.converse();
-        if (this.seen()) this.noteSeen();
+        if (this.store.marks) await this.markSeen();
+        else if (this.seen()) this.noteSeen();
         // Not under the person's hands. Another copy may have been the one that looked.
         if (this.page && !this.page.editing && (all || Date.now() - this.read > 8000)) {
           this.read = Date.now();
@@ -404,6 +419,7 @@ export default class Bots extends View {
   async look() {
     await this.store.look(this.botd, knownAgents);
     this.take();
+    await this.moveSeen();
     // The daemon tells the first window that asks, and the system when none does.
     if (this.daemon.state === "online") for (const notice of (await this.botd(["routine", "notices"]).catch(() => ({}))).notices ?? []) if (!notice.choice || !this.faces(notice.bot)) notify(notification(notice));
   }
@@ -441,9 +457,16 @@ export default class Bots extends View {
     if (!at || at.kind === "channels" || this.daemon.state === "missing") return;
     const mine = ++this.asked, key = keyOf(at), told = (this.outbox.get(key) ?? []).filter((one) => one.told);
     const limit = String(this.limit);
-    let log = null, error = null;
+    let log = null, error = null, line = null;
     try {
-      if (at.kind === "bot") {
+      if (at.kind === "bot" && this.timely()) {
+        // What happens in it comes by itself. It is read again when that stopped, when more of it is asked for, and for what was sent and is not in it yet.
+        const keys = new Set(this.line?.entries.map((one) => one.body?.client_id));
+        if (this.line?.conv === key && this.line.limit === this.limit && this.store.follow.live() && told.every((one) => keys.has(one.id))) line = this.line;
+        else line = await this.readLine(key);
+      }
+      if (line) log = {};
+      else if (at.kind === "bot") {
         const { entries = [] } = await this.botd(["history", at.id, "--limit", limit]);
         log = { items: items(entries), more: entries.length >= this.limit };
       } else {
@@ -456,13 +479,148 @@ export default class Bots extends View {
     // Another one was chosen, or asked for again, meanwhile.
     if (mine !== this.asked) return;
     this.logError = error;
+    // What happened while it was read. Taken here, in one go with the line itself, so that no event falls between the two.
+    const held = this.held ?? [];
+    this.held = null;
+    if (line) {
+      for (const event of held) apply(line, event);
+      log = { items: shown(line, at.id), more: line.more };
+    }
     if (log) {
       this.log = log;
+      this.line = line;
       // What had arrived when this look began is in it.
       if (told.length) this.outbox.set(key, this.outbox.get(key).filter((one) => !told.includes(one)));
       follow(this.scroll, log.items.length + this.leaving().length);
     }
     await this.peek(at, mine);
+    if (mine !== this.asked) return;
+    // A chat that was just opened is seen, as one that is drawn is.
+    const shows = this.drawn || this.arriving;
+    this.arriving = false;
+    if (!this.page && !(this.part && !this.onTop())) await this.markSeen(shows);
+  }
+
+  // The open chat as it happens
+
+  /** Whether a bot's chat is drawn from the daemon's timeline: not without a daemon, and not with one from before there were timelines. */
+  timely() { return this.daemon.state === "online" && this.store.follow.state !== "old"; }
+
+  /** Reads the open bot's timeline, and keeps the events that come meanwhile; null from a daemon that has none, and when it cannot be read. */
+  async readLine(conv) {
+    const ask = (most, before) => this.botd(["timeline", conv, "--limit", String(Math.min(most, MOST)), ...(before ? ["--before", String(before)] : [])]);
+    let line = null;
+    this.held = [];
+    try {
+      line = opened(await ask(this.limit));
+      // More than the daemon gives at once is asked for page by page.
+      while (line.more && line.entries.length && line.entries.length < this.limit) earlier(line, await ask(this.limit - line.entries.length, line.entries[0].seq));
+      line.limit = this.limit;
+    } catch (e) {
+      if (["unknown_op", "usage"].includes(e.code)) this.store.follow.state = "old";
+      line = null;
+    }
+    return line;
+  }
+
+  /** Follows the events while a chat shows: one loop for all copies, begun by whoever sees that there is none. */
+  follow(cx) {
+    const at = this.selected, { follow: loop } = this.store;
+    if (!this.talk || this.part === "panel" || !at || at.kind === "channels" || this.page || this.daemon.state !== "online" || (this.part && !this.onTop())) return;
+    loop.wanted = Date.now();
+    if (loop.idle()) cx.spawn((cx) => loop.run(this.botd, (ms) => new Promise((done) => cx.timer.after(ms, done))));
+  }
+
+  /** A round of events. Those of the open chat change it at once. */
+  hear({ reset, events }, cx) {
+    const at = this.selected;
+    if (!at || at.kind === "channels") return;
+    const key = keyOf(at), again = () => cx.spawn(async (cx) => { await this.converse(); cx.notify(); });
+    if (reset) {
+      // What came before cannot be continued from.
+      if (this.line) this.line.limit = null;
+      return void again();
+    }
+    // A room is read as before, as soon as something is said in it.
+    if (at.kind === "room") return void (events.some((one) => one.conv === key && one.type === "entry") && again());
+    if (this.held) return void this.held.push(...events);
+    const line = this.line;
+    if (!line || line.conv !== key) return;
+    let changed = false;
+    for (const event of events) {
+      if (!apply(line, event)) continue;
+      changed = true;
+      // A stop that was begun elsewhere: by a message, in another window, or by the bot itself.
+      if (event.type === "stopped" && !this.doing.has(`stop:${at.id}`) && !this.doing.has(`send:${key}`)) this.stopped(event.report, cx);
+      // The lists say what a bot is at, and what waits for the person.
+      if (["turn_started", "turn_ended", "stopped"].includes(event.type) || ["approval", "choice"].includes(event.entry?.kind ?? line.ids.get(event.id)?.kind)) this.store.at = 0;
+    }
+    if (!changed) return;
+    this.log = { items: shown(line, at.id), more: line.more };
+    follow(this.scroll, this.log.items.length + this.leaving().length);
+    if (this.drawn) cx.spawn(() => this.markSeen());
+    cx.notify();
+  }
+
+  /** What the events say the open chat's bot is at right now; null for another bot, and while none come. */
+  live(bot) {
+    return this.line?.conv === `bot:${bot}` && this.store.follow.live() ? this.line.live : null;
+  }
+
+  /** Has the bot go on with a turn that failed or was cut off. */
+  goOn(bot, cx) {
+    this.follow(cx);
+    this.act(cx, `continue:${bot}`, async () => {
+      await this.botd(["bot", "continue", bot], { timeout: SENDS });
+      if (this.shows(`bot:${bot}`)) await this.converse();
+    });
+  }
+
+  // What was seen
+
+  /** Whether something in a conversation is new to the person: how many, or 1 where the daemon keeps the marks. */
+  fresh(key, one) {
+    const unseen = this.store.unseen(key);
+    return unseen === null ? unread(one?.message_count, this.seen()?.[key]) : Number(unseen);
+  }
+
+  /** Where something is new: how many, as far as that is known. */
+  news(t, n) {
+    return this.store.marks ? div().flex_none().size(8).rounded(4).bg(t.accent) : this.count(t, n);
+  }
+
+  /** Tells the daemon that the open conversation was seen to its end, for every window. */
+  async markSeen(shows = this.drawn) {
+    const at = this.selected, key = at && at.kind !== "channels" ? keyOf(at) : null, { marks } = this.store;
+    if (!marks || !key || !shows || this.seeing) return;
+    const line = this.line?.conv === key ? this.line : null;
+    if (!(Math.max(marks.last[key] ?? 0, line?.last ?? 0) > Math.max(marks.seen[key] ?? 0, line?.seen ?? 0))) return;
+    this.seeing = true;
+    try {
+      const { seen = {}, last = {} } = await this.botd(["timeline", "seen", key]);
+      Object.assign(this.store, { marks: { seen, last }, version: this.store.version + 1 });
+      if (line) line.seen = Math.max(line.seen, seen[key] ?? 0);
+    } catch {} finally {
+      this.seeing = false;
+    }
+  }
+
+  /**
+   * Once: what the windows kept as seen, each for itself, goes to the daemon. A conversation with
+   * nothing new there is seen to its end; before any window ever looked, all of them are.
+   */
+  async moveSeen() {
+    const { marks } = this.store, old = this.seen();
+    if (!marks || shared("bots.seenMoved") || !this.known()) return;
+    setShared("bots.seenMoved", true);
+    if (!old && Object.keys(marks.seen).length) return;
+    for (const [kind, list] of [["bot", this.bots], ["room", this.rooms]]) {
+      for (const one of list) {
+        const key = `${kind}:${one.id}`;
+        if (this.store.unseen(key) && !(old && unread(one.message_count, old[key]))) await this.botd(["timeline", "seen", key]).catch(() => null);
+      }
+    }
+    this.store.at = 0;
   }
 
   /** Reads the bot's screen. Not its history: for that hc scrolls the agent's own screen, for seconds. */
@@ -491,6 +649,8 @@ export default class Bots extends View {
 
   /** Keeps the counts of what is there: all of it the first time, then what is shown. */
   noteSeen({ shows = this.drawn, looked = false } = {}) {
+    // The daemon keeps them for every window where it can.
+    if (this.store.marks) return;
     const seen = this.seen(), next = looked ? {} : { ...seen };
     for (const [kind, list] of [["bot", this.bots], ["room", this.rooms]]) {
       for (const { id, message_count = 0 } of list) {
@@ -520,7 +680,9 @@ export default class Bots extends View {
     // Without a terminal the daemon says what its session is at. It lives in the daemon, and one that is closed opens with the next message.
     if (structured(one)) {
       silent.delete(bot);
-      return this.daemon.state === "offline" ? "offline" : sessionWord(one.session);
+      // In its open chat the events say it before the next look does.
+      const live = this.live(bot), word = sessionWord(live?.status ?? one.session);
+      return this.daemon.state === "offline" ? "offline" : live?.turn && word === "idle" ? "working" : word;
     }
     const t = this.terminal(bot);
     // agents() knows that a finished one was looked at.
@@ -528,12 +690,12 @@ export default class Bots extends View {
     // Of a program that reports nothing the daemon follows the turn itself, or takes a still screen for its end.
     const seen = one?.terminal, follows = t && (!(told in WORDS) || told === "unknown") && seen?.address === t.address && seen.status !== "unknown" && seen.status in WORDS;
     const word = follows ? seen.status : told;
-    const { queue, command, message_count } = one ?? {};
+    const { queue, command } = one ?? {};
     const mute = t && !(word in WORDS) && word !== "error" && !command && (queue?.queued ?? 0) + (queue?.delivering ?? 0) > 0;
     if (!mute) silent.delete(bot);
     if (!t) return this.daemon.state === "offline" ? "offline" : "off";
     // What it did was read here, so its terminal needs no look.
-    if (word === "done" && !unread(message_count, this.seen()?.[`bot:${bot}`])) return "idle";
+    if (word === "done" && !this.fresh(`bot:${bot}`, one)) return "idle";
     if (!mute) return word === "error" ? "blocked" : word in WORDS ? word : "unknown";
     // It starts, or its program asks something first, such as whether to trust the folder.
     if (!silent.has(bot)) silent.set(bot, Date.now());
@@ -649,6 +811,8 @@ export default class Bots extends View {
     this.form = null;
     this.asked++;
     this.log = null;
+    this.line = this.held = null;
+    this.arriving = Boolean(at);
     this.logError = null;
     this.screen = null;
     this.peeking = false;
@@ -677,6 +841,7 @@ export default class Bots extends View {
     this.composer.focus();
     cx.notify();
     cx.spawn(async (cx) => { await this.converse(); cx.notify(); });
+    this.follow(cx);
   }
 
   send(cx) {
@@ -697,12 +862,13 @@ export default class Bots extends View {
     this.outbox.set(key, out);
     this.lost.delete(key);
     cx.notify();
+    this.follow(cx);
     this.act(cx, `send:${key}`, async (cx) => {
       for (let one; (one = this.outbox.get(key).find((each) => !each.told));) {
         try {
           // A lone "-" would mean standard input.
           const answer = await this.botd([...(at.kind === "bot" ? ["send"] : ["room", "send"]), at.id, "--client-id", one.id, "--", one.text === "-" ? "- " : one.text],
-            { timeout: at.kind === "bot" && one.text.trim().length <= BRIEF ? STOPS : undefined });
+            { timeout: at.kind === "bot" ? SENDS : undefined });
           // It was a word to stop: the bot never got it, and the daemon stopped all that the bot was at.
           if (answer.stopped) {
             this.stopped(answer.stopped, cx);
@@ -820,6 +986,11 @@ export default class Bots extends View {
       await this.overview();
       if (this.shows(`bot:${bot.id}`)) await this.converse();
     });
+  }
+
+  /** Whether all that a bot is at is being stopped: from here, or as its chat's events say, from anywhere. */
+  stopping(bot) {
+    return this.doing.has(`stop:${bot}`) || Boolean(this.live(bot)?.stopping);
   }
 
   /** Says how a stop went. That it stopped is said only when the daemon confirms it; what it does not confirm stays there to read. */
@@ -1004,14 +1175,14 @@ export default class Bots extends View {
 
   row(t, at, name, extra, right) {
     const on = this.selected && keyOf(this.selected) === keyOf(at);
-    const fresh = on ? 0 : unread(this.item(at)?.message_count, this.seen()?.[keyOf(at)]);
+    const fresh = on ? 0 : this.fresh(keyOf(at), this.item(at));
     return h_flex().id(`bots-${keyOf(at)}`).flex_none().mx(6).px(8).py(6).gap(9).items_center().rounded(10).cursor_pointer()
       .when(on, (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.show(at, cx))
       .child(extra)
       .child(v_flex().flex_1().min_w(0).gap(2)
         .child(div().truncate().text_size(13).text_color(t.foreground).when(fresh > 0, (el) => el.font_semibold()).child(name))
         .child(right))
-      .when(fresh > 0, (el) => el.child(this.count(t, fresh)));
+      .when(fresh > 0, (el) => el.child(this.news(t, fresh)));
   }
 
   channelRow(t, connection) {
@@ -1122,7 +1293,8 @@ export default class Bots extends View {
   botHead(t, bot) {
     const word = this.status(bot.id), terminal = this.terminal(bot.id);
     const starting = this.doing.has(`start:${bot.id}`);
-    const stops = word === "working" ? [this.button(t, "bots-stop", this.doing.has(`stop:${bot.id}`) ? "Stopping…" : "Stop", (_e, cx) => this.stop(bot, null, cx))] : [];
+    const stopping = this.stopping(bot.id);
+    const stops = word === "working" || stopping ? [this.button(t, "bots-stop", stopping ? "Stopping…" : "Stop", (_e, cx) => this.stop(bot, null, cx), { off: stopping })] : [];
     // Without a terminal there is no screen to look at, and nothing to start: its session opens with the next message.
     const buttons = structured(bot) ? stops : terminal ? [
       ...stops,

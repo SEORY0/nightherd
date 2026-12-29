@@ -114,6 +114,9 @@ impl Request {
                 | "bot.stop"
                 | "bot.interrupt"
                 | "queue.flush"
+                // A message into work under way waits for the work to take it,
+                // or stops it first; a word to stop returns once all has stopped.
+                | "message.send"
                 | "room.member.stop"
                 | "core.status"
                 // Whose terminal asks.

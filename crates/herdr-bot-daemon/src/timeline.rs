@@ -603,6 +603,10 @@ fn records(
             if continues.is_some_and(|key| key.starts_with(CONTINUES)) {
                 body.insert("continues".into(), json!(true));
             }
+            // The key the person's window gave it: a chat knows by it what it sent itself.
+            if let (K::Message, Some(key)) = (message.kind, &message.client_id) {
+                body.insert("client_id".into(), json!(key));
+            }
             let kind = match message.kind {
                 K::Reflection | K::Tool => Kind::System,
                 _ => Kind::Text,
@@ -633,16 +637,21 @@ fn records(
             match message.kind {
                 K::Choice => {
                     let choice = message.choice.clone().unwrap_or_default();
+                    let mut body = json!({
+                        "question": message.text, "options": choice.options,
+                        "several": choice.several, "state": "open",
+                    });
+                    // Asked after something from outside: the person looks twice.
+                    if message.trail.is_some_and(|trail| trail.outside) {
+                        body["outside"] = json!(true);
+                    }
                     records.push(Record::New(NewEntry {
                         id: Some(message_entry(&message.message_id)),
                         author: own,
                         kind: Kind::Choice,
                         turn: None,
                         reply_to: None,
-                        body: json!({
-                            "question": message.text, "options": choice.options,
-                            "several": choice.several, "state": "open",
-                        }),
+                        body,
                     }));
                 }
                 K::Notice => records.push(Record::New(NewEntry {
