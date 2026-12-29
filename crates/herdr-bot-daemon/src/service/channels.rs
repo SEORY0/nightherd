@@ -19,6 +19,7 @@ use std::thread;
 use std::time::Duration;
 
 use super::{Flushing, Params, Reply, Service, ServiceError, USER, to_json};
+use crate::audit;
 use crate::channels::secrets::Secrets;
 use crate::channels::store::{Connection, Link, NewOutgoing, OutState, Outgoing, Reader, Received, unlinked};
 use crate::channels::{Adapter, ChannelError, Incoming, Messenger, Place, Sink};
@@ -91,7 +92,8 @@ impl Service {
         self.person_only(&params)?;
         let id = params.text("id")?;
         let messenger: Messenger = params.text("messenger")?.parse()?;
-        Secrets::load(&self.home, &id, messenger)?;
+        let secrets = Secrets::load(&self.vault, &id, messenger)?;
+        self.audited(audit::PERSON, None, "secret", format!("{} for the connection {id}", secrets.names(&id).join(", ")), "set");
         let mut store = self.store();
         let at = time::rfc3339(self.now());
         let new = Connection { id: id.clone(), messenger, enabled: true, links: Vec::new(), created_at: at, updated_at: String::new() };
@@ -114,7 +116,8 @@ impl Service {
         self.store().channels.delete(&id)?;
         self.hang_up(&id);
         self.turned.0.lock().unwrap().remove(&id);
-        Secrets::forget(&self.home, &id)?;
+        Secrets::forget(&self.vault, &id)?;
+        self.audited(audit::PERSON, None, "secret", format!("channel.{id}.* of the connection {id}"), "deleted");
         Ok(json!({ "deleted": id }))
     }
 
@@ -208,19 +211,38 @@ impl Service {
     pub(super) fn channel_approve(&self, params: Params) -> Reply {
         params.only(&["id", "caller"])?;
         self.person_only(&params)?;
-        self.settle_out(&params.text("id")?, "sent", |out| {
-            out.state = OutState::Queued;
-            out.attempts = 0;
-            out.next_attempt_ms = None;
-            out.error = None;
-            out.told = false;
-        })
+        self.approve_out(&params.text("id")?)
     }
 
     pub(super) fn channel_reject(&self, params: Params) -> Reply {
         params.only(&["id", "caller"])?;
         self.person_only(&params)?;
-        self.settle_out(&params.text("id")?, "taken back", |out| out.state = OutState::Rejected)
+        self.reject_out(&params.text("id")?)
+    }
+
+    /// The person's word that it goes out, also as `draft.send`.
+    pub(super) fn approve_out(&self, id: &str) -> Reply {
+        let sent = self.settle_out(id, "sent", |out| {
+            out.state = OutState::Queued;
+            out.attempts = 0;
+            out.next_attempt_ms = None;
+            out.error = None;
+            out.told = false;
+        })?;
+        self.note_out(&sent["message"], "sending");
+        Ok(sent)
+    }
+
+    /// The person's word that it does not, also as `draft.discard`.
+    pub(super) fn reject_out(&self, id: &str) -> Reply {
+        let rejected = self.settle_out(id, "taken back", |out| out.state = OutState::Rejected)?;
+        self.note_out(&rejected["message"], "discarded");
+        Ok(rejected)
+    }
+
+    fn note_out(&self, out: &Value, outcome: &str) {
+        let word = |key: &str| out[key].as_str().unwrap_or_default();
+        self.audited(audit::PERSON, out["bot"].as_str(), "draft", format!("channel draft {} to {}", word("id"), word("link")), outcome);
     }
 
     fn settle_out(&self, id: &str, what: &str, change: impl FnOnce(&mut Outgoing)) -> Reply {
@@ -672,7 +694,12 @@ impl Service {
         // First, for `hang_up` to find: what is read below may be replaced meanwhile.
         let line = Line { stop: stop.clone(), adapter: None, state: "connecting", error: None, since: time::rfc3339(self.now()), dialed_ms: self.now() };
         self.lines.0.lock().unwrap().insert(id.to_owned(), line);
-        let made = Secrets::load(&self.home, id, messenger).and_then(|secrets| (self.options.adapter)(messenger, secrets));
+        let made = Secrets::load(&self.vault, id, messenger).and_then(|secrets| {
+            let names = secrets.names(id).join(", ");
+            let adapter = (self.options.adapter)(messenger, secrets)?;
+            self.audited(audit::DAEMON, None, "secret", format!("{names} to connect {id}"), "used");
+            Ok(adapter)
+        });
         let (adapter, error) = match made {
             Ok(adapter) => (Some(adapter), None),
             // Until it is connected again, with tokens that work.

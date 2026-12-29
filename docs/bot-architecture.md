@@ -62,7 +62,9 @@ $HERDR_BOT_HOME/
     changes/<id>.jsonl  every change to a bot's persona, memory and skills (Phase 3)
     context/<id>.*      what a bot's terminal was told of them (Phase 3)
     ep/<key>.sock       the endpoint of one bot's session, while it runs (Phase 16)
-    refused.jsonl       what a bot asked for that is not a bot's (Phase 16)
+    audit.jsonl         what was decided, changed and refused (Phase 18); audit.1.jsonl is the part before
+    drafts.jsonl        what bots prepared for the person to send (Phase 18)
+    vault/              the secrets, encrypted, or only their names where the system keeps them (Phase 18)
     tasks/<id>.jsonl    the jobs a bot handed to subagents (Phase 4)
     timeline/bot-<id>.jsonl   what a chat shows of a bot's conversation (Phase 17)
     timeline/room-<id>.jsonl  the same for a room (Phase 17)
@@ -70,7 +72,6 @@ $HERDR_BOT_HOME/
     routines/<id>.jsonl what a bot does by itself, and its runs (Phase 5)
     channels/<id>.json  a connection to a messenger, with its links (Phase 6)
     channels/<id>.jsonl what came in and what goes out there (Phase 6)
-    secrets/<id>.json   its tokens, for your account only (Phase 6)
     harness/<id>.json   settings a claude bot is started with, to report its answers (Phase 2)
     settings.json       what is set for the daemon itself and for all bots (Phases 8 and 11)
     index.json          a summary of the bots, derived, for outside readers
@@ -552,6 +553,7 @@ The tools themselves are in `src/tools/catalog.rs` since Phase 16, where `nighth
 | `remember` | `memory.propose` with one line (Phase 3) |
 | `propose_routine`, `list_routines` | `routine.propose` and `routine.list` for this bot (Phase 5) |
 | `list_channels`, `post_to_channel` | `channel.links` and `channel.send` for this bot (Phase 6) |
+| `draft` | `draft.create` for this bot (Phase 18): `kind`, `target`, `title`, `body` |
 | `read_skill` | `skill.show` (Phase 3) |
 
 A harness asks before it uses a tool. Those that only look, or only suggest what the person then decides about, need no question, so that a bot does not stand still
@@ -756,9 +758,9 @@ Slack is reached by Socket Mode: the daemon connects to Slack, so your machine n
 A direct message to the app is a channel, too, whose id begins with `D`. Write one; it is turned away, and `channel list` and the mod show
 the ids to link.
 
-Tokens are in `.state/secrets/<connection>.json`, which only your account can read (0600 in a 0700 directory; on Windows the
-file's access list names only you). They are in no request, answer, log or error. Bots run as your account, though, so a
-bot that is allowed to read any file can read this one, as it can your SSH keys. To replace tokens, connect again; to revoke them, use Slack's page.
+Tokens are in the vault (Phase 18) under `channel.<connection>.app` and `channel.<connection>.bot`; token files of earlier versions
+(`.state/secrets/<connection>.json`) are moved there when the home is opened, and removed. They are in no request, answer, log or error, and
+not in the environment a bot is started with. To replace tokens, connect again; to revoke them, use Slack's page.
 
 ### In
 
@@ -1451,7 +1453,8 @@ The desktop app and the person's shell descend from no bot, so they are the pers
 A bot acts only as itself. From a bot or a subagent, `dm` and `room.send` with another `from`, `bot.reply`, `bot.prompt`, `choice.ask`, `memory.propose` and `skill.propose` for another
 `bot`, `task.report` for another job, and `message.send` (which is the person writing) are refused. The person may still act for any bot, as the app and the hooks do.
 
-Every refusal of these kinds is printed and added to `.state/refused.jsonl` (`at`, `who`, `op`, `why`), which begins anew beyond 256 KiB.
+Every refusal of these kinds is printed and added to the audit record (Phase 18) with the kind `refused`. Refusals that earlier versions
+kept in `.state/refused.jsonl` are taken into it when the home is opened.
 
 **What this does not hold back.** The daemon, the bots and the person's programs all run as one user of the system. A bot's program that cuts itself loose from what started it
 (a double fork, `setsid` with a parent that ends, a job handed to `systemd-run`, `at` or the like) is no longer below its session or terminal and passes for the person. So does one that
@@ -1489,8 +1492,8 @@ as instructions of the thread (in a terminal: told to read the file), an ACP age
 to a new terminal, as one line that names the file to read (`.state/context/<id>.md`). After a change it is said again in front of the next message, the same way. Nothing of it is
 typed, so it takes none of the room a message has.
 
-`prompts/base.md` is the design's text for this phase: it names only what there is. Attachments, cards, reactions, drafts, a vault, connected apps, shared memory and stopping everything
-are not in it yet.
+`prompts/base.md` is the design's text for this phase: it names only what there is. Attachments, cards, reactions, a vault, connected apps, shared memory and stopping everything
+are not in it yet. Drafts are in what every bot is told about its tools (Phase 18).
 
 ### Bots in a terminal
 
@@ -1968,6 +1971,162 @@ The `bots` mod draws a bot's chat from its timeline and follows it by the events
   refuses them.
 - A status is told when the daemon looks, which for a terminal is at a request, at an event of herdr-core, or at the daemon's tick.
 
+## Phase 18: safety, the daemon's first half
+
+What a bot may do by itself is only as good as what is kept from it and what is on record. This half has the parts
+that hold without a window: a record of what was decided, a vault for secrets, secrets kept out of chats, and drafts
+that only the person sends. Balanced autonomy, the automatic review with the person's rules, and the window for all
+of it follow in the same phase.
+
+### The audit record
+
+`.state/audit.jsonl` has one line for each thing that was decided, changed or refused:
+
+```json
+{"at":"2026-12-29T09:12:03.120Z","actor":"person","bot":"ada","kind":"approval","summary":"Bash: rm -r build","outcome":"allowed"}
+```
+
+- `actor`: `person`, `daemon`, `bot:<id>` or `task:<id>` (a subagent).
+- `bot`: the bot it is about, or null.
+- `summary`: one line of at most 400 characters. What looks like a secret is masked in it, as in a chat (below).
+
+| `kind` | `outcome` | When |
+| --- | --- | --- |
+| `approval` | `allowed`, `denied` | the person answered what a harness asked to be allowed, in a session or a terminal |
+| `permission` | `created`, `changed` | a bot was made, or its autonomy, driver, harness, command, working directory, memory updates, reply tools or packs changed; the summary has before and after |
+| `settings` | `changed` | `settings.update` |
+| `routine` | `created`, `proposed`, `deleted` | a routine was made, suggested by a bot, approved (`created`) or removed |
+| `secret` | `set`, `deleted`, `used` | by name only; `used` when a channel connects with its tokens |
+| `draft` | `edited`, `sending`, `marked_sent`, `discarded` | what the person did with a draft: changed it, sent a channel's, marked it as sent by themselves, or discarded it |
+| `refused` | `refused` | a bot or subagent asked for what is the person's: the summary is `<op>: <why>` |
+
+No value of a secret, no body of a draft and no text of a message is written there. Beyond 1 MiB the file becomes
+`audit.1.jsonl` (replacing the one before) and a new one begins, so at most about 2 MiB are kept.
+
+### The vault
+
+Secrets have names (`github.token`, `channel.work.bot`: letters, digits, `.`, `_`, `-`, beginning with a letter or digit, up to 128 bytes) and values of up to 64 KiB. Where
+they are kept is chosen once, the first time the vault is used, and remembered in `.state/vault/backend`:
+
+| Backend | Where | Chosen when |
+| --- | --- | --- |
+| `keychain` | the login keychain of macOS, through `security` | on macOS |
+| `credential_manager` | the Windows Credential Manager | on Windows |
+| `secret_service` | the Secret Service of the desktop, through `secret-tool` | on Linux, if `secret-tool` is installed and the service answers |
+| `file` | `.state/vault/secrets.enc` | otherwise, and with `NIGHTHERD_VAULT_BACKEND=file` |
+
+With a system's store, `.state/vault/names.json` has the names, and every value is one item of the service
+`nightherd-botd` there. The file is `{"v":1,"cipher":"chacha20-poly1305","nonce":"<hex>","data":"<hex>"}`: all secrets as one JSON object,
+encrypted and authenticated with the 32-byte key in `.state/vault/key`. Both are readable by your account only (0600 in a 0700
+directory), and a file that others can read is refused. The key lies beside the file: that protects a copy of the file alone
+(a backup, a sync) and shows tampering, not against a program that runs as you and reads both. No value is ever an argument of a command,
+of the daemon's or of the system's tools: they are passed on standard input.
+
+No operation gives a value back. `vault set` writes into the vault itself, after the daemon confirmed that the person runs it, and tells
+the daemon only the name.
+
+**What is kept from a bot.**
+
+- Its program is started without `HERDR_SLACK_APP_TOKEN` and `HERDR_SLACK_BOT_TOKEN`, and without any variable of the daemon's
+  whose value has a secret of the vault in it. Nothing of the vault is in its arguments.
+- For claude, in a session and in a terminal, the settings it is started with deny its tools for files (`Read`, `Edit`, which cover
+  searching and writing) under `.state/vault`, `.state/secrets`, `.state/ep`, `.state/channels`, `.state/sessions`, `.state/harness`,
+  `.state/messages`, `.state/rooms`, `.state/timeline`, `.state/changes`, `.state/tasks`, `.state/routines`, `.state/terminals`, the
+  files `audit.jsonl`, `audit.1.jsonl`, `drafts.jsonl`, `settings.json`, `work.jsonl`, `lock` there, and the daemon's own endpoint.
+  `.state/context`, `.state/library` and `.state/inbox` stay readable: a bot is told to read there. The same settings name the vault
+  under `sandbox.filesystem.denyRead`, which counts only if the person turned claude's sandbox on.
+- Codex in a session runs in its `workspace-write` sandbox once the bot's autonomy is above `ask`. That limits where it writes, not
+  what it reads.
+- Every operation of the vault, the audit record and settling drafts is refused to a bot and a subagent.
+
+**What this does not hold back.** Bots run as your account. A command that a bot is allowed to run (a shell, a script) reads what you can
+read: the vault's file and its key, or the system's store if that hands a value to any program of yours without asking. The rules above keep
+a bot from coming across a secret and from being talked into reading one with its file tools; they are no wall against a program that
+means to. That takes another user of the system or a sandbox around the bot, which is not in this phase. Working directories were not
+moved under `~/Nightherd/workspaces` either.
+
+### Secrets in chats
+
+The rules that find secrets in what goes out to a channel (Phase 6) now also mask them where a chat shows text: in every entry and
+update of a timeline, in the text of an answer while it is written, and in what a tool was called with and returned. A match becomes
+`[hidden: <rule>]` (`[hidden: github_token]`), and a value that is in the vault becomes `[secret]`.
+
+A message of the person's with a secret in it (`message.send`, and `room.send` from the person) is not sent. The error has the code
+`secret_found` and names the rule, never the value, so that a window can offer to put it into the vault instead. With `keep_secret: true`
+(`--keep-secret`) it is sent as it is: the bot reads all of it, and the chat shows it masked.
+
+### Drafts
+
+What would leave the machine in the person's name (a mail, a post, a message) a bot prepares and the person sends. A draft:
+
+```json
+{"id":"d-1a2c21aa676-7ae80dcb3b3681a5","bot":"ada","kind":"email","target":"mina@example.com","title":"Friday",
+ "body":"See you at ten.","state":"pending","warning":null,"outcome":null,"created":"…","updated":"…"}
+```
+
+- `kind` is a word of the bot's (`email`, `post`, `message`...). `channel` is kept for what waits in a channel's outbox.
+- `state`: `pending`, `sending` (a channel's, on its way), `sent`, `discarded`, `failed`, `unsure` (it may have gone out).
+- `warning`: why to look twice, for instance a secret in the body. `outcome`: how it ended, or why it did not go out.
+- `target` and `title` are one line of up to 500 bytes, the body up to 64 KiB. A bot has at most 20 drafts that wait; the last 500
+  settled ones are kept in `.state/drafts.jsonl`.
+
+A bot makes one with the tool `draft` (`draft.create`), for itself only; a subagent makes none. The same request twice is one draft.
+Changing, sending and discarding are the person's:
+
+- `draft.edit` changes `title`, `target` and `body` of a pending draft; of a channel's, only the body.
+- `draft.send` sends a channel's draft (as `channel outbox approve` does). Of any other kind it answers with the code `no_backend`
+  and leaves the draft pending: nothing delivers those yet, connectors come in a later phase. A draft that is sent or on its way
+  answers `duplicate: true` and is not sent twice. An `unsure` one answers with the code `unsure` unless `again: true` is given:
+  it is never sent again by itself.
+- `draft.done` marks a draft that the person sent themselves as `sent`; twice is once (`duplicate: true`).
+- `draft.discard` ends it as `discarded`; twice is once. A discarded draft cannot be sent and a sent one not discarded (`conflict`).
+
+`draft.list` has the drafts and the channels' outboxes in one list, the oldest first, only those that are not settled unless `all` is
+given; a bot sees its own. The channels' own commands (`channel outbox`, `approve`, `reject`) work as before, on the same things.
+
+A bot's draft is an entry of kind `draft` in its timeline under the draft's id, updated as the draft changes:
+
+```json
+{"kind":"draft","id":"d-…","author":"bot:ada","body":{"draft_kind":"email","target":"mina@example.com","title":"Friday",
+ "text":"See you at ten.","state":"pending","warning":null,"outcome":null}}
+```
+
+`text` is cut at 16 KiB (`text_clipped`). In `overview`, `waiting` has a draft that is pending, failed or unsure as `kind: "draft"` with
+`id`, `bot`, `title`, `text`, `draft_kind`, `target`, `state`, `at`; a channel's stays `outgoing` there, as before. The person is told once
+that a draft waits (`routine.notices`, `kind: "draft"`).
+
+### IPC and command line
+
+| Command | Op | Parameters | Answer |
+| --- | --- | --- | --- |
+| `audit [--bot <id>] [--limit <n>]` | `audit.list` | `bot`, `limit` (100, at most 5000) | `records`, the latest first |
+| `vault list` | `vault.list` | | `names`, `backend` |
+| `vault set <name>` (the value on standard input) | `vault.note` | `name` | `name`, `backend` |
+| `vault delete <name>` | `vault.delete` | `name` | `deleted` |
+| | `draft.create` | `bot`, `kind`, `target`, `title`, `body`, `client_id`, `caller` | `draft`, `duplicate` |
+| `draft list [--bot <id>] [--kind <kind>] [--all] [--limit <n>]` | `draft.list` | `bot`, `kind`, `all`, `limit` | `drafts` |
+| `draft show <id>` | `draft.show` | `id` | `draft` |
+| `draft edit <id> [--title <text>] [--target <text>] [--body <text>]` | `draft.edit` | `id`, `title`, `target`, `body` | `draft` |
+| `draft send <id> [--again]` | `draft.send` | `id`, `again` | `draft`, `duplicate` |
+| `draft done <id>` | `draft.done` | `id` | `draft`, `duplicate` |
+| `draft discard <id>` | `draft.discard` | `id` | `draft`, `duplicate` |
+| `send <bot> <text> --keep-secret`, `room send ... --keep-secret` | `message.send`, `room.send` | `keep_secret` | as before |
+
+All but `draft.create`, `draft.list` and `draft.show` are the person's alone. `vault.note` only records that the person stored a secret
+that is in the vault; without one of that name it answers `not_found`.
+
+### Limits
+
+- Balanced autonomy, the review of what a bot is about to do, the person's rules for it, and cards for deleting, sending and buying
+  are not in this half. Nor is a window for the vault, the record and drafts.
+- Only the file vault was run, on Linux. The backends for the Secret Service, macOS and Windows are compiled and not tried.
+- `sandbox.filesystem.denyRead` is written as claude names it; that claude's sandbox then keeps commands from the vault was not tried.
+- Masking is by the rules of Phase 6 and by the values in the vault. A secret that looks like neither is shown as it is.
+- `history.list` and a bot's transcript keep what was said, unmasked: bots answer from them. Only timelines and events are masked.
+- A bot in a terminal is started by herdr-core, with herdr-core's environment and not the daemon's.
+- Drafts of other kinds than `channel` are delivered by nobody yet.
+- The audit record is a file of yours: a program that runs as you can change it.
+
 ## Roadmap
 
 | Phase | Goal |
@@ -1990,6 +2149,7 @@ The `bots` mod draws a bot's chat from its timeline and follows it by the events
 | **15** | Questions with answers to pick from: a card in the chat instead of a dialog in a terminal, and the answer as a message. |
 | **16** | Harnesses: one way to run Claude Code, Codex and ACP agents without a terminal. Bots on a harness that was tried for real run in a session of the daemon's, with approvals that wait for the person; the others stay in terminals unless asked. |
 | **17** | Chat as it happens, the daemon's half: a timeline for each conversation and events that follow it, with texts while they are written, tools, approvals, how a message went into work, how each turn ended, and what the person has seen. |
+| **18** | Safety, the daemon's first half: a record of what was decided, a vault for secrets that no bot is started with, secrets masked in chats, and drafts that only the person sends. |
 
 `nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.

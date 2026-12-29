@@ -1255,7 +1255,19 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   `<argument>=<value>` words. `nightherd-botd reply <text>` hands in the answer of its turn, for a bot whose program
   does not report it. Both act for the bot that runs them; `--bot <id>` is for the person. The daemon knows a bot by
   its process, so what is the person's (settings, approvals, another bot's files, writing as the person) is refused
-  to it and noted in `.state/refused.jsonl` of the bots' home.
+  to it and noted in the audit record (`nightherd-botd audit`).
+  Secrets (tokens, passwords) belong in the vault: `nightherd-botd vault set <name>` reads the value from standard
+  input, `vault list` has the names and `vault delete <name>` removes one. No command prints a secret, and never
+  put one on a command line or into a message: `send` and `room send` refuse a message that has one in it (code
+  `secret_found`) unless the person adds `--keep-secret`, and chats show secrets masked. A bot is started without
+  the vault's secrets and is refused these commands.
+  What should go out in the person's name (a mail, a post) a bot prepares with the tool `draft`, and the person
+  decides: `nightherd-botd draft list` (with what waits in the channels' outboxes), `draft show <id>`,
+  `draft edit <id> --body <text>`, `draft send <id>` (only a channel's can be sent from here yet; `--again` for one
+  that may have gone out already), `draft done <id>` once the person sent it themselves, `draft discard <id>`.
+  Sending, marking and discarding are the person's: leave them to them.
+  `nightherd-botd audit [--bot <id>] [--limit <n>]` shows what was decided, changed and refused, the latest first:
+  approvals, permissions, routines, secrets by name, drafts. It is the person's to read.
   `nightherd-botd bot stop <id>` stops all of a bot's work for good: its turn, its subagents and coding jobs, the
   runs of its routines (the routines stay), what waits for it, and what it handed to other bots with all they
   started for it; what those bots do for themselves goes on. It answers when that is confirmed, and says what

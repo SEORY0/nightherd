@@ -534,6 +534,23 @@ fn the_person_decides_what_a_harness_asks_about() {
     );
     fakes.until("the answer", || fakes.replies("a").len() == 2);
     assert_eq!(fakes.replies("a")[1]["text"], "denied");
+    // Both decisions are on record, as the person's, with the tool they were about.
+    let decided = fakes.ok("audit.list", json!({"bot": "a"}))["records"].clone();
+    let decided: Vec<_> = decided
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|record| record["kind"] == "approval")
+        .map(|record| {
+            assert_eq!(record["actor"], "person", "{record}");
+            assert!(
+                record["summary"].as_str().unwrap().starts_with("Bash"),
+                "{record}"
+            );
+            record["outcome"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(decided, ["denied", "allowed"]);
 
     // The daemon's own tools that only look are not asked about, as in a terminal.
     fakes.until("the end of the turn", || fakes.status("a") == "idle");
@@ -1008,16 +1025,34 @@ fn a_session_has_an_endpoint_where_everything_asked_is_its_bots() {
         let answer = at(&address, op, params);
         assert!(refused(&answer), "{op}: {answer:?}");
     }
-    let record = fakes.read(".state/refused.jsonl");
+    // Each refusal is in the audit record, which took the place of refused.jsonl.
+    let record = fakes.read(".state/audit.jsonl");
     let lines: Vec<Value> = record
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|line: &Value| line["kind"] == "refused")
         .collect();
     assert_eq!(lines.len(), theirs_len(), "{record}");
     assert_eq!(
-        (&lines[0]["who"], &lines[0]["op"]),
-        (&json!("a"), &json!("bot.update"))
+        (&lines[0]["actor"], &lines[0]["bot"], &lines[0]["outcome"]),
+        (&json!("bot:a"), &json!("a"), &json!("refused"))
     );
+    assert!(
+        lines[0]["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("bot.update: "),
+        "{record}"
+    );
+    // An approval that a bot sends for itself is refused, and named.
+    assert!(
+        lines.iter().any(|line| line["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("approval.decide: ")),
+        "{record}"
+    );
+    assert!(!fakes.tmp.path().join(".state/refused.jsonl").exists());
     assert_eq!(fakes.ok("bot.show", json!({"id": "a"}))["bot"]["autonomy"], "ask");
 
     // It ends with the session.

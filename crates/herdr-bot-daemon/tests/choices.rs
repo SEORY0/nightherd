@@ -230,7 +230,7 @@ fn what_somebody_outside_began_stays_so_with_the_answer() {
     let rig = Rig::new();
     let t = rig.bot("ada", json!({"memory_updates": "auto"}));
     let tokens = [("app".into(), "xapp-1-A-made-up".into()), ("bot".into(), "xoxb-1-made-up".into())].into();
-    Secrets::new(Messenger::Slack, tokens).unwrap().save(&rig.home(), "work").unwrap();
+    Secrets::new(Messenger::Slack, tokens).unwrap().save(&herdr_bot_daemon::vault::Vault::new(&rig.home(), herdr_bot_daemon::vault::Choice::Only(herdr_bot_daemon::vault::Backend::File)), "work").unwrap();
     rig.ok("channel.connect", json!({"id": "work", "messenger": "slack"}));
     rig.ok("channel.link", json!({"connection": "work", "channel": "C1", "name": "eng", "allow": ["U1"], "bot": "ada"}));
     let learns = |fact: &str| {

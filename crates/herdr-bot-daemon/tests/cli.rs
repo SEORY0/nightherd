@@ -15,6 +15,8 @@ fn bin(home: &Path) -> Command {
     command
         .env("HERDR_BOT_HOME", home)
         .env("HERDR_BOT_HC", home.join("no-hc-here"))
+        // Never the keychain of whoever runs the tests.
+        .env("NIGHTHERD_VAULT_BACKEND", "file")
         .current_dir(home);
     // The tests may themselves run in a terminal of herdr-core, or in a bot's session.
     for said in ["HC_TERMINAL_ID", "HERDR_BOT_SESSION", "HERDR_BOT_ENDPOINT"] {
@@ -986,5 +988,106 @@ fn a_bot_hands_in_the_answer_of_its_turn() {
     let help = text(home, &["--help"]);
     for line in ["reply <text>", "tool list", "tool <name> [--json '<arguments>' | <argument>=<value>...]"] {
         assert!(help.contains(line), "{line}");
+    }
+}
+
+/// A command that reads `input` from standard input.
+fn fed(home: &Path, args: &[&str], input: &str) -> Output {
+    let mut child = bin(home).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn the_vault_the_record_and_drafts_from_the_command_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let help = text(home, &["--help"]);
+    for word in ["vault list", "vault set <name>", "vault delete <name>", "draft list", "draft send <id>", "draft done <id>", "draft discard <id>", "audit [--bot", "--keep-secret"] {
+        assert!(help.contains(word), "{word}");
+    }
+    text(home, &["bot", "create", "ada"]);
+    // Put together here, so that no scanner takes this file for a leak.
+    let token = format!("ghp_{}", "b2".repeat(18));
+
+    // A secret comes from standard input, and no command says it back.
+    assert_eq!(text(home, &["vault", "list"]), "no secrets\nkept in: file\n");
+    let stored = fed(home, &["vault", "set", "github.token"], &format!("{token}\n"));
+    assert!(stored.status.success(), "{stored:?}");
+    assert_eq!(String::from_utf8_lossy(&stored.stdout), "stored github.token in the vault (file)\n");
+    let listed = text(home, &["vault", "list"]);
+    assert_eq!(listed, "github.token\nkept in: file\n");
+    assert_eq!(json(home, &["vault", "list"])["names"], json!(["github.token"]));
+    // Not as a word on the command line, where other programs see it.
+    let worded = run(home, &["vault", "set", "other", &token]);
+    assert_eq!(worded.status.code(), Some(2), "{worded:?}");
+    let empty = fed(home, &["vault", "set", "other"], "\n");
+    assert_eq!(empty.status.code(), Some(1), "{empty:?}");
+    assert_eq!(run(home, &["vault", "set", "no good"]).status.code(), Some(1));
+    for args in [&["vault", "show", "github.token"][..], &["vault", "get", "github.token"], &["vault"]] {
+        assert_eq!(run(home, args).status.code(), Some(2), "{args:?}");
+    }
+    // The file it is in cannot be read as it is, and is the person's alone.
+    let kept = std::fs::read(home.join(".state/vault/secrets.enc")).unwrap();
+    assert!(!String::from_utf8_lossy(&kept).contains(&token));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for file in ["secrets.enc", "key"] {
+            let mode = std::fs::metadata(home.join(".state/vault").join(file)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{file}");
+        }
+    }
+
+    // A message with a secret in it is held back, unless it is meant.
+    let text_of = format!("deploy with {token}");
+    let held = json(home, &["send", "ada", &text_of]);
+    assert_eq!((&held["ok"], &held["code"]), (&json!(false), &json!("secret_found")));
+    assert!(!held.to_string().contains(&token), "{held}");
+    assert_eq!(json(home, &["queue", "list", "--bot", "ada"])["messages"], json!([]));
+    let sent = json(home, &["send", "ada", &text_of, "--keep-secret"]);
+    assert_eq!(sent["ok"], true, "{sent}");
+    let shown = text(home, &["timeline", "bot:ada"]);
+    assert!(shown.contains("[hidden: github_token]") && !shown.contains(&token), "{shown}");
+
+    // Drafts: a bot's tool makes one, the person settles it.
+    let made = tools(home, "ada", &[("draft", json!({"kind": "email", "target": "mina@example.com", "title": "Friday", "body": "See you at ten."}))]);
+    assert!(!made[0].1 && made[0].0.contains("d-"), "{made:?}");
+    let drafts = json(home, &["draft", "list"])["drafts"].clone();
+    let id = drafts[0]["id"].as_str().unwrap().to_owned();
+    assert_eq!((&drafts[0]["state"], &drafts[0]["kind"]), (&json!("pending"), &json!("email")));
+    let line = text(home, &["draft", "list"]);
+    assert!(line.contains(&id) && line.contains("\tada\t") && line.contains("pending") && line.contains("Friday"), "{line}");
+    let edited = fed(home, &["draft", "edit", &id, "--body", "-"], "See you at eleven.\n");
+    assert!(edited.status.success(), "{edited:?}");
+    assert!(text(home, &["draft", "show", &id]).ends_with("\nSee you at eleven.\n"));
+    let unsent = json(home, &["draft", "send", &id]);
+    assert_eq!((&unsent["ok"], &unsent["code"]), (&json!(false), &json!("no_backend")));
+    assert_eq!(json(home, &["draft", "done", &id])["draft"]["state"], "sent");
+    assert!(text(home, &["draft", "done", &id]).contains("(it was already)"));
+    assert_eq!(json(home, &["draft", "discard", &id])["code"], "conflict");
+    assert_eq!(text(home, &["draft", "list"]), "no drafts\n");
+    assert!(text(home, &["draft", "list", "--all"]).contains("sent"));
+    assert_eq!(run(home, &["draft"]).status.code(), Some(2));
+    assert_eq!(run(home, &["draft", "burn", &id]).status.code(), Some(2));
+
+    // The record has all of it, by name and never by value.
+    assert!(text(home, &["vault", "delete", "github.token"]).contains("deleted github.token"));
+    assert_eq!(json(home, &["vault", "delete", "github.token"])["code"], "not_found");
+    let record = text(home, &["audit"]);
+    for part in ["person\t\tsecret\tset\tgithub.token", "secret\tdeleted\tgithub.token", "person\t@ada\tdraft\tmarked_sent", "person\t@ada\tpermission\tcreated"] {
+        assert!(record.contains(part), "{part}: {record}");
+    }
+    assert!(!record.contains(&token) && !record.contains("eleven"), "{record}");
+    assert_eq!(json(home, &["audit", "--bot", "ada", "--limit", "1"])["records"].as_array().unwrap().len(), 1);
+    assert_eq!(run(home, &["audit", "--limit", "many"]).status.code(), Some(2));
+
+    // A bot is refused all of it, and that is on record too.
+    let as_bot = |args: &[&str]| {
+        let output = bin(home).env("HERDR_BOT_SESSION", "s-0123456789a-0123456789abcdef").arg("--json").args(args).output().unwrap();
+        serde_json::from_slice::<Value>(&output.stdout).unwrap_or_else(|e| panic!("{args:?}: {e}: {output:?}"))
+    };
+    for args in [&["vault", "list"][..], &["audit"], &["draft", "done", &id]] {
+        assert_eq!(as_bot(args)["ok"], false, "{args:?}");
     }
 }

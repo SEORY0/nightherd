@@ -31,10 +31,12 @@ use std::sync::{Arc, Mutex};
 
 use crate::events::Events;
 use crate::files::{read_lines, write_copy};
+use crate::guard;
 use crate::mentions::USER;
 use crate::paths::validate_bot_id;
 use crate::rooms::RoomMessage;
 use crate::store::{self, Event, HistoryEntry, Message, State, create_private_dir};
+use crate::vault;
 
 /// What a tool was called with is cut after this much, and what it returned.
 pub const MAX_TOOL_INPUT_BYTES: usize = 4 * 1024;
@@ -53,6 +55,8 @@ pub enum Kind {
     Approval,
     /// A question with answers to pick from.
     Choice,
+    /// Something a bot prepared to go out, which only the person sends.
+    Draft,
     /// What the daemon says: notices, and how each turn ended.
     System,
 }
@@ -166,6 +170,28 @@ pub fn clip_value(value: &Value, most: usize) -> (Value, bool) {
     (json!(clip(&text, most).0), true)
 }
 
+/// Takes out of what an entry says everything that looks like a secret
+/// (`guard::mask`) and every value this process had from the vault. The
+/// store's own copy, which the bot reads, is not changed.
+pub fn hide_secrets(body: &mut Value) {
+    guard::mask_value(body);
+    hide_known(body);
+}
+
+fn hide_known(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            let hidden = vault::hide(text);
+            if hidden != *text {
+                *text = hidden;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(hide_known),
+        Value::Object(fields) => fields.values_mut().for_each(hide_known),
+        _ => {}
+    }
+}
+
 fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -177,7 +203,7 @@ fn said(conv: &str, author: &str, kind: Kind, body: &Value) -> bool {
         // What the bot of this conversation says, not what others say to it.
         None => author == conv && body.get("to").is_none(),
     };
-    theirs && matches!(kind, Kind::Text | Kind::Choice | Kind::Approval)
+    theirs && matches!(kind, Kind::Text | Kind::Choice | Kind::Approval | Kind::Draft)
 }
 
 impl Timeline {
@@ -266,6 +292,10 @@ impl Timeline {
         at: &str,
         src: Option<u64>,
     ) -> io::Result<Entry> {
+        // What a chat shows has no secrets in it, whoever wrote them.
+        let mut body = new.body;
+        hide_secrets(&mut body);
+        let new = NewEntry { body, ..new };
         let mut index = self.state.lock().unwrap();
         let known = self.conv(&mut index, conv)?;
         let seq = known.next_seq;
@@ -305,10 +335,11 @@ impl Timeline {
         &self,
         conv: &str,
         id: &str,
-        patch: Value,
+        mut patch: Value,
         at: &str,
         src: Option<u64>,
     ) -> io::Result<()> {
+        hide_secrets(&mut patch);
         let mut index = self.state.lock().unwrap();
         let known = self.conv(&mut index, conv)?;
         let seq = known.next_seq;

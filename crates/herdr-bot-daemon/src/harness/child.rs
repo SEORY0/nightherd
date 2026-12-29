@@ -195,6 +195,8 @@ pub fn command(argv: &[String], path: Option<&str>) -> io::Result<Command> {
     // The daemon's own terminal, if it runs in one. The harness is in none, and
     // with this what it starts would pass for the daemon, which no bot is.
     command.env_remove("HC_TERMINAL_ID");
+    // Tokens that the daemon was started with, or has from the vault, are not a bot's.
+    crate::vault::scrub(&mut command);
     Ok(command)
 }
 

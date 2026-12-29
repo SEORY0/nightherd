@@ -211,6 +211,19 @@ pub fn all() -> Vec<Tool> {
             &["channel", "text"],
         ),
         tool(
+            "draft",
+            "Prepare something that would go out in the person's name or be seen by others: a mail, a message, a post, a reply. Nothing \
+             is sent. The person sees it in their chat with you, may change it, and sends or discards it themselves. Use it instead of \
+             sending anything yourself. No passwords, keys or private numbers.",
+            json!({
+                "kind": text("What it is, in one word: email, message, post, comment..."),
+                "target": text("Where it would go: an address, a person, a place. One line"),
+                "title": text("A subject or headline, if it has one. One line"),
+                "body": text("The whole text, as it would be sent"),
+            }),
+            &["kind", "body"],
+        ),
+        tool(
             "read_skill",
             "Read one of your skills before doing the job it is for, or a file that a skill names.",
             json!({ "name": text("The skill's name"), "file": text("Such a file, by its path from the skill") }),
@@ -330,6 +343,12 @@ pub fn request(tool: &str, given: &Value, bot: &str) -> Option<Request> {
             Request::new("memory.propose").with("bot", bot),
             &[("fact", "add")],
         ),
+        "draft" => {
+            let names = ["kind", "target", "title", "body"].map(|name| (name, name));
+            // Named here, so that a transport that has to ask twice drafts it once.
+            let drafted = Request::new("draft.create").with("bot", bot).with("client_id", new_message_id(time::now_ms()));
+            pass(drafted, &names)
+        }
         "list_channels" => Request::new("channel.links").with("bot", bot),
         "post_to_channel" => pass(
             Request::new("channel.send").with("bot", bot),
@@ -449,6 +468,11 @@ pub fn said(tool: &str, body: &Value, bot: &str) -> String {
             "Suggested. It is posted if the person accepts it; go on without waiting for that."
                 .into()
         }
+        "draft" => format!(
+            "Drafted as {}. Nothing was sent: the person sees it in their chat with you and sends, changes or discards it. Tell them in \
+             a line what it is, and go on without waiting for that.",
+            word(&body["draft"]["id"])
+        ),
         "remember" if body["change"]["state"] == "pending" => {
             "Suggested. The person decides whether to keep it.".into()
         }

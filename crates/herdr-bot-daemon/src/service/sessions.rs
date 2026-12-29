@@ -1053,7 +1053,10 @@ impl Service {
             ready.collect()
         };
         for (turn, part, text) in ready {
-            self.tell(bot, "delta", json!({ "turn": turn, "part": part, "text": text }));
+            // As far as a piece shows it: the whole text is masked again when it is an entry.
+            let mut said = json!({ "turn": turn, "part": part, "text": text });
+            crate::timeline::hide_secrets(&mut said);
+            self.tell(bot, "delta", said);
         }
     }
 
@@ -1535,8 +1538,12 @@ impl Service {
             return Err(ServiceError::new("invalid", "missing \"allow\""));
         };
         let reason = params.optional::<String>("reason")?;
+        let outcome = if allow { "allowed" } else { "denied" };
         if let Some(bot) = id.strip_prefix(super::terminals::TERMINAL_APPROVAL) {
-            return self.terminal_decide(bot, allow);
+            let decided = self.terminal_decide(bot, allow)?;
+            let asked = decided["approval"]["reason"].as_str().unwrap_or("what it asks in its terminal");
+            self.audited(crate::audit::PERSON, Some(bot), "approval", format!("in its terminal: {asked}"), outcome);
+            return Ok(decided);
         }
         self.pump();
         let gone = || {
@@ -1571,6 +1578,7 @@ impl Service {
                     patch["denied_because"] = json!(reason);
                 }
                 self.chat_update(&approval.bot, &approval.id, patch);
+                self.audited(crate::audit::PERSON, Some(&approval.bot), "approval", format!("{}: {}", approval.tool, about(&approval)), outcome);
                 Ok(json!({ "approval": to_json(&approval)?, "allowed": allow }))
             }
             Err(HarnessError::NotWaiting(_)) => {

@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use crate::changes::Changes;
 use crate::channels::store::{Channels, Reader};
+use crate::drafts::Drafts;
 use crate::files::{FileLock, append_line, read_lines};
 use crate::paths::{BotHome, validate_bot_id};
 use crate::mentions::USER;
@@ -391,6 +392,8 @@ pub struct Store {
     pub tasks: Tasks,
     pub routines: Routines,
     pub channels: Channels,
+    /// What bots prepared for the person to send (see `drafts`).
+    pub drafts: Drafts,
     pub work: WorkTree,
     /// What the chats show (see `timeline`). Every line of a log is mirrored there.
     pub timeline: Arc<Timeline>,
@@ -410,6 +413,7 @@ impl Store {
         };
         create_private_dir(&state.join("messages"))?;
         create_private_dir(&state.join("rooms"))?;
+        let timeline = Arc::new(Timeline::open(state.join("timeline"), Arc::new(Events::new(run_id(now)))));
         let mut store = Self {
             home: home.clone(),
             logs: BTreeMap::new(),
@@ -417,9 +421,10 @@ impl Store {
             changes: Changes::open(state.join("changes"))?,
             tasks: Tasks::open(state.join("tasks"))?,
             routines: Routines::open(state.join("routines"))?,
-            channels: Channels::open(state.join("channels"), now)?,
+            channels: Channels::open(state.join("channels"), now, Some(timeline.clone()))?,
+            drafts: Drafts::open(state.join("drafts.jsonl"), timeline.clone())?,
             work: WorkTree::open(state.join("work.jsonl"))?,
-            timeline: Arc::new(Timeline::open(state.join("timeline"), Arc::new(Events::new(run_id(now))))),
+            timeline,
             _lock: lock,
         };
         for id in registry::trashed(home)? {
@@ -1035,6 +1040,7 @@ impl Store {
         self.tasks.forget_bot(bot)?;
         self.routines.forget_bot(bot)?;
         self.channels.forget(&Reader::Bot(bot.to_owned()), now)?;
+        self.drafts.forget_bot(bot)?;
         self.work.forget_bot(bot, now)?;
         self.timeline.remove(&bot_conv(bot))?;
         self.logs.remove(bot);

@@ -7,6 +7,7 @@
 
 use regex::{Regex, RegexSet};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +118,51 @@ pub fn has(findings: &[Finding], risk: Risk) -> bool {
     findings.iter().any(|f| f.risk == risk)
 }
 
+/// The text with what looks like a secret taken out: `[hidden: api_key]` stands
+/// where it was. For what a chat shows; the bot's own copy is not changed.
+/// Borrowed when nothing was found, which is nearly always.
+pub fn mask(text: &str) -> Cow<'_, str> {
+    let secrets = &RULES[0];
+    let mut found: Vec<(usize, usize, &str)> = Vec::new();
+    for i in secrets.set.matches(text) {
+        found.extend(secrets.each[i].find_iter(text).map(|hit| (hit.start(), hit.end(), secrets.names[i])));
+    }
+    let cards = CARD.find_iter(text).filter(|hit| luhn(hit.as_str()));
+    found.extend(cards.map(|hit| (hit.start(), hit.end(), "card_number")));
+    if found.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    found.sort_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));
+    let (mut masked, mut at) = (String::with_capacity(text.len()), 0);
+    for (start, end, rule) in found {
+        // One inside another, or over its end, is hidden with it.
+        if start >= at {
+            masked.push_str(&text[at..start]);
+            masked.push_str(&format!("[hidden: {rule}]"));
+        }
+        at = at.max(end);
+    }
+    masked.push_str(&text[at..]);
+    Cow::Owned(masked)
+}
+
+/// Every text in `value` masked, however deep. `true` when something was hidden.
+pub fn mask_value(value: &mut serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => match mask(text) {
+            Cow::Owned(masked) => {
+                *text = masked;
+                true
+            }
+            Cow::Borrowed(_) => false,
+        },
+        Value::Array(items) => items.iter_mut().fold(false, |any, item| mask_value(item) | any),
+        Value::Object(fields) => fields.values_mut().fold(false, |any, item| mask_value(item) | any),
+        _ => false,
+    }
+}
+
 /// `a password (line 3), a slack_token (line 5)`, for a message.
 pub fn describe(findings: &[Finding]) -> String {
     let each = findings.iter().map(|f| format!("{} (line {})", f.rule, f.line));
@@ -179,6 +225,21 @@ mod tests {
             assert!(has(&found, Risk::Secret));
             assert!(!serde_json::to_string(&found).unwrap().contains(&text));
         }
+    }
+
+    #[test]
+    fn what_looks_like_a_secret_is_masked_and_the_rest_stays() {
+        let key = format!("sk-{}", "abc123".repeat(5));
+        let token = format!("ghp_{}", "a1".repeat(18));
+        let text = format!("run with {key} and\nthe token: {token} now");
+        let masked = mask(&text);
+        assert_eq!(masked, "run with [hidden: api_key] and\nthe [hidden: password] now");
+        assert!(!masked.contains(&key) && !masked.contains(&token));
+        assert!(matches!(mask("nothing to hide here"), Cow::Borrowed(_)));
+        let mut value = serde_json::json!({ "input": { "command": format!("curl -H {key}") }, "n": 1, "list": ["fine", key] });
+        assert!(mask_value(&mut value));
+        assert_eq!(value, serde_json::json!({ "input": { "command": "curl -H [hidden: api_key]" }, "n": 1, "list": ["fine", "[hidden: api_key]"] }));
+        assert!(!mask_value(&mut serde_json::json!({ "text": "plain" })));
     }
 
     #[test]

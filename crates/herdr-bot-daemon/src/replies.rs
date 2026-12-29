@@ -25,8 +25,8 @@ pub const MAX_REPLY_BYTES: usize = 100_000;
 
 /// Tools of ours that no harness need ask for: they only look, ask another bot, or suggest what the person then
 /// decides about. Without this, a bot stands still at its first look into a skill while nobody is there.
-const HARMLESS: [&str; 13] = [
-    "ask_bot", "ask_person", "check_subagent", "list_bots", "list_channels", "list_routines", "post_to_channel", "propose_routine", "propose_skill",
+const HARMLESS: [&str; 14] = [
+    "ask_bot", "ask_person", "check_subagent", "draft", "list_bots", "list_channels", "list_routines", "post_to_channel", "propose_routine", "propose_skill",
     "read_skill", "remember", "reply", STOP_ALL,
 ];
 /// Ends the bot's own work, and nothing else: no harness need ask for it.
@@ -104,7 +104,8 @@ pub fn launch_args(home: &BotHome, harness: &str, bot: &str, program: &str, runs
             // The second one runs instead when the turn ends in an API error, the third when one begins.
             let mut settings = json!({
                 "hooks": { "Stop": run, "StopFailure": run, "UserPromptSubmit": run },
-                "permissions": { "allow": allow },
+                "permissions": { "allow": allow, "deny": kept_from_claude(home) },
+                "sandbox": claude_sandbox(home),
             });
             if runs != Runs::Job {
                 let mut asks = run.clone();
@@ -152,7 +153,10 @@ pub fn session_args(
     create_private_dir(&home.state_dir())?;
     allow.extend(may_read(&home.state_dir(), "library/**"));
     allow.extend(may_read(&home.state_dir(), &format!("context/{bot}.md")));
-    let settings = json!({ "permissions": { "allow": allow } });
+    let settings = json!({
+        "permissions": { "allow": allow, "deny": kept_from_claude(home) },
+        "sandbox": claude_sandbox(home),
+    });
     let path = settings_path(home, bot)?.with_extension("session.json");
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -166,9 +170,56 @@ pub fn session_args(
 
 /// claude's rules to read something in `dir` without asking. Behind a link, it looks for both names of a place.
 fn may_read(dir: &Path, what: &str) -> Vec<String> {
+    rules("Read", dir, what)
+}
+
+/// A rule of claude's for one of its tools and a place below `dir`, under both names of that place.
+fn rules(tool: &str, dir: &Path, what: &str) -> Vec<String> {
     let mut places = vec![dir.to_path_buf()];
     places.extend(dir.canonicalize().ok().filter(|real| real != dir));
-    places.iter().map(|place| format!("Read(/{}/{what})", posix(&place.to_string_lossy()))).collect()
+    places.iter().map(|place| format!("{tool}(/{}/{what})", posix(&place.to_string_lossy()))).collect()
+}
+
+/// The daemon's own folders under `.state` that no bot has any use for: the
+/// vault and the token files from before it, the endpoints of sessions, what
+/// channels, sessions and terminals are started with, and the records that
+/// bots read through the daemon (`history`, `timeline`) and never as files.
+/// Not among them, since a bot is told to read there: `context`, `library`
+/// and `inbox`.
+pub const KEPT_FOLDERS: [&str; 13] = [
+    "vault", "secrets", "ep", "channels", "sessions", "harness", "messages", "rooms", "timeline", "changes", "tasks", "routines",
+    "terminals",
+];
+/// And its own files there.
+pub const KEPT_FILES: [&str; 7] = ["audit.jsonl", "audit.1.jsonl", "drafts.jsonl", "settings.json", "work.jsonl", "refused.jsonl", "lock"];
+
+/// claude's rules that keep its tools for files away from all of that, and
+/// from the daemon's control endpoint. A rule that denies wins over one that
+/// allows. They hold for the tools that read, search and change files; a
+/// command that claude is allowed to run reads as the person can.
+fn kept_from_claude(home: &BotHome) -> Vec<String> {
+    let state = home.state_dir();
+    let mut deny = Vec::new();
+    for tool in ["Read", "Edit"] {
+        for folder in KEPT_FOLDERS {
+            deny.extend(rules(tool, &state, &format!("{folder}/**")));
+        }
+        for file in KEPT_FILES {
+            deny.extend(rules(tool, &state, file));
+        }
+        for endpoint in ["nightherd-botd.sock", "nightherd-botd.port"] {
+            deny.extend(rules(tool, home.root(), endpoint));
+        }
+    }
+    deny
+}
+
+/// For claude's own sandbox, if the person turned it on: there the vault is
+/// kept from the commands it runs too. Nothing here turns the sandbox on.
+fn claude_sandbox(home: &BotHome) -> Value {
+    let state = home.state_dir();
+    let kept: Vec<_> = ["vault", "secrets"].iter().map(|folder| state.join(folder).to_string_lossy().into_owned()).collect();
+    json!({ "filesystem": { "denyRead": kept } })
 }
 
 /// A path as claude compares it: `C:\Users` is `/c/Users`.
@@ -352,6 +403,40 @@ mod tests {
         assert!(fs::read_to_string(&args[1]).unwrap().contains("mcp__herdr__start_coding"));
         forget(&home, "ada");
         assert!(!PathBuf::from(&args[1]).exists());
+    }
+
+    #[test]
+    fn claude_is_kept_from_the_vault_and_the_daemons_own_files() {
+        let (_tmp, home) = home();
+        let state = home.state_dir();
+        let rule = |tool: &str, dir: &Path, what: &str| json!(format!("{tool}(/{}/{what})", posix(&dir.to_string_lossy())));
+        let launch = launch_args(&home, CLAUDE, "ada", "x", Runs::Bot { coding: false }).unwrap();
+        let session = session_args(&home, CLAUDE, "ada", false).unwrap();
+        for file in [&launch[1], &session[1]] {
+            let settings: Value = serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap();
+            let deny = settings["permissions"]["deny"].as_array().unwrap();
+            // By both names of the place, to read and to change.
+            for place in [state.clone(), state.canonicalize().unwrap()] {
+                for tool in ["Read", "Edit"] {
+                    for what in ["vault/**", "secrets/**", "ep/**", "sessions/**", "audit.jsonl", "drafts.jsonl", "settings.json"] {
+                        assert!(deny.contains(&rule(tool, &place, what)), "{tool} {what}: {deny:?}");
+                    }
+                }
+            }
+            for endpoint in ["nightherd-botd.sock", "nightherd-botd.port"] {
+                assert!(deny.contains(&rule("Read", home.root(), endpoint)), "{endpoint}: {deny:?}");
+            }
+            // What a bot is told to read stays open to it.
+            let denied = Value::from(deny.clone()).to_string();
+            for kept in ["context", "library", "inbox"] {
+                assert!(!KEPT_FOLDERS.contains(&kept) && !denied.contains(&format!("/.state/{kept}/")), "{kept}");
+            }
+            assert!(deny.iter().all(|rule| rule.as_str().unwrap().contains("(//")), "{deny:?}");
+            let kept = settings["sandbox"]["filesystem"]["denyRead"].as_array().unwrap();
+            assert_eq!(kept, &[json!(state.join("vault").to_string_lossy()), json!(state.join("secrets").to_string_lossy())]);
+            // Nothing here turns the sandbox on.
+            assert!(settings["sandbox"].get("enabled").is_none());
+        }
     }
 
     #[test]
