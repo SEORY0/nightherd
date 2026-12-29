@@ -32,7 +32,7 @@ use crate::time;
 /// What a bot may ask at the endpoint of its session, and the parameter that
 /// says who acts there: it is always the bot. Everything else is the person's,
 /// or the daemon's own.
-const BOT_OPS: [(&str, Option<&str>); 35] = [
+const BOT_OPS: [(&str, Option<&str>); 36] = [
     ("ping", None),
     ("whoami", None),
     // What it answered.
@@ -42,6 +42,8 @@ const BOT_OPS: [(&str, Option<&str>); 35] = [
     ("task.list", Some("bot")),
     ("task.show", None),
     ("task.stop", None),
+    // `stop_all`: its own work, and nobody else's.
+    ("bot.stop", Some("bot")),
     ("bot.list", None),
     ("dm", Some("from")),
     ("choice.ask", Some("bot")),

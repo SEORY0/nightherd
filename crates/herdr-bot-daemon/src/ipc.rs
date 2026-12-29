@@ -110,6 +110,9 @@ impl Request {
             "bot.start"
                 | "bot.status"
                 | "bot.delete"
+                // They return once the work has stopped.
+                | "bot.stop"
+                | "bot.interrupt"
                 | "queue.flush"
                 | "room.member.stop"
                 | "core.status"

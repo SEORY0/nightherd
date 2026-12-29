@@ -129,6 +129,13 @@ pub fn all() -> Vec<Tool> {
             &["id"],
         ),
         tool(
+            "stop_all",
+            "Halt all of your work, when the person wants everything stopped: this turn, your subagents and coding agents, the runs of \
+             your routines, what waits for you, and what you handed to other bots. It is cancelled for good. Say nothing more after it.",
+            json!({}),
+            &[],
+        ),
+        tool(
             "list_bots",
             "The person's other bots, and what each is for.",
             json!({}),
@@ -279,6 +286,7 @@ pub fn request(tool: &str, given: &Value, bot: &str) -> Option<Request> {
                 .with("coding", true);
             pass(start, &names)
         }
+        "stop_all" => Request::new("bot.stop").with("bot", bot),
         "list_bots" => Request::new("bot.list"),
         "ask_bot" => {
             let asked = Request::new("dm")
@@ -385,6 +393,14 @@ pub fn said(tool: &str, body: &Value, bot: &str) -> String {
             "Asked {}. Its answer will reach you as a message; go on with something else or end your turn.",
             word(&body["message"]["bot"])
         ),
+        "stop_all" if body["stopping"] == true => "Stopping all of your work now, this turn too. Do nothing more.".into(),
+        "stop_all" => {
+            let left = items(&body["remaining"]).count();
+            match left {
+                0 => "All of your work is stopped. Do nothing more, and end your turn.".into(),
+                _ => format!("Your work is stopped, except {left} that could not be confirmed; the person is told which. Do nothing more, and end your turn."),
+            }
+        }
         "ask_person" => SHOWN.into(),
         "list_bots" => {
             let others = items(&body["bots"])
@@ -536,7 +552,9 @@ mod tests {
             }
         }
         assert!(request("rm", &json!({}), "ada").is_none());
-        assert!(find("stop_all").is_none());
+        // A bot stops its own work, never another one's.
+        let stop = request("stop_all", &json!({ "bot": "bob" }), "ada").unwrap();
+        assert_eq!((stop.op.as_str(), &stop.params["bot"]), ("bot.stop", &json!("ada")));
     }
 
     #[test]

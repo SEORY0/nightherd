@@ -87,6 +87,10 @@ Bots
   bot context <id>          what it is told of its part, persona, memory and skills
   bot start <id>            open its session or start its terminal if it has none
       [--restart]           end the running one first
+  bot stop <id>             stop all of its work, for good: its turn, its subagents,
+                            the runs of its routines, what waits for it, and what
+                            it handed to other bots. Says what it could not confirm
+  bot interrupt <id>        stop only what it is at now; what waits comes next
   bot delete <id>           remove its directory, queue and history
       [--kill]              end its terminal too
 
@@ -142,6 +146,7 @@ Rooms
   room join <room> <bot>    (or add-member)
   room leave <room> <bot>   (or remove-member)
   room stop <room> <bot>    take back what the room still has queued for the bot
+      [--interrupt]         and stop the turn a message of the room began in it
   room send <room> <text>   record a message and queue it for every member it
                             mentions: @<bot>, @everyone; @user is you
       --from <bot>          a member speaks (default: user)
@@ -464,6 +469,8 @@ fn run(mut args: Vec<String>) -> Result<()> {
         ("bot", "context") => bot_context(context, args),
         ("bot", "status") => bot_status(context, args),
         ("bot", "start") => bot_start(context, args),
+        ("bot", "stop") => bot_stop(context, args),
+        ("bot", "interrupt") => bot_interrupt(context, args),
         ("bot", "delete") => bot_delete(context, args),
         ("send", _) => send(context, args),
         ("dm", _) => dm(context, args),
@@ -706,6 +713,45 @@ fn bot_start(context: &mut Context, args: Vec<String>) -> Result<()> {
             "already running"
         };
         format!("{how}: {}", running(body))
+    })
+}
+
+fn bot_stop(context: &mut Context, args: Vec<String>) -> Result<()> {
+    let ([id], _) = plain(context, args, ["id"], &[], &[])?;
+    let request = by_caller(Request::new("bot.stop").with("bot", id.as_str()));
+    context.show(&request, |body| {
+        if body["stopping"] == true {
+            return format!("stopping {id}");
+        }
+        let counts = [("turns", "turn"), ("tasks", "background job"), ("runs", "routine run"), ("messages", "waiting message")];
+        let counts = counts.iter().filter_map(|(key, what)| match body[*key].as_u64() {
+            Some(0) | None => None,
+            Some(1) => Some(format!("1 {what}")),
+            Some(n) => Some(format!("{n} {what}s")),
+        });
+        let counts: Vec<String> = counts.collect();
+        let mut lines = vec![match counts.is_empty() {
+            true => format!("{id}: nothing was running"),
+            false => format!("stopped {id}: {}", counts.join(", ")),
+        }];
+        for left in items(&body["remaining"]) {
+            let what = match left["kind"].as_str() {
+                Some("turn") => format!("the turn of {}", word(&left["bot"])),
+                _ => format!("job {}", word(&left["id"])),
+            };
+            lines.push(format!("not confirmed as stopped: {what}: {}", word(&left["why"])));
+        }
+        lines.join("\n")
+    })
+}
+
+fn bot_interrupt(context: &mut Context, args: Vec<String>) -> Result<()> {
+    let ([id], _) = plain(context, args, ["id"], &[], &[])?;
+    let request = by_caller(Request::new("bot.interrupt").with("bot", id.as_str()));
+    context.show(&request, |body| match body["stopped"].as_str() {
+        Some("idle") => format!("{id} was not at anything"),
+        Some("killed") => format!("{id} did not stop in time: its program was ended, and goes on with the conversation at its next message"),
+        _ => format!("stopped the turn of {id}"),
     })
 }
 
@@ -983,11 +1029,18 @@ fn room_delete(context: &mut Context, args: Vec<String>) -> Result<()> {
 
 /// Joining, leaving and stopping.
 fn room_member(context: &mut Context, args: Vec<String>, op: &str) -> Result<()> {
-    let ([room, bot], _) = plain(context, args, ["room", "bot"], &[], &[])?;
-    let request = Request::new(op).with("room", room).with("bot", bot.as_str());
+    let switches: &[&str] = if op == "room.member.stop" { &["interrupt"] } else { &[] };
+    let ([room, bot], args) = plain(context, args, ["room", "bot"], &[], switches)?;
+    let mut request = Request::new(op).with("room", room).with("bot", bot.as_str());
+    if args.switch("interrupt") {
+        request = request.with("interrupt", true);
+    }
     context.show(&request, |body| {
         let cancelled = items(&body["cancelled"]).count();
         let mut line = match op {
+            "room.member.stop" if matches!(body["stopped"].as_str(), Some("turn" | "killed")) => {
+                format!("stopped {bot}: {cancelled} cancelled, and its turn ended")
+            }
             "room.member.stop" => format!("stopped {bot}: {cancelled} cancelled"),
             _ => room_line(&body["room"]),
         };

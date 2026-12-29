@@ -248,3 +248,25 @@ fn what_goes_wrong_is_told() {
     rig.advance(MINUTE);
     assert_eq!(rig.step(&id), "stopped");
 }
+
+#[test]
+fn a_stop_says_that_a_session_in_the_cloud_may_go_on() {
+    let rig = Rig::new();
+    let places = Places::new();
+    rig.bot("a", json!({}));
+    let task = rig.cloud(&places.app, json!({})).unwrap();
+    let id = id(&task);
+    rig.step(id);
+    rig.handed(id);
+    // Nothing here can end it: the stop is not claimed for it.
+    let stopped = rig.ok("bot.stop", json!({"bot": "a"}));
+    assert_eq!((&stopped["stopped"], &stopped["tasks"]), (&json!(false), &json!(0)), "{stopped}");
+    let left = &stopped["remaining"][0];
+    assert_eq!((&left["kind"], &left["id"]), (&json!("cloud_task"), &json!(id)), "{stopped}");
+    assert!(left["why"].as_str().unwrap().contains("https://claude.ai/code"), "{left}");
+    // Its report is not waited for any more.
+    assert_eq!(rig.task(id)["state"], "stopped");
+    places.push("claude/late", &format!("Done\n\nNightherd-Job: {id}"));
+    assert_eq!(rig.step(id), "stopped");
+    assert!(rig.ok("queue.list", json!({"bot": "a"}))["messages"].as_array().unwrap().is_empty());
+}

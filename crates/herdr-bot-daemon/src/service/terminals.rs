@@ -109,6 +109,9 @@ struct Tracked {
     recall: bool,
     /// Turns in a row that began with what tools from an answer returned.
     tool_chain: u32,
+    /// The person's message that work was stopped for, when the terminal had
+    /// to end for it: the next terminal is told so with that message.
+    redirect: Option<String>,
     #[serde(skip)]
     still: Option<Still>,
     /// What the last look made of it.
@@ -325,6 +328,7 @@ impl Service {
             *tracked = Tracked {
                 terminal: address.to_owned(),
                 handle: tracked.handle.take(),
+                redirect: tracked.redirect.take(),
                 resuming: resumes,
                 recall: said && !resumes,
                 ..Tracked::default()
@@ -621,6 +625,7 @@ impl Service {
         self.track(bot, |tracked| {
             tracked.recall = false;
             tracked.resuming = false;
+            tracked.redirect = None;
             tracked.tool_chain = match message.kind {
                 Kind::Tool => tracked.tool_chain + 1,
                 _ => 0,
@@ -644,6 +649,22 @@ impl Service {
                 before,
             });
         });
+    }
+
+    /// The bot's terminal had to end to stop its work for this message of the
+    /// person, or the message is not owed that word any more.
+    pub(super) fn redirect_owed(&self, bot: &str, message_id: Option<&str>) {
+        self.track(bot, |tracked| tracked.redirect = message_id.map(str::to_owned));
+    }
+
+    /// The message that the next terminal is to take first, as the one work was stopped for.
+    pub(super) fn owed_redirect(&self, bot: &str) -> Option<String> {
+        self.tracked(bot).redirect
+    }
+
+    /// The message that began the turn the daemon follows in the bot's terminal.
+    pub(super) fn terminal_turn(&self, bot: &str) -> Option<String> {
+        self.tracked(bot).turn.map(|turn| turn.message_id)
     }
 
     /// Whether the bot may be at work in its terminal, as far as the daemon
@@ -870,6 +891,12 @@ impl Service {
         if view.status.ready() {
             return Ok(Stopped::Idle);
         }
+        // Nobody can say what it is at, and the daemon gave it nothing to do:
+        // a program that still starts, or a silent one that still settles.
+        // A stop key would end it for nothing.
+        if view.status == Status::Unknown && view.turn.is_none() {
+            return Ok(Stopped::Idle);
+        }
         let stopped = terminal::stop(
             &*self.core,
             &terminal.address,
@@ -899,6 +926,10 @@ impl Service {
             return text;
         }
         let bot = config.id.as_str();
+        // A turn that was stopped starts nothing more.
+        if self.turn_stopped(&self.store(), bot) {
+            return rest;
+        }
         let tracked = self.tracked(bot);
         let mut lines = Vec::new();
         for call in calls {

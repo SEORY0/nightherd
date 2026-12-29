@@ -21,6 +21,7 @@ use crate::replies::{self, CLAUDE, Runs};
 use crate::settings::Settings;
 use crate::store::{Kind, MAX_TEXT_BYTES, NewMessage, Store, validate_message_id, validate_text};
 use crate::tasks::{self, Task, TaskState};
+use crate::work;
 
 /// Programs that end before they take the job are started so many times.
 const MAX_LAUNCHES: u32 = 3;
@@ -119,7 +120,10 @@ impl Service {
             return Err(ServiceError::new("not_allowed", "a subagent has to ask the person for approval; leave out options that skip it"));
         }
         let known_harness = !to_cloud && config.command.is_none() && is_known_harness(&config.harness);
+        // What a bot starts belongs to the turn it is at.
+        let at = by_bot.then(|| self.active_turn(&bot)).flatten();
         let mut store = self.store();
+        let parent = self.started_from(&mut store, &bot, at)?;
         let task = Task {
             id: String::new(),
             client_id,
@@ -155,6 +159,9 @@ impl Service {
             bot,
         };
         let (task, duplicate) = store.tasks.add(task, self.now())?;
+        if let (Some(parent), false) = (parent, duplicate) {
+            store.work.add(&work::task(&task.id), work::Kind::Task, &task.bot, Some(parent), self.now())?;
+        }
         Ok(json!({ "task": task_json(&task)?, "duplicate": duplicate }))
     }
 
@@ -310,6 +317,11 @@ impl Service {
             trail: None,
         };
         let (message, _) = store.enqueue(new, self.now())?;
+        // What the bot does with the report goes on from the job.
+        let job = work::task(id);
+        if store.work.find(&job).is_some() {
+            store.work.add(&work::turn(&task.bot, &message.message_id), work::Kind::Turn, &task.bot, Some(job), self.now())?;
+        }
         store.tasks.change(id, self.now(), |t| t.message_id = Some(message.message_id))?;
         Ok(())
     }

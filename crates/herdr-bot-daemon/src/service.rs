@@ -37,6 +37,7 @@ use crate::store::{
 };
 use crate::tasks;
 use crate::time;
+use crate::work;
 
 mod assistant;
 mod channels;
@@ -48,6 +49,7 @@ mod overview;
 mod questions;
 mod routines;
 mod sessions;
+mod stops;
 mod subagents;
 mod terminals;
 
@@ -324,6 +326,8 @@ pub struct Service {
     program: String,
     /// Itself, once a daemon serves it: what answers at the endpoints of its sessions.
     me: OnceLock<Weak<Service>>,
+    /// When the record of work was last tidied.
+    work_looked_ms: AtomicU64,
 }
 
 impl Service {
@@ -372,6 +376,7 @@ impl Service {
             terminal_state: terminals::Terminals::default(),
             program: program.unwrap_or_else(|_| "nightherd-botd".into()),
             me: OnceLock::new(),
+            work_looked_ms: AtomicU64::new(0),
         };
         // Deliveries of room messages that a crash kept from being queued.
         {
@@ -381,6 +386,7 @@ impl Service {
             }
         }
         service.sessions_recover();
+        service.stops_recover();
         Ok(service)
     }
 
@@ -452,6 +458,8 @@ impl Service {
             "bot.delete" => self.bot_delete(params),
             "bot.status" => self.bot_status(params),
             "bot.start" => self.bot_start(params),
+            "bot.stop" => self.bot_stop(params),
+            "bot.interrupt" => self.bot_interrupt(params),
             "bot.reply" => self.bot_reply(params),
             "whoami" => self.whoami(params),
             "bot.prompt" => self.bot_prompt(params),
@@ -1071,6 +1079,10 @@ impl Service {
 
     fn message_send(&self, params: Params) -> Reply {
         params.only(&["bot", "text", "message_id", "client_id", "deliver"])?;
+        // A word to stop, to a bot with something to stop, is not for the bot to read.
+        if let Some(stopped) = self.stop_asked(&params)? {
+            return Ok(stopped);
+        }
         self.enqueue(&params, "bot", Kind::Message, USER.into(), None)
     }
 
@@ -1178,13 +1190,23 @@ impl Service {
             client_id: params.optional("client_id")?,
             trail,
         };
+        // What one bot hands to another belongs to the turn it is at.
+        let hands = matches!(kind, Kind::Dm | Kind::Question).then(|| new.from.clone());
+        let at = hands.as_ref().and_then(|from| self.active_turn(from));
         let (mut message, duplicate, in_session) = {
             let mut store = self.store();
             let in_session = registry::load(&self.home, &bot)?
                 .driver
                 .is_some_and(Driver::structured);
+            let parent = match &hands {
+                Some(from) => self.started_from(&mut store, from, at)?,
+                None => None,
+            };
             // What is too long to type into a terminal goes there as a file.
             let (message, duplicate) = store.enqueue_within(new, self.now(), MAX_SESSION_TEXT_BYTES)?;
+            if let (Some(parent), false) = (parent, duplicate) {
+                store.work.add(&work::turn(&bot, &message.message_id), work::Kind::Request, &bot, Some(parent), self.now())?;
+            }
             (message, duplicate, in_session)
         };
         let mut delivery = None;
@@ -1378,8 +1400,10 @@ impl Service {
 
     /// Takes back what waits. A turn already under way goes on: `terminal` says
     /// where, for whoever wants to interrupt it there.
+    /// With `interrupt`, the turn that a message of the room began in the bot
+    /// is stopped too, if it is at one.
     fn room_member_stop(&self, params: Params) -> Reply {
-        params.only(&["room", "bot"])?;
+        params.only(&["room", "bot", "interrupt"])?;
         let (id, bot) = (params.text("room")?, params.text("bot")?);
         let cancelled = {
             let mut store = self.store();
@@ -1387,9 +1411,13 @@ impl Service {
             registry::load(&self.home, &bot)?;
             store.cancel_room(&bot, &id, "stopped", self.now())?
         };
+        let stopped = match params.flag("interrupt")? {
+            true => Some(self.interrupt_for_room(&bot, &id)?),
+            false => None,
+        };
         // The cancelling is done whether or not core answers.
         let terminal = self.find_terminal(&bot).ok().flatten();
-        Ok(json!({ "room": id, "bot": bot, "cancelled": cancelled, "terminal": terminal }))
+        Ok(json!({ "room": id, "bot": bot, "cancelled": cancelled, "terminal": terminal, "stopped": stopped }))
     }
 
     /// Records a message, then queues it for every member it reaches. Sent
@@ -1413,7 +1441,10 @@ impl Service {
         for key in [Some(&new.message_id), new.client_id.as_ref(), new.turn_id.as_ref()] {
             key.map_or(Ok(()), |key| validate_message_id(key))?;
         }
+        let at = Some(&new.from).filter(|from| *from != USER).and_then(|from| self.active_turn(from));
         let mut store = self.store();
+        // A bot whose turn was stopped has nothing more to say for it.
+        self.started_from(&mut store, &new.from, at)?;
         let (message, duplicate) = self.post(&mut store, &id, new)?;
         let messages = store.rooms.messages(&id)?.iter();
         let message = messages.rev().find(|m| m.message_id == message.message_id);
@@ -1455,6 +1486,7 @@ impl Service {
         } else {
             let home = self.home.root().to_string_lossy().into_owned();
             let hop = message.hop.saturating_add(1).to_string();
+            let sender = Some(message.from.clone()).filter(|from| from != USER);
             let reply = [
                 &self.program, "--home", &home, "room", "send", room, "--from", bot, "--hop", &hop,
                 "--turn-id", &message.turn_id, "--",
@@ -1469,8 +1501,15 @@ impl Service {
                 client_id: Some(delivery_key(&definition, message_id, bot)),
                 trail: None,
             };
+            // What a bot says in a room belongs to the turn it is at.
+            let parent = sender.as_ref().and_then(|from| self.started_from(store, from, self.active_turn(from)).ok().flatten());
             match store.enqueue(new, now) {
-                Ok((delivery, _)) => Ok(delivery.message_id),
+                Ok((delivery, duplicate)) => {
+                    if let (Some(parent), false) = (parent, duplicate) {
+                        store.work.add(&work::turn(bot, &delivery.message_id), work::Kind::Request, bot, Some(parent), now)?;
+                    }
+                    Ok(delivery.message_id)
+                }
                 // It would be refused every time.
                 Err(e) if e.kind() == io::ErrorKind::InvalidInput => Err(e.to_string()),
                 Err(e) => return Err(e),
@@ -1535,6 +1574,19 @@ impl Service {
                 return Ok(flushed);
             }
         };
+        // Work was stopped for a message of the person, and the terminal had to
+        // end for it: that message is the next one, and says so.
+        let owed = self.owed_redirect(bot).and_then(|id| {
+            let known = self.store().get(bot, &id).filter(|m| m.state == State::Queued).cloned();
+            if known.is_none() {
+                self.redirect_owed(bot, None);
+            }
+            known
+        });
+        if let Some(owed) = &owed {
+            message = owed.clone();
+            flushed.message_id = Some(message.message_id.clone());
+        }
         let waits = |message: &Message| !ignore_backoff && message.next_attempt_ms.is_some_and(|at| at > self.now());
         let Some(mut terminal) = terminal else {
             if waits(&message) {
@@ -1597,7 +1649,9 @@ impl Service {
                     }
                 };
                 let Some(now) = now else {
-                    // Its terminal had to end. The next look starts another one, which is told what was said.
+                    // Its terminal had to end. The next look starts another one, which is told what was said,
+                    // and that this message stopped its work.
+                    self.redirect_owed(bot, Some(&message.message_id));
                     flushed.outcome = Outcome::NotReady;
                     return Ok(flushed);
                 };
@@ -1639,7 +1693,7 @@ impl Service {
         };
         let (preface, told) = preface.unzip();
         let mut text = recall.map(|recall| recall + "\n\n").unwrap_or_default() + &preface.unwrap_or_default();
-        if redirected {
+        if redirected || owed.is_some_and(|owed| owed.message_id == message.message_id) {
             text = text + harness::REDIRECTED + " ";
         }
         text += &self.prompt(&message, &config);
@@ -1802,6 +1856,7 @@ impl Service {
             self.routines_all(stop);
             self.channels_all();
             self.answers_all();
+            self.work_tend();
             let waiting = self.store().pending_bots();
             for bot in waiting {
                 if self.flushing.taken(&bot) {

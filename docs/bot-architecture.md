@@ -287,7 +287,8 @@ Answers show each target with a `state`: that of its delivery (`queued`, `delive
 
 `room stop <room> <bot>` cancels what the room still has queued for the bot, and answers with its terminal.
 Leaving the room and deleting it cancel too. A message being typed at that moment may still arrive,
-but is cancelled instead of tried again if that fails. A turn already under way goes on; the daemon does not interrupt a program.
+but is cancelled instead of tried again if that fails. A turn already under way goes on, unless `--interrupt` is given: then the turn that a message of the room began in the
+bot is stopped too (Phase 16, "Stopping a bot"), and one that something else began is left alone.
 
 ### Room IPC
 
@@ -300,7 +301,7 @@ but is cancelled instead of tried again if that fails. A turn already under way 
 | `room.delete` | `id` | `deleted` |
 | `room.member.add` | `room`, `bot` | `room` |
 | `room.member.remove` | `room`, `bot` | `room`, `cancelled` |
-| `room.member.stop` | `room`, `bot` | `room`, `bot`, `cancelled`, `terminal` |
+| `room.member.stop` | `room`, `bot`, `interrupt` | `room`, `bot`, `cancelled`, `terminal`, `stopped` (`idle`, `turn` or `killed` with `interrupt`) |
 | `room.send` | `room`, `text`, `from` (`user`), `hop`, `turn_id`, `client_id`, `message_id` | `message`, `duplicate`, `routed`, `blocked` |
 | `room.history` | `room`, `limit` (100), `before` (a `seq`) | `room`, `messages` |
 
@@ -540,6 +541,7 @@ The tools themselves are in `src/tools/catalog.rs` since Phase 16, where `nighth
 | `start_coding` | `task.start` with `coding` (Phase 11): `job`, `description`, `folder`, `agent`, `cloud` (Phase 14) |
 | `check_subagent` | one job by `id`, or all under way |
 | `stop_subagent` | `task.stop` |
+| `stop_all` | `bot.stop` for this bot (Phase 16, "Stopping a bot") |
 | `list_bots`, `ask_bot` | `bot.list`, and `dm` with `ask` (Phase 11) |
 | `ask_person` | `choice.ask` with one question (Phase 15): `question`, `options`, `several` |
 | `remember` | `memory.propose` with one line (Phase 3) |
@@ -548,7 +550,7 @@ The tools themselves are in `src/tools/catalog.rs` since Phase 16, where `nighth
 | `read_skill` | `skill.show` (Phase 3) |
 
 A harness asks before it uses a tool. Those that only look, or only suggest what the person then decides about, need no question, so that a bot does not stand still
-there while nobody is at the machine: all but `task` and `stop_subagent`. `start_coding` is among them once the person chose who does coding work. `claude` has them
+there while nobody is at the machine: all but `task` and `stop_subagent`. `stop_all` is among them: it ends only the bot's own work. `start_coding` is among them once the person chose who does coding work. `claude` has them
 allowed in the bot's settings file. `codex` goes by what a tool says of itself, so they say that they destroy nothing and do not reach out of this app (`annotations`).
 A rule of the person's own that denies one still holds.
 
@@ -763,6 +765,7 @@ posted with who wrote it, and `@mentions` in it count; the hop and turn limits o
 | --- | --- | --- |
 | `--bot <id>` or `--room <id>` | who reads it | needed |
 | `--allow <id,...>` | who may write; `channel allow <name> <id,...>` changes it | needed |
+| `--owner <id,...>` | who of them is the person: their plain word to stop, to a bot with something to stop, stops the bot (Phase 16). Not for a room. `channel allow` keeps the owners who still may write, or takes new ones with `--owner` | nobody |
 | `--thread <ts>` | only that thread; its link goes before the channel's | the whole channel |
 | `--mention-only` | only what mentions the app, and what follows in a thread that it answers in | off |
 | `--notices` | how the bot's routines ended is posted there (not those with `--no-notify`) | off |
@@ -1516,10 +1519,14 @@ person sends it. Of a harness with a hook the screen is never taken.
 
 **Stopping.** `harness::terminal::stop` presses the registry's `stop_keys`, or else core's own stop key (`hc interrupt`; with a core that has none, `esc` for a program that reports
 and `ctrl+c` for one that does not). Then it looks: a program that reports has to leave `working`, and the screen of one that does not has to stand still for 2 seconds. What goes on
-after 10 seconds is ended with its terminal (`hc kill`). `Service::stop_terminal` is that for a bot, and what a command to stop a bot will call.
+after 10 seconds is ended with its terminal (`hc kill`). `Service::stop_terminal` is that for a bot, and what `bot stop` and `bot interrupt` call. A terminal whose status nobody
+can tell (`unknown`: claude or codex that still starts, a silent program that still settles) and that the daemon gave no turn is left alone: a stop key would end it for nothing.
+One that is `blocked` in the middle of work is stopped like one that works.
 
-**Steering.** What the person writes to a bot at work is typed at once where the registry says `steer_while_working` (`claude`, `codex`). Anywhere else the work is stopped as above
-and the message is typed with a line in front that says so. If the terminal had to be ended for that, the message goes to the next one. What bots, rooms, routines and channels send
+**Steering.** What the person writes to a bot at work is typed at once where the registry says `steer_while_working` (`codex`). Anywhere else the work is stopped as above
+and the message is typed with a line in front that says so. `claude` is among those: what is typed while it writes waits there for the end of its turn, as its structured adapter
+showed, so in a terminal its work is stopped for the message as in a session. If the terminal had to be ended for that, the message is the first one that the next terminal takes,
+before anything that waited longer, and still has that line in front. What bots, rooms, routines and channels send
 waits for the end of the turn, as before. A core that cannot show a screen stops nothing: the message waits.
 
 **Approvals.** A bot whose program says that it waits (`blocked`) is in `approval list` as `terminal:<bot>`, with `kind` and what it says (`reason`), and `keys`: whether
@@ -1546,9 +1553,58 @@ Only the tools that need no question anywhere (`replies::in_blocks`) are run, as
 tools returned is the bot's next message (kind `tool`). After 3 such turns in a row no more are run until something else was typed. This also holds for an answer that was taken
 from the screen, which is why only the person can turn it on.
 
+### Stopping a bot
+
+`bot stop <id>` (`bot.stop`) stops everything a bot is at, for good (`src/service/stops.rs`):
+
+- its turn: a session's `interrupt`, or `stop_terminal` in a terminal;
+- its subagents and coding jobs, whoever started them;
+- the runs of its routines that are under way. The routines stay, and come due again as they would;
+- what waits in its queue, follow-ups included;
+- what it handed to other bots (`dm`, `ask_bot`, what it said in a room) and is not over, with everything those bots started for it: their turn if it is the one that works on
+  the request, their subagents from that turn, what they asked of others in it. What another bot does for itself, or has waiting from somebody else, goes on.
+
+**The work tree.** `.state/work.jsonl` (`src/work.rs`) says what was started from what. A piece of work is `turn:<bot>:<message>` (a message and the turn it begins; kind
+`request` when another bot handed it over), `task:<id>` or `run:<id>`, with its `bot`, its `parent`, a `state` (`open`, `stopping`, `cancelled`, `done`) and `stopped_by`.
+The parent is the turn that the starting bot is at: the turn of its session, or the one the daemon follows in its terminal. It is written down when a bot sends a `dm` or a
+question, speaks in a room, or starts a job; when a job's report or a question's answer is queued (below the job or the question); and when a routine's run starts something.
+A message that nothing was started from is not in it. The daemon marks what came to its own end as `done` every 5 seconds and drops it once nothing is below it; what was
+stopped is dropped after a week. The file is one line per change and is written anew at a start once most of it is history.
+
+**In this order.** First everything the stop reaches is marked `stopping` on record, queued messages are cancelled, messages being typed are revoked, and the runs are skipped.
+From then on a bot whose turn is marked gets `stopped` for `dm`, `task.start` and `room.send`; tools from its answer are not run; and the answer to a question it asked is
+recorded as told and cancelled instead of delivered. Then the jobs are ended (no report goes to their bot) and the turns are stopped, each after a delivery to that bot that
+is under way. Then all of it is `cancelled`. Pending approvals of a stopped session turn go with it. The answer comes when that is done:
+
+| Field | |
+| --- | --- |
+| `stopped` | whether everything is confirmed as stopped |
+| `turns`, `tasks`, `runs`, `messages` | how many were stopped |
+| `remaining` | what is not confirmed: `kind` (`turn`, `task`, `cloud_task`), `bot`, `id`, `why` |
+
+A job in a cloud session that has begun is never claimed as stopped: its report is not waited for any more, and `remaining` names it with where to end it. A terminal
+that core cannot reach is named too; on record it is over all the same, and its turn starts nothing new. Nothing of it is taken up again: after a restart of the daemon a stop
+that was cut off is finished on record, and messages, jobs and runs that were stopped stay so.
+
+**Who and how.**
+
+- The person: `bot stop <id>`, or a message to the bot that is nothing but a word to stop while the bot has something to stop (`work::asks_to_stop`: `stop`, `stop all`,
+  `stop it`, `stop now`, `stop everything`, `stop that`, `please stop`, `멈춰`, `멈춰줘`, `그만`, `그만해`, `정지`, `중지`, `스톱` and a few more, whatever the case and with `.` or `!`
+  after it). That message is recorded and cancelled, never given to the bot, and `message.send` answers with `stopped`. Anything longer, or the word to a bot with nothing to
+  stop, is a message like any other.
+- An owner in a channel (`channel link --owner`): the same word there, also after a mention of the app. The outcome is posted in its thread. Nobody else's word does that.
+- The bot itself: the tool `stop_all`, which what every bot is told now names. A bot stops only its own work; `bot.stop` for another bot, or from a subagent, is `not_allowed`.
+  At a session's endpoint `bot` is always the session's bot. Called through the daemon, the tool is answered first (`stopping`) and the stop follows 300 ms later, so that
+  the turn does not end under the call that asked for it.
+
+Each of these leaves a notice in the bot's chat that says how it went, except `bot stop` by the person, whose answer says it.
+
+`bot interrupt <id>` (`bot.interrupt`, the person's) stops only what the bot is at now: `stopped` is `idle`, `turn` or `killed`. What it started goes on and what waits comes next.
+
 ### Trying them
 
-`tests/terminals.rs` runs a program that reports nothing and a harness of the registry against the core in memory: the first message, the status and where it comes from, answers by
+`tests/stops.rs` stops a bot whose work reaches into another bot and a subagent, with work of that bot's own beside; starts the daemon again; takes core away; and tries the
+words to stop. `tests/terminals.rs` runs a program that reports nothing and a harness of the registry against the core in memory: the first message, the status and where it comes from, answers by
 `reply` and from the screen, stopping, steering, long messages, tools and what the bot is told. `tests/sessions.rs` runs bots without terminals against the same stand-ins: delivery, answers, steering, approvals, resuming, the move of older bots, and failures; and who a request
 is taken for at a session's endpoint and by its process.
 
@@ -1574,6 +1630,10 @@ TRY_HARNESS=claude TRY_MODEL=haiku cargo test -p herdr-bot-daemon --test harness
 | `tool <name> [--json '<arguments>' \| <argument>=<value>...] [--bot <id>]` | the tool's own | | `tool`, `text`, `result` |
 | `reply <text> [--bot <id>]` | `bot.reply` | `bot`, `text`, `current` | `bot`, `message_id`, `duplicate`, and `accepted`: `session` when a turn takes it |
 | | `whoami` | `caller` | `who`, `id`, `by` |
+| `bot stop <id>` | `bot.stop` | `bot`, `caller` | `bot`, `stopped`, `turns`, `tasks`, `runs`, `messages`, `remaining`; or `stopping` for the bot's own call through the daemon |
+| `bot interrupt <id>` | `bot.interrupt` | `bot`, `caller` | `bot`, `stopped` |
+| `room stop <room> <bot> --interrupt` | `room.member.stop` | `interrupt` | also `stopped` |
+| `channel link\|allow --owner <id,...>` | `channel.link`, `channel.allow` | `owners` | `link` |
 
 ### Limits
 
@@ -1589,8 +1649,12 @@ TRY_HARNESS=claude TRY_MODEL=haiku cargo test -p herdr-bot-daemon --test harness
 - Subagents, coding work and the fresh runs of routines still start in terminals, with the harnesses that come with the app. A bot without a terminal can start them; they are not
   below a terminal of its own then.
 - A routine that waits for an event of herdr-core (a terminal's status) does not see a bot without a terminal.
-- There is no command yet that only interrupts a turn (`Service::stop_terminal` and a session's `interrupt` are there for it). Writing to the bot redirects it, and
-  `bot start --restart` ends its session.
+- A stop that could not be confirmed is not tried again by itself: `remaining` says what to look at. A terminal whose turn may still run keeps running until somebody
+  ends it; what it still asks of the daemon for that turn is refused.
+- A stop reaches what the daemon began or was asked for. What a harness runs by itself (its own background shells, its own subagents) ends with its turn or not, as the
+  harness has it. A turn that the person typed into a terminal themselves has no place in the work tree: what a bot starts from it is not tied to anything.
+- Words to stop are a fixed list in English and Korean. Anything else is read by the bot, which is told to call `stop_all`.
+- The window's Stop still ends the turn with `hc interrupt` itself; it does not call `bot stop` or `bot interrupt` yet.
 - A failure to open a session is retried like any failed delivery before the message is given up.
 - claude's turn is stopped for a message of the person's, so what it was writing ends with `[interrupted]`, and what it was running is stopped.
 - If a harness ends by itself, something it had started in a process group of its own can stay. When the daemon ends it, that is found and ended too, unless its parent had ended before.

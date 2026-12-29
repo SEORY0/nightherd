@@ -34,7 +34,7 @@ pub const BASE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/prompt
 const MAX_BASE_BYTES: u64 = 16 * 1024;
 
 /// The tools in the order the bot is told of them, with what each line is for.
-const GUIDE: [(&[&str], &str); 8] = [
+const GUIDE: [(&[&str], &str); 9] = [
     (
         &["ask_person"],
         "show the person a question with answers to pick from, when only they can decide. End your turn afterwards.",
@@ -42,6 +42,10 @@ const GUIDE: [(&[&str], &str); 8] = [
     (
         &["task", "check_subagent", "stop_subagent"],
         "start, look at or stop background work.",
+    ),
+    (
+        &["stop_all"],
+        "halt all of your work when the person wants everything stopped.",
     ),
     (
         &["start_coding"],
@@ -261,7 +265,7 @@ mod tests {
         let all: Vec<_> = catalog::all().iter().map(|tool| tool.name).collect();
         assert_eq!(named.len(), all.len(), "{named:?}");
         assert!(all.iter().all(|name| named.iter().any(|n| n == name)));
-        assert!(!guide.contains("stop_all"));
+        assert!(guide.contains("- stop_all: halt all of your work when the person wants everything stopped."));
     }
 
     #[test]
@@ -346,8 +350,8 @@ mod tests {
         assert_eq!(base(&home), (BASE.trim_end().to_owned(), None));
         assert!(BASE.starts_with("# How you work"));
         // Nothing in it names what is not there yet.
+        assert!(BASE.contains("stop_all"));
         for later in [
-            "stop_all",
             "vault",
             "connector",
             "browser",

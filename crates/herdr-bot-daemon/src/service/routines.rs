@@ -682,6 +682,15 @@ impl Service {
             };
             (Some(store.enqueue(new, now)?.0.message_id), None)
         };
+        // The run, and what it began: a stop of the bot ends both.
+        let of_run = crate::work::run(&run.id);
+        store.work.add(&of_run, crate::work::Kind::Run, &routine.bot, None, now)?;
+        if let Some(message) = &message_id {
+            store.work.add(&crate::work::turn(&routine.bot, message), crate::work::Kind::Turn, &routine.bot, Some(of_run.clone()), now)?;
+        }
+        if let Some(task) = &task {
+            store.work.add(&crate::work::task(task), crate::work::Kind::Task, &routine.bot, Some(of_run), now)?;
+        }
         // First: cut off in between, it counts twice and not never.
         if !run.counted {
             store.routines.count(&routine.id, now)?;
@@ -969,7 +978,7 @@ fn clip(text: &str, max: usize) -> String {
 }
 
 /// What an attempt starts goes by this key, so that it is started once.
-fn run_key(run: &Run) -> String {
+pub(super) fn run_key(run: &Run) -> String {
     format!("routine:{}:{}", run.id, run.attempt)
 }
 

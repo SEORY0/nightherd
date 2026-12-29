@@ -448,6 +448,11 @@ fn drive_rooms(home: &Path) {
     assert_eq!(json(home, &["room", "delete", "design"])["deleted"], "design");
     assert_eq!(text(home, &["room", "list"]).lines().count(), 1);
     assert_eq!(json(home, &["room", "show", "design"])["code"], "not_found");
+    // Nothing of cy's waits or runs. Whether its terminal is at something, only core could say.
+    let stopped = json(home, &["bot", "stop", "cy"]);
+    assert_eq!((&stopped["bot"], &stopped["messages"], &stopped["tasks"]), (&json!("cy"), &json!(0), &json!(0)), "{stopped}");
+    assert_eq!(json(home, &["bot", "stop", "nobody"])["code"], "not_found");
+    assert_eq!(run(home, &["bot", "interrupt"]).status.code(), Some(2));
     text(home, &["bot", "delete", "cy"]);
 }
 

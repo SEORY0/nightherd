@@ -1217,3 +1217,84 @@ fn a_harness_that_shortened_the_conversation_is_told_again_how_it_works() {
     fakes.turn("a", "and now?");
     assert!(!fakes.told().iter().any(|text| text.contains("# How you work")));
 }
+
+#[test]
+fn a_bot_without_a_terminal_is_stopped_and_stops_itself_from_inside_its_turn() {
+    let fakes = Fakes::new("claude");
+    fakes.service().served();
+    fakes.ok("bot.create", json!({"id": "a"}));
+    fakes.ok("bot.create", json!({"id": "b"}));
+    let notices = || {
+        let entries = fakes.entries("a").into_iter();
+        let notices = entries.filter(|entry| entry["message"]["kind"] == "notice");
+        notices
+            .map(|entry| entry["message"]["text"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    fakes.send("a", "<<slow>>");
+    fakes.until("work", || fakes.status("a") == "working");
+    let handed = fakes.ok("dm", json!({"from": "a", "to": "b", "text": "for you"}));
+    let waits = fakes.ok("dm", json!({"from": "b", "to": "a", "text": "later"}));
+
+    // The tool `stop_all`, called in the turn that is to end: it is answered
+    // first, and then the turn ends under it. Whoever it names, it is this bot.
+    let (address, ..) = fakes.started();
+    let answered = at(&address.unwrap(), "bot.stop", json!({"bot": "b"}));
+    assert!(answered.ok, "{answered:?}");
+    assert_eq!(answered.body, json!({"bot": "a", "stopping": true}));
+    fakes.until("the stop", || {
+        fakes.status("a") == "idle" && !notices().is_empty()
+    });
+    let replies = fakes.replies("a");
+    assert_eq!(replies[0]["text"], "Hel\n\n[interrupted]", "{replies:?}");
+    assert_eq!(
+        fakes.state("a", &waits["message"]["message_id"]),
+        "cancelled"
+    );
+    assert_eq!(
+        fakes.state("b", &handed["message"]["message_id"]),
+        "cancelled"
+    );
+    let told = notices();
+    assert!(
+        told[0].starts_with("The bot stopped all of its work. Stopped: 1 turn, 2 waiting messages."),
+        "{told:?}"
+    );
+
+    // The person stops it, and what it asked them about goes with the turn.
+    let sent = fakes.send("a", "<<ask>>");
+    assert_eq!(sent["delivery"]["outcome"], "delivered", "{sent}");
+    fakes.until("the question", || fakes.status("a") == "blocked");
+    assert_eq!(fakes.session("a")["approvals"], 1);
+    let stopped = fakes.ok("bot.stop", json!({"bot": "a"}));
+    assert_eq!(
+        (&stopped["stopped"], &stopped["turns"]),
+        (&json!(true), &json!(1)),
+        "{stopped}"
+    );
+    let list = fakes.ok("approval.list", json!({}));
+    assert_eq!(list["approvals"], json!([]), "{list}");
+    fakes.until("its end", || fakes.status("a") == "idle");
+
+    // Only the turn: what waits comes next.
+    fakes.send("a", "<<slow>>");
+    fakes.until("work", || fakes.status("a") == "working");
+    let next = fakes.ok("dm", json!({"from": "b", "to": "a", "text": "and now"}));
+    let stopped = fakes.ok("bot.interrupt", json!({"bot": "a"}));
+    assert_eq!(stopped["stopped"], "turn", "{stopped}");
+    assert_eq!(fakes.state("a", &next["message"]["message_id"]), "queued");
+    assert_eq!(
+        fakes.ok("bot.interrupt", json!({"bot": "a"}))["stopped"],
+        "idle"
+    );
+    // A stop word from the person does the same as the command.
+    let flushed = json!(fakes.service().flush_bot("a", true).unwrap());
+    assert_ne!(flushed["outcome"], "empty", "{flushed}");
+    fakes.until("work", || fakes.status("a") != "idle" || fakes.replies("a").len() > 3);
+    fakes.send("a", "<<slow>>");
+    fakes.until("work", || fakes.status("a") == "working");
+    let sent = fakes.ok("message.send", json!({"bot": "a", "text": "그만"}));
+    assert_eq!(sent["stopped"]["stopped"], true, "{sent}");
+    assert_eq!(sent["message"]["state"], "cancelled");
+    fakes.until("its end", || fakes.status("a") == "idle");
+}

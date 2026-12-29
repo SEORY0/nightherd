@@ -32,6 +32,7 @@ use crate::tasks::Tasks;
 use crate::rooms::{Rooms, delivery_prefix};
 use crate::routines::{Routines, says_nothing};
 use crate::time;
+use crate::work::WorkTree;
 
 /// `hc send` takes the text as one argument, and Windows caps a command line at 32,767 characters.
 pub const MAX_TEXT_BYTES: usize = 24_000;
@@ -383,6 +384,7 @@ pub struct Store {
     pub tasks: Tasks,
     pub routines: Routines,
     pub channels: Channels,
+    pub work: WorkTree,
     _lock: FileLock,
 }
 
@@ -407,6 +409,7 @@ impl Store {
             tasks: Tasks::open(state.join("tasks"))?,
             routines: Routines::open(state.join("routines"))?,
             channels: Channels::open(state.join("channels"), now)?,
+            work: WorkTree::open(state.join("work.jsonl"))?,
             _lock: lock,
         };
         for id in registry::trashed(home)? {
@@ -948,6 +951,7 @@ impl Store {
         self.tasks.forget_bot(bot)?;
         self.routines.forget_bot(bot)?;
         self.channels.forget(&Reader::Bot(bot.to_owned()), now)?;
+        self.work.forget_bot(bot, now)?;
         self.logs.remove(bot);
         match fs::remove_file(self.path(bot)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),

@@ -13,9 +13,10 @@ use super::{Service, ServiceError};
 use crate::config::{Autonomy, BotConfig};
 use crate::registry;
 use crate::settings::Settings;
-use crate::store::{Kind, Message, NewMessage, State, Store, Trail, preview};
+use crate::store::{Event, Kind, Message, NewMessage, State, Store, Trail, preview};
 use crate::tasks::MAX_CHAIN;
 use crate::time;
+use crate::work;
 
 /// Questions one bot may have open.
 const MAX_ASKED: usize = 8;
@@ -168,7 +169,22 @@ impl Service {
             client_id: Some(question.message_id.clone()),
             trail: Some(Trail { outside: asked.outside || store.outside(&question.bot), ..asked }),
         };
-        store.enqueue(new, self.now())?;
+        // Whoever asked was stopped, and wants nothing from it any more: the
+        // answer is on record as told, and goes nowhere.
+        let asked_in = work::turn(&question.bot, &question.message_id);
+        let silent = store.work.silenced(&asked_in, &question.from);
+        let now = self.now();
+        let (answer, duplicate) = store.enqueue(new, now)?;
+        if silent && answer.state == State::Queued {
+            store.change(&answer.bot, &answer.message_id, Event::Cancelled, now, |m| {
+                m.state = State::Cancelled;
+                m.next_attempt_ms = None;
+                m.last_error = Some("the work that asked was stopped".into());
+            })?;
+        } else if !duplicate && store.work.find(&asked_in).is_some() {
+            // What the asker does with the answer goes on from the question.
+            store.work.add(&work::turn(&answer.bot, &answer.message_id), work::Kind::Turn, &answer.bot, Some(asked_in), now)?;
+        }
         Ok(())
     }
 

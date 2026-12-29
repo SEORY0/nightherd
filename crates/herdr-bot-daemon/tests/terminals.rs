@@ -763,24 +763,86 @@ fn stop_keys_of_the_registry_stop_a_harness_and_a_stubborn_one_is_ended() {
     let sent = rig.ok("message.send", json!({"bot": "b", "text": "Wait"}));
     assert_eq!(sent["delivery"], Value::Null, "{sent}");
     assert!(!rig.core.state().terminals.contains_key(&b));
+    // Something else waits longer. The message that work was stopped for
+    // still comes first in the next terminal, and says that it stopped it.
     assert_eq!(flush(&rig, "b"), "starting");
+    let next = terminal(&rig, "b")["address"].as_str().unwrap().to_owned();
+    rig.core.set_status(&next, Status::Idle);
+    assert_eq!(flush(&rig, "b"), "delivered");
+    let typed = last(&rig, &next);
+    assert!(typed.contains("[nightherd] This message came while you were working, and stopped you."), "{typed}");
+    assert!(typed.ends_with("Wait"), "{typed}");
+    // Said once: the next message is one like any other.
+    rig.core.set_status(&next, Status::Idle);
+    send(&rig, "b", "Next");
+    assert_eq!(flush(&rig, "b"), "delivered");
+    assert!(!last(&rig, &next).contains("stopped you"), "{}", last(&rig, &next));
 }
 
 #[test]
-fn claude_takes_the_persons_message_while_it_works_and_resumes_its_conversation() {
+fn a_terminal_that_nobody_gave_work_is_not_stopped_while_nothing_says_what_it_is_at() {
+    let rig = rig();
+    // claude that still starts: it reports nothing yet.
+    rig.ok("bot.create", json!({"id": "c"}));
+    let c = started(&rig, "c");
+    assert_eq!(terminal(&rig, "c")["status"], "unknown");
+    let stopped = rig.ok("bot.interrupt", json!({"bot": "c"}));
+    assert_eq!(stopped["stopped"], "idle");
+    // And a silent program that still settles.
+    let a = silent(&rig, "a");
+    assert_eq!(rig.ok("bot.interrupt", json!({"bot": "a"}))["stopped"], "idle");
+    let state = rig.core.state();
+    for t in [&c, &a] {
+        assert_eq!((state.terminals[t].keys.len(), state.terminals[t].interrupts), (0, 0));
+    }
+    drop(state);
+
+    // One that waits for the person in the middle of work is stopped all the same.
+    send(&rig, "c", "Go");
+    rig.core.set_status(&c, Status::Idle);
+    assert_eq!(flush(&rig, "c"), "delivered");
+    rig.core.set_status(&c, Status::Blocked);
+    rig.core.state().terminals.get_mut(&c).unwrap().stops_on = vec!["esc".into()];
+    assert_eq!(rig.ok("bot.interrupt", json!({"bot": "c"}))["stopped"], "turn");
+    assert_eq!(rig.core.state().terminals[&c].keys, [["esc"]]);
+}
+
+#[test]
+fn claude_is_stopped_for_the_persons_message_and_resumes_its_conversation() {
     let mut rig = rig();
     rig.ok("bot.create", json!({"id": "c"}));
     let c = rig.start("c");
     send(&rig, "c", "Go");
     assert_eq!(flush(&rig, "c"), "delivered");
     assert_eq!(terminal(&rig, "c")["status"], "working");
+    // What is typed while claude writes would wait there for the end of its
+    // turn. So its work is stopped first, with its own key, as in a session.
+    rig.core.state().terminals.get_mut(&c).unwrap().stops_on = vec!["esc".into()];
     let sent = rig.ok(
         "message.send",
         json!({"bot": "c", "text": "One more thing"}),
     );
     assert_eq!(sent["delivery"]["outcome"], "delivered", "{sent}");
-    assert!(last(&rig, &c).starts_with("One more thing"));
-    assert_eq!(rig.core.state().terminals[&c].interrupts, 0);
+    assert!(
+        last(&rig, &c).starts_with("[nightherd] This message came while you were working"),
+        "{}",
+        last(&rig, &c)
+    );
+    assert!(last(&rig, &c).contains("One more thing"));
+    assert_eq!(rig.core.state().terminals[&c].keys, [["esc"]]);
+    assert_eq!(terminal(&rig, "c")["capabilities"]["steer"], "interrupt_and_redirect");
+
+    // codex takes what is typed into its work: nothing is stopped for it.
+    rig.ok("bot.create", json!({"id": "x", "harness": "codex"}));
+    let x = rig.start("x");
+    send(&rig, "x", "Go");
+    assert_eq!(flush(&rig, "x"), "delivered");
+    let sent = rig.ok("message.send", json!({"bot": "x", "text": "And this"}));
+    assert_eq!(sent["delivery"]["outcome"], "delivered", "{sent}");
+    assert!(last(&rig, &x).starts_with("And this"), "{}", last(&rig, &x));
+    let state = rig.core.state();
+    assert_eq!((state.terminals[&x].keys.len(), state.terminals[&x].interrupts), (0, 0));
+    drop(state);
 
     // Its hook names the conversation; the daemon remembers it over a restart of its own.
     rig.ok("bot.prompt", json!({"bot": "c", "session": "0b1e-22"}));

@@ -1240,7 +1240,7 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   screen that stood still), with the program's `title`, `msg` and `progress` if it has them. A turn that ends
   without an answer leaves what the terminal showed, marked as taken from the screen; that is never sent to a
   channel or another bot by itself. What the person writes reaches a bot at work at once, into its work or after
-  stopping it; a message too long to type (up to 256 KiB) arrives as a file to read. In the harness file,
+  stopping it (claude is stopped for it, in a terminal as without one); a message too long to type (up to 256 KiB) arrives as a file to read. In the harness file,
   `"terminal": {"ready": "^> ?$", "stop_keys": ["esc"], "resume_args": ["--resume", "{session}"],
   "mcp_config_option": "--mcp-config", "steer_while_working": true, "approval_keys": {"allow": ["y"], "deny": ["n"]}}`
   says how a program behaves there; all are optional. A bot that waits in its terminal shows in `approval list`
@@ -1253,6 +1253,14 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   does not report it. Both act for the bot that runs them; `--bot <id>` is for the person. The daemon knows a bot by
   its process, so what is the person's (settings, approvals, another bot's files, writing as the person) is refused
   to it and noted in `.state/refused.jsonl` of the bots' home.
+  `nightherd-botd bot stop <id>` stops all of a bot's work for good: its turn, its subagents and coding jobs, the
+  runs of its routines (the routines stay), what waits for it, and what it handed to other bots with all they
+  started for it; what those bots do for themselves goes on. It answers when that is confirmed, and says what
+  is not (a cloud session cannot be stopped from here). A message to the bot that is only `stop`, `stop all`,
+  `멈춰` or `그만` does the same while the bot has something to stop, as does that word from an owner of a
+  channel (`channel link ... --owner <id,...>`). A bot stops its own work with the tool `stop_all`, never
+  another bot's. `bot interrupt <id>` stops only the turn under way, and `room stop <room> <bot> --interrupt`
+  the turn that a message of the room began.
   Every bot is told how to work before anything else. The person can replace that text for all bots with
   `.shared/prompts/base.md` in the bots' home; `nightherd-botd bot context <id>` shows what a bot is told.
   What a bot asks with answers to pick from is a card in its chat (`nightherd-botd choice list` has those that

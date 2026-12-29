@@ -621,6 +621,43 @@ impl Service {
             .filter(|status| *status != SessionStatus::Exited)
     }
 
+    /// The message that began the turn under way in the bot's session. Takes
+    /// neither the store nor events in.
+    pub(super) fn session_turn(&self, bot: &str) -> Option<String> {
+        let live = self.live(bot)?;
+        let state = live.state.lock().unwrap();
+        state.turn.as_ref().map(|turn| turn.id.clone())
+    }
+
+    /// Whether the bot's session is at something, as it says now.
+    pub(super) fn session_busy(&self, bot: &str) -> bool {
+        self.live(bot).is_some_and(|live| busy(live.session.status()))
+    }
+
+    /// Stops the turn under way in the bot's session, and returns once it has
+    /// stopped: what it wrote so far is its answer, marked as cut off, and
+    /// nobody waits for the person's word on its tools any more. `Idle` when
+    /// nothing was under way.
+    pub(super) fn interrupt_session(&self, bot: &str) -> Result<harness::Stopped, ServiceError> {
+        self.pump();
+        let Some(live) = self.live(bot).filter(|live| busy(live.session.status())) else {
+            return Ok(harness::Stopped::Idle);
+        };
+        let stopped = live.session.interrupt(harness::REDIRECT_WAIT).map_err(failed)?;
+        self.pump();
+        if stopped == harness::Stopped::Killed {
+            // Its processes were ended. The next message opens another one,
+            // which goes on with the conversation.
+            self.close_session(bot, true);
+        }
+        self.sessions
+            .approvals
+            .lock()
+            .unwrap()
+            .retain(|approval| approval.bot != bot);
+        Ok(stopped)
+    }
+
     /// What `bot.status`, `bot.list` and `overview` say of a bot without a
     /// terminal; null for one in a terminal. Takes neither the store nor events in.
     pub(super) fn session_json(&self, config: &BotConfig) -> Value {

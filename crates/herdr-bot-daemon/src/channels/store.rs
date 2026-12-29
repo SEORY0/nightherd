@@ -49,6 +49,9 @@ pub struct Link {
     pub reader: Reader,
     /// The messenger's ids of who may write to the bot here. Nobody else can.
     pub allow: Vec<String>,
+    /// Those of them who are the person: their word to stop stops the bot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owners: Vec<String>,
     /// Only messages that mention the app, and what follows in their threads.
     pub mention_only: bool,
     /// How routines of the bot ended is posted here too.

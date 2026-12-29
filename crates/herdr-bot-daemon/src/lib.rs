@@ -38,6 +38,7 @@ pub mod store;
 pub mod tasks;
 pub mod time;
 pub mod tools;
+pub mod work;
 
 pub use config::{BotConfig, BotManifest};
 pub use ipc::{Endpoint, Request, Response};

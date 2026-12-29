@@ -182,7 +182,10 @@ pub fn built_in() -> Vec<Harness> {
                 stop_keys: strings(&["esc"]),
                 resume_args: strings(&["--resume", SESSION]),
                 mcp_config_option: Some("--mcp-config".into()),
-                steer_while_working: true,
+                // What is typed while it writes waits there for the end of its
+                // turn, as its structured adapter showed. So its work is
+                // stopped for the person's message, as in a session.
+                steer_while_working: false,
                 reply_hook: Some(ReplyHook::Claude),
                 ..Terminal::default()
             }),
