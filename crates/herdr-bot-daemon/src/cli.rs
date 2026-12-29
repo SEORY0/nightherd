@@ -15,6 +15,7 @@ use herdr_bot_daemon::shell::quoted;
 use herdr_bot_daemon::store::new_message_id;
 use herdr_bot_daemon::{BotHome, Request, Response, Service, VERSION, autostart, daemon, ipc, replies, time};
 
+mod approvals;
 mod background;
 mod choices;
 mod knowledge;
@@ -43,7 +44,14 @@ Daemon
 Bots
   bot create <id> [options] [-- <program> <args>...]
       --name <name>         shown name (default: the id)
-      --harness <name>      claude (default), codex, or any name with a program after --
+      --harness <name>      claude (default), codex, another one of `harness list`,
+                            or any name with a program after --
+      --driver <how>        structured: the daemon talks to the harness by its own
+                            protocol, without a terminal; acp: the same by the Agent
+                            Client Protocol, also for a program after --; terminal:
+                            it is typed to in a herdr-core terminal. Default:
+                            structured where the harness is verified for it and has
+                            no program of your own, else terminal. Only you set it
       --model <model>       for claude and codex
       --autonomy <how>      ask (default): it asks as claude or codex does by itself;
                             edits: it changes files where it works, and asks for the
@@ -67,15 +75,17 @@ Bots
                             --no-command goes back to the harness's own program
   bot list
   bot show <id>
-  bot status <id>           its terminal: working, blocked, done, idle, error or unknown
+  bot status <id>           its session: idle, working, blocked, error or none; or
+                            its terminal: working, blocked, done, idle, error or unknown
   bot context <id>          what it is told of its part, persona, memory and skills
-  bot start <id>            start its terminal if it has none
+  bot start <id>            open its session or start its terminal if it has none
       [--restart]           end the running one first
   bot delete <id>           remove its directory, queue and history
       [--kill]              end its terminal too
 
 Messages
-  send <bot> <text>         queue a message; it is typed once the bot is idle or done
+  send <bot> <text>         queue a message; it is typed once the bot is idle or done.
+                            A bot with a session gets yours at once, also at work
   dm <to> <text> --from <bot>
                             the same, from one bot to another
       --ask                 the answer comes back to that bot as a message
@@ -203,6 +213,8 @@ impl Context {
             }
             let options = ServiceOptions {
                 lock_wait: Duration::from_millis(100),
+                // A session lives in the daemon: a command by itself only queues for one.
+                sessions: false,
                 ..Default::default()
             };
             match Service::open(&self.home, Arc::new(self.core()), options) {
@@ -336,7 +348,21 @@ fn run(mut args: Vec<String>) -> Result<()> {
     if ["help", "--help", "-h"].contains(&command.as_str())
         || args.iter().take_while(|a| *a != "--").any(asks_help)
     {
-        out(&HELP.replace("%MORE%", &format!("{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n", choices::HELP, knowledge::HELP, library::HELP, harness::HELP, tasks::HELP, routines::HELP, channels::HELP, background::HELP)));
+        out(&HELP.replace(
+            "%MORE%",
+            &format!(
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                choices::HELP,
+                approvals::HELP,
+                knowledge::HELP,
+                library::HELP,
+                harness::HELP,
+                tasks::HELP,
+                routines::HELP,
+                channels::HELP,
+                background::HELP
+            ),
+        ));
         return Ok(());
     }
     if ["version", "--version", "-V"].contains(&command.as_str()) {
@@ -359,8 +385,31 @@ fn run(mut args: Vec<String>) -> Result<()> {
         json,
         direct: Cell::new(false),
     };
-    let group = ["bot", "choice", "queue", "room", "core", "soul", "memory", "skill", "change", "library", "harness", "task", "routine", "channel", "settings", "autostart"].contains(&command.as_str());
-    let action = if group && !args.is_empty() { args.remove(0) } else { String::new() };
+    let group = [
+        "bot",
+        "choice",
+        "approval",
+        "queue",
+        "room",
+        "core",
+        "soul",
+        "memory",
+        "skill",
+        "change",
+        "library",
+        "harness",
+        "task",
+        "routine",
+        "channel",
+        "settings",
+        "autostart",
+    ]
+    .contains(&command.as_str());
+    let action = if group && !args.is_empty() {
+        args.remove(0)
+    } else {
+        String::new()
+    };
     let context = &mut context;
     match (command.as_str(), action.as_str()) {
         ("serve", _) => serve(context, args),
@@ -378,6 +427,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
         ("send", _) => send(context, args),
         ("dm", _) => dm(context, args),
         ("choice", _) => choices::run(context, &action, args),
+        ("approval", _) => approvals::run(context, &action, args),
         ("queue", "list") => queue_list(context, args),
         ("queue", "flush") => queue_flush(context, args),
         ("history", _) => history(context, args),
@@ -489,12 +539,26 @@ fn core_status(context: &mut Context, args: Vec<String>) -> Result<()> {
 // Bots
 
 fn bot_write(context: &mut Context, args: Vec<String>, op: &str) -> Result<()> {
-    let values = ["name", "harness", "model", "autonomy", "cwd", "label", "memory-updates", "reflect-every", "about", "color", "shape", "packs"];
+    let values = [
+        "name",
+        "harness",
+        "driver",
+        "model",
+        "autonomy",
+        "cwd",
+        "label",
+        "memory-updates",
+        "reflect-every",
+        "about",
+        "color",
+        "shape",
+        "packs",
+    ];
     let args = Args::parse(args, &values, &["no-command"])?;
     context.json |= args.switch("json");
     let [id] = args.exactly(["id"])?;
     let mut request = by_caller(Request::new(op).with("id", id));
-    for name in ["name", "harness", "autonomy"] {
+    for name in ["name", "harness", "driver", "autonomy"] {
         if let Some(value) = args.value(name) {
             request = request.with(name, value);
         }
@@ -578,7 +642,7 @@ fn bot_context(context: &mut Context, args: Vec<String>) -> Result<()> {
 fn bot_status(context: &mut Context, args: Vec<String>) -> Result<()> {
     let ([id], _) = plain(context, args, ["id"], &[], &[])?;
     context.show(&Request::new("bot.status").with("id", id), |body| {
-        terminal(&body["terminal"])
+        running(body)
     })
 }
 
@@ -588,8 +652,12 @@ fn bot_start(context: &mut Context, args: Vec<String>) -> Result<()> {
         .with("id", id)
         .with("restart", args.switch("restart"));
     context.show(&request, |body| {
-        let how = if body["started"] == true { "started" } else { "already running" };
-        format!("{how}: {}", terminal(&body["terminal"]))
+        let how = if body["started"] == true {
+            "started"
+        } else {
+            "already running"
+        };
+        format!("{how}: {}", running(body))
     })
 }
 
@@ -642,9 +710,12 @@ fn or_stdin(mut text: String) -> Result<String> {
     Ok(text)
 }
 
-/// Says which core terminal asks, for what only the person may do.
+/// Says which core terminal asks, for what only the person may do; or which
+/// bot's session, which has no terminal.
 fn by_caller(request: Request) -> Request {
-    let caller = std::env::var("HC_TERMINAL_ID").ok().filter(|id| !id.is_empty());
+    let named = |name: &str| std::env::var(name).ok().filter(|id| !id.is_empty());
+    let caller =
+        named("HC_TERMINAL_ID").or_else(|| named(herdr_bot_daemon::service::SESSION_VARIABLE));
     request.with("caller", caller)
 }
 
@@ -934,6 +1005,28 @@ fn reached(message: &Value) -> String {
     });
     let targets = targets.collect::<Vec<_>>().join(", ");
     if targets.is_empty() { "to nobody".into() } else { format!("to {targets}") }
+}
+
+/// Where a bot runs, and how it does: its session, or its terminal.
+fn running(body: &Value) -> String {
+    let session = &body["session"];
+    if !session.is_object() {
+        return terminal(&body["terminal"]);
+    }
+    let mut line = format!(
+        "{} session {}",
+        word(&session["harness"]),
+        word(&session["status"])
+    );
+    if let Some(waiting) = session["approvals"].as_u64().filter(|waiting| *waiting > 0) {
+        line.push_str(&format!(
+            " ({waiting} to approve: nightherd-botd approval list)"
+        ));
+    }
+    if session["error"].is_string() {
+        line.push_str(&format!(": {}", word(&session["error"])));
+    }
+    line
 }
 
 fn terminal(terminal: &Value) -> String {

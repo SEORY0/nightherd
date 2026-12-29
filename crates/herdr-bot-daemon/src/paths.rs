@@ -105,6 +105,11 @@ impl BotHome {
         self.shared_dir().join("harnesses")
     }
 
+    /// What is known of the bots' sessions without a terminal, one `<bot>.json` each.
+    pub fn sessions_dir(&self) -> PathBuf {
+        self.state_dir().join("sessions")
+    }
+
     pub fn ensure(&self) -> io::Result<()> {
         fs::create_dir_all(&self.root)
     }

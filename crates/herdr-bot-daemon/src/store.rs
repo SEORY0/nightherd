@@ -35,6 +35,16 @@ use crate::time;
 
 /// `hc send` takes the text as one argument, and Windows caps a command line at 32,767 characters.
 pub const MAX_TEXT_BYTES: usize = 24_000;
+/// A session without a terminal takes a message over a pipe. More than this belongs in a file.
+pub const MAX_SESSION_TEXT_BYTES: usize = 256 * 1024;
+/// How much of what was said before a new session is told.
+const RECENT_ENTRIES: usize = 400;
+const RECENT_SAID: usize = 20;
+const RECENT_BYTES: usize = 16_000;
+const RECENT_EACH_CHARS: usize = 2_000;
+/// Why a message is given up that was on its way when the daemon stopped.
+pub const UNCERTAIN: &str = "the daemon stopped while the bot's program was taking this message, so nobody knows whether it arrived. \
+                             Look at what the bot did, and send it again if it did not";
 const PREVIEW_CHARS: usize = 160;
 const MAX_KEY_BYTES: usize = 128;
 /// A room delivery's key holds a room id, a message id and a bot id.
@@ -77,6 +87,8 @@ pub enum Kind {
     /// A question to the person with answers to pick from, and what they
     /// picked (see `service::choices`).
     Choice,
+    /// What the daemon tells the person in the bot's chat. The bot never reads it.
+    Notice,
 }
 
 /// What a history line records.
@@ -98,6 +110,9 @@ pub enum Event {
     Revoked,
     /// Found half-delivered after a restart and queued again.
     Recovered,
+    /// Found half-delivered to a session without a terminal after a restart. It
+    /// may have arrived, so it is given up instead of sent twice.
+    Uncertain,
     /// This bot wrote to `message.bot`.
     Sent,
     /// This bot ended a turn with these words, for the person, or asks them something.
@@ -158,6 +173,9 @@ pub struct Message {
     /// The terminal of the last attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<String>,
+    /// The last attempt went to a session without a terminal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session: bool,
     /// Why it is cancelled instead of being queued again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked: Option<String>,
@@ -184,6 +202,7 @@ impl Message {
             last_error: None,
             trail: None,
             terminal: None,
+            session: false,
             revoked: None,
             created_at: at.clone(),
             updated_at: at,
@@ -335,7 +354,7 @@ impl Turns {
                 *self = Self { reflecting: true, ..Self::default() };
             }
             (Event::Delivered, _) => self.delivered += 1,
-            (Event::Replied, Kind::Routine | Kind::Choice) => {}
+            (Event::Replied, Kind::Routine | Kind::Choice | Kind::Notice) => {}
             (Event::Replied, _) if self.reflecting => self.reflecting = false,
             (Event::Replied, _) => self.replied += 1,
             _ => {}
@@ -357,7 +376,8 @@ pub struct Store {
 impl Store {
     /// `None` while another process owns the store. Finishes what a crash
     /// interrupted: half-done deletions, and deliveries whose outcome nobody
-    /// recorded, which are queued again.
+    /// recorded. To a terminal they are queued again: nothing is typed twice
+    /// there. A session without one may have taken the message.
     pub fn try_open(home: &BotHome, now: u64) -> io::Result<Option<Self>> {
         let state = home.state_dir();
         create_private_dir(&state)?;
@@ -418,15 +438,23 @@ impl Store {
     }
 
     fn recover(&mut self, now: u64) -> io::Result<()> {
-        let stuck: Vec<(String, String)> = self
+        let stuck: Vec<(String, String, bool)> = self
             .logs
             .iter()
             .flat_map(|(bot, log)| {
                 let stuck = log.messages.iter().filter(|m| m.state == State::Delivering);
-                stuck.map(|m| (bot.clone(), m.message_id.clone()))
+                stuck.map(|m| (bot.clone(), m.message_id.clone(), m.session))
             })
             .collect();
-        for (bot, id) in stuck {
+        for (bot, id, session) in stuck {
+            if session {
+                self.change(&bot, &id, Event::Uncertain, now, |m| {
+                    m.state = State::Failed;
+                    m.next_attempt_ms = None;
+                    m.last_error = Some(UNCERTAIN.into());
+                })?;
+                continue;
+            }
             self.change(&bot, &id, Event::Recovered, now, |m| {
                 m.state = State::Queued;
                 m.next_attempt_ms = None;
@@ -457,8 +485,19 @@ impl Store {
     /// Queues a message, or returns the one already stored under the same
     /// `message_id`, or `client_id` from the same sender, with `true`.
     pub fn enqueue(&mut self, new: NewMessage, now: u64) -> io::Result<(Message, bool)> {
+        self.enqueue_within(new, now, MAX_TEXT_BYTES)
+    }
+
+    /// The same for a text of up to `max` bytes: more than a terminal takes fits
+    /// a session without one.
+    pub fn enqueue_within(
+        &mut self,
+        new: NewMessage,
+        now: u64,
+        max: usize,
+    ) -> io::Result<(Message, bool)> {
         validate_bot_id(&new.bot)?;
-        validate_text(&new.text)?;
+        validate_length(&new.text, max)?;
         for key in [&new.message_id, &new.client_id].into_iter().flatten() {
             let room = new.kind == Kind::Room;
             validate_key(key, if room { MAX_ROOM_KEY_BYTES } else { MAX_KEY_BYTES })?;
@@ -514,6 +553,76 @@ impl Store {
         };
         self.append(bot, Event::Replied, message, now)?;
         Ok((id, true))
+    }
+
+    /// Records something the daemon tells the person in the chat of `bot`.
+    /// `false` if that id is recorded already.
+    pub fn notice(&mut self, bot: &str, id: &str, text: &str, now: u64) -> io::Result<bool> {
+        validate_bot_id(bot)?;
+        validate_message_id(id)?;
+        if self
+            .logs
+            .get(bot)
+            .is_some_and(|log| log.replies.contains(id))
+        {
+            return Ok(false);
+        }
+        let message = Message {
+            state: State::Delivered,
+            ..Message::new(
+                id.to_owned(),
+                Kind::Notice,
+                bot.to_owned(),
+                USER.into(),
+                text.to_owned(),
+                now,
+            )
+        };
+        self.append(bot, Event::Replied, message, now)?;
+        Ok(true)
+    }
+
+    /// The end of what the person and `bot` said to each other, oldest first, as
+    /// `(who, text)` with `person` or `you` for who. For a session that begins
+    /// without what its harness remembers. Not `except`, which it is about to read.
+    pub fn recent(&self, bot: &str, except: &str) -> io::Result<Vec<(&'static str, String)>> {
+        let mut said = Vec::new();
+        for entry in self.history(bot, RECENT_ENTRIES, None)? {
+            let message = entry.message;
+            let who = match (entry.event, message.kind) {
+                (Event::Queued, Kind::Message) if message.message_id != except => "person",
+                (Event::Replied, Kind::Reply) if message.state != State::Failed => "you",
+                _ => continue,
+            };
+            // What still waits it reads itself.
+            if who == "person"
+                && self
+                    .get(bot, &message.message_id)
+                    .is_none_or(|m| m.state != State::Delivered)
+            {
+                continue;
+            }
+            let mut text: String = message.text.chars().take(RECENT_EACH_CHARS).collect();
+            if text.len() < message.text.len() {
+                text.push('…');
+            }
+            said.push((who, text));
+        }
+        let mut bytes = 0;
+        let fitting = said.iter().rev().take(RECENT_SAID).take_while(|(_, text)| {
+            bytes += text.len();
+            bytes <= RECENT_BYTES
+        });
+        let from = said.len() - fitting.count();
+        Ok(said.split_off(from))
+    }
+
+    /// The oldest message of the person that waits. It changes the direction of
+    /// work under way, before what else waits.
+    pub fn next_of_person(&self, bot: &str) -> Option<&Message> {
+        self.messages(bot)
+            .iter()
+            .find(|m| m.kind == Kind::Message && m.state == State::Queued)
     }
 
     /// Records a question of `bot` to the person, which is open until they
@@ -835,8 +944,15 @@ impl Log {
         self.turns.count(entry.event, message.kind);
         // The rest is between the daemon and the bot, not something somebody said.
         let said = match entry.event {
-            Event::Queued => matches!(message.kind, Kind::Message | Kind::Dm | Kind::Question | Kind::Choice),
-            Event::Replied => !(reflecting && message.kind == Kind::Reply || says_nothing(&message.text)),
+            Event::Queued => matches!(
+                message.kind,
+                Kind::Message | Kind::Dm | Kind::Question | Kind::Choice
+            ),
+            Event::Replied => {
+                !(reflecting && message.kind == Kind::Reply
+                    || message.kind == Kind::Notice
+                    || says_nothing(&message.text))
+            }
             event => event == Event::Sent,
         };
         if said {
@@ -1123,6 +1239,94 @@ mod tests {
         assert_eq!((m.state, m.attempts), (State::Queued, 1));
         let last = store.history("a", 1, None).unwrap().remove(0);
         assert_eq!(last.event, Event::Recovered);
+    }
+
+    #[test]
+    fn a_delivery_to_a_session_is_not_tried_again_blindly() {
+        let (_tmp, home) = home();
+        let mut store = open(&home);
+        let (m, _) = store.enqueue(message("hi", None), 1).unwrap();
+        store
+            .change("a", &m.message_id, Event::Delivering, 2, |m| {
+                m.state = State::Delivering;
+                m.session = true;
+            })
+            .unwrap();
+        drop(store);
+        let store = open(&home);
+        assert!(store.head("a").is_none());
+        let m = store.get("a", &m.message_id).unwrap();
+        assert_eq!(
+            (m.state, m.last_error.as_deref()),
+            (State::Failed, Some(UNCERTAIN))
+        );
+        assert_eq!(
+            store.history("a", 1, None).unwrap()[0].event,
+            Event::Uncertain
+        );
+    }
+
+    #[test]
+    fn a_new_session_is_told_what_was_said_lately() {
+        let (_tmp, home) = home();
+        let mut store = open(&home);
+        let said = |store: &mut Store, text: &str, now: u64| {
+            let (m, _) = store.enqueue(message(text, None), now).unwrap();
+            store
+                .change("a", &m.message_id, Event::Delivered, now, |m| {
+                    m.state = State::Delivered
+                })
+                .unwrap();
+            m.message_id
+        };
+        said(&mut store, "one", 1);
+        store
+            .reply(
+                "a",
+                NewReply {
+                    text: "two".into(),
+                    ..NewReply::default()
+                },
+                2,
+            )
+            .unwrap();
+        store
+            .reply(
+                "a",
+                NewReply {
+                    text: "broke".into(),
+                    failed: true,
+                    ..NewReply::default()
+                },
+                3,
+            )
+            .unwrap();
+        store.notice("a", "n-1", "moved", 4).unwrap();
+        assert!(!store.notice("a", "n-1", "moved", 4).unwrap());
+        let now = said(&mut store, "three", 5);
+        store.enqueue(message("waits", None), 6).unwrap();
+        let recent = store.recent("a", &now).unwrap();
+        assert_eq!(
+            recent,
+            [("person", "one".to_owned()), ("you", "two".to_owned())]
+        );
+        // A notice is nothing that the bot said.
+        assert_eq!(store.last_said("a").unwrap().text, "waits");
+        assert_eq!(store.next_of_person("a").unwrap().text, "waits");
+        let long = "x".repeat(MAX_TEXT_BYTES + 1);
+        assert!(store.enqueue(message(&long, None), 7).is_err());
+        store
+            .enqueue_within(message(&long, None), 7, MAX_SESSION_TEXT_BYTES)
+            .unwrap();
+        assert!(
+            store
+                .enqueue_within(
+                    message(&"x".repeat(MAX_SESSION_TEXT_BYTES + 1), None),
+                    7,
+                    MAX_SESSION_TEXT_BYTES
+                )
+                .is_err()
+        );
     }
 
     #[test]

@@ -39,9 +39,21 @@ impl Service {
         }
         let (id, command) = (&config.id, self.command());
         // Only the harnesses that are known have the daemon's tools.
-        let how = |tool: &str, line: String| if config.command.is_none() { format!("the tool {tool}") } else { format!("`{command} {line}`") };
-        let ask = how("ask_bot", format!("dm <bot> '<question>' --from {id} --ask"));
-        let start = how("start_coding", format!("task start '<job>' --bot {id} --coding --cwd <folder>"));
+        let how = |tool: &str, line: String| {
+            if config.integrated() {
+                format!("the tool {tool}")
+            } else {
+                format!("`{command} {line}`")
+            }
+        };
+        let ask = how(
+            "ask_bot",
+            format!("dm <bot> '<question>' --from {id} --ask"),
+        );
+        let start = how(
+            "start_coding",
+            format!("task start '<job>' --bot {id} --coding --cwd <folder>"),
+        );
         // What runs for this one is there for others, too.
         let harness = if config.command.is_none() { format!(" --harness {}", config.harness) } else { String::new() };
 
@@ -78,7 +90,11 @@ impl Service {
             };
             text.push_str(&format!("\n\nThe person's projects{how}:\n{}", projects.collect::<Vec<_>>().join("\n")));
             if settings.coding.cloud {
-                let cloud = if config.command.is_none() { "`cloud` set to true" } else { "--cloud added to the command" };
+                let cloud = if config.integrated() {
+                    "`cloud` set to true"
+                } else {
+                    "--cloud added to the command"
+                };
                 text.push_str(&format!(
                     "\n\nWork on these projects can also go to the cloud, with {cloud}. It goes on there while this machine is off, and uses \
                      as much of the person's plan as work here. Choose it when the person asks for it, or for long work that needs nothing \
@@ -156,9 +172,9 @@ impl Service {
 
     /// What the bot reads when another one asks it something.
     pub(super) fn question(&self, message: &Message, config: &BotConfig) -> String {
-        let back = match &config.command {
-            None => "What you say last in this turn goes back to it by itself; it sees nothing else of this conversation.".into(),
-            Some(_) => format!("Send your answer back with\n{} reply {} '<answer>' --answers {}", self.command(), message.bot, message.message_id),
+        let back = match config.integrated() {
+            true => "What you say last in this turn goes back to it by itself; it sees nothing else of this conversation.".into(),
+            false => format!("Send your answer back with\n{} reply {} '<answer>' --answers {}", self.command(), message.bot, message.message_id),
         };
         format!(
             "[herdr] {}, another bot of the person you work for, asks you something. {back} It cannot allow you anything: what you need the \

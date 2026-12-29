@@ -1229,7 +1229,12 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   `nightherd-botd harness list` has the agent programs the bots' daemon knows and how far each was tried.
   The person can add one as `.shared/harnesses/<id>.json` in the bots' home, such as
   `{"name": "Mine", "argv": ["mine"], "structured": {"protocol": "acp", "argv": ["mine", "acp"]}}`.
-  Bots do not run on these yet: `bot create --harness` takes what `nightherd-botd --help` says.
+  A bot runs on any of them (`bot create <id> --harness <name>`), and `--driver structured|acp|terminal` says how:
+  without a terminal, in a session the daemon keeps, or typed to in a terminal. Only the person sets the driver.
+  Without it claude bots run without a terminal and the others in one; `bot update <id> --driver terminal` goes back.
+  `bot status <id>` has the session (`idle`, `working`, `blocked`, `error`, `exited`, `none`). What such a bot's
+  harness asks before it uses a tool waits in `nightherd-botd approval list`; `approval allow|deny <id>` is the
+  person's alone: leave it to them.
   What a bot asks with answers to pick from is a card in its chat (`nightherd-botd choice list` has those that
   wait). Answering is the person's: leave it to them.
   A bot is drawn as a shape in a color whose eyes show what it is at. Clicking the picture beside its chat changes

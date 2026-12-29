@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use crate::config::BotConfig;
 use crate::files::{sync_dir, write_copy};
+use crate::harness;
 use crate::paths::{BotHome, validate_bot_id};
 use crate::time;
 
@@ -62,7 +63,7 @@ pub fn list(home: &BotHome) -> io::Result<(Vec<BotConfig>, Vec<Problem>)> {
 
 /// Writes a new bot. Files already in its directory are kept.
 pub fn create(home: &BotHome, mut config: BotConfig, now: u64) -> io::Result<BotConfig> {
-    config.validate()?;
+    config.validate(&harness::registry::list(home)?.0)?;
     if exists(home, &config.id)? {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -77,7 +78,7 @@ pub fn create(home: &BotHome, mut config: BotConfig, now: u64) -> io::Result<Bot
 }
 
 pub fn update(home: &BotHome, mut config: BotConfig, now: u64) -> io::Result<BotConfig> {
-    config.validate()?;
+    config.validate(&harness::registry::list(home)?.0)?;
     if !exists(home, &config.id)? {
         return Err(missing(&config.id));
     }

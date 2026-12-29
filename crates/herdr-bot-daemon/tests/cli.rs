@@ -262,11 +262,17 @@ fn wrong_usage_exits_2_and_failures_exit_1() {
 
 /// The same commands give the same answers whoever runs them.
 fn drive(home: &Path) {
-    let created = json(home, &[
-        "bot", "create", "ada", "--name", "Ada", "--model", "opus", "--cwd", "work", "--label", "team=x",
-    ]);
+    let created = json(
+        home,
+        &[
+            "bot", "create", "ada", "--name", "Ada", "--model", "opus", "--cwd", "work", "--label",
+            "team=x", "--driver", "terminal",
+        ],
+    );
     let bot = &created["bot"];
     assert_eq!((&bot["id"], &bot["name"]), (&json!("ada"), &json!("Ada")));
+    assert_eq!(bot["driver"], "terminal");
+    assert_eq!(text(home, &["approval", "list"]), "nothing waits to be allowed\n");
     // Relative to where the command ran. macOS names its temp folder twice.
     let cwd = Path::new(bot["working_directory"].as_str().unwrap());
     assert!(cwd.is_absolute() && cwd.ends_with("work"), "{cwd:?}");
@@ -687,7 +693,10 @@ esac
     std::fs::write(&hc, script).unwrap();
     std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(tmp.path().join("word"), "blocked").unwrap();
-    text(tmp.path(), &["bot", "create", "ada"]);
+    text(
+        tmp.path(),
+        &["bot", "create", "ada", "--driver", "terminal"],
+    );
     text(tmp.path(), &["send", "ada", "do it"]);
     let mut serve = bin(tmp.path());
     let serve = serve.args(["--hc", hc.to_str().unwrap(), "serve"]).stderr(Stdio::null());

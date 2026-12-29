@@ -12,6 +12,21 @@ use herdr_bot_daemon::service::RetryPolicy;
 use herdr_bot_daemon::{BotHome, Request, Service, ServiceOptions};
 use serde_json::{Value, json};
 
+/// The harnesses as they are, but none verified to run without a terminal:
+/// the bots of these tests stay in terminals unless they are told otherwise.
+pub fn in_terminals() -> herdr_bot_daemon::service::Harnesses {
+    use herdr_bot_daemon::harness::registry::{self, Verification};
+    Box::new(|home| {
+        let (mut harnesses, problems) = registry::list(home)?;
+        for harness in &mut harnesses {
+            if harness.verified == Verification::Live {
+                harness.verified = Verification::ProtocolOnly;
+            }
+        }
+        Ok((harnesses, problems))
+    })
+}
+
 pub struct Rig {
     pub tmp: tempfile::TempDir,
     pub core: Arc<MemoryCore>,
@@ -50,6 +65,7 @@ impl Rig {
             clock: Box::new(move || clock.load(Ordering::Relaxed)),
             // The tests' GitHub is a folder.
             cloud_remote: Box::new(|url| std::path::Path::new(url).is_dir()),
+            harnesses: in_terminals(),
             ..Default::default()
         }
     }
@@ -71,7 +87,11 @@ impl Rig {
     }
 
     pub fn ok(&self, op: &str, params: Value) -> Value {
-        self.ask(op, params.clone()).unwrap_or_else(|code| panic!("{op} {params}: {code}"))
+        let mut request = Request::new(op);
+        request.params = params.as_object().unwrap().clone();
+        let response = self.service().handle(&request);
+        assert!(response.ok, "{op} {params}: {:?}", response.error);
+        response.body
     }
 
     /// A bot with a running, idle terminal; returns its address.

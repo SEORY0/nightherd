@@ -185,6 +185,9 @@ pub fn command(argv: &[String], path: Option<&str>) -> io::Result<Command> {
     };
     let mut command = Command::new(find(program, path));
     command.args(args);
+    // The daemon's own terminal, if it runs in one. The harness is in none, and
+    // with this what it starts would pass for the daemon, which no bot is.
+    command.env_remove("HC_TERMINAL_ID");
     Ok(command)
 }
 

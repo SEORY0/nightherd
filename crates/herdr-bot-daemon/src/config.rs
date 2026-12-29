@@ -8,6 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::files::write_atomic;
+use crate::harness::registry::{self as harnesses, Harness, Protocol, Verification};
 use crate::mentions;
 use crate::paths::{BotPaths, validate_bot_id};
 use crate::replies::{CLAUDE, CODEX, GROK};
@@ -18,8 +19,7 @@ pub const CONFIG_VERSION: u32 = 1;
 pub const DEFAULT_HARNESS: &str = "claude";
 pub const DEFAULT_REFLECT_EVERY: u32 = 20;
 const MAX_ABOUT_CHARS: usize = 200;
-/// Programs that can take a coding job. Only the first two can also be bots:
-/// they report their answers by themselves.
+/// Programs that can take a coding job.
 pub const CODING_AGENTS: [&str; 3] = [CLAUDE, CODEX, GROK];
 /// Labels bots cannot set: the daemon puts them on terminals itself, the
 /// bots' and its own.
@@ -37,9 +37,13 @@ pub struct BotConfig {
     pub version: u32,
     pub id: String,
     pub name: String,
-    /// `claude`, `codex`, or any name when `command` says what to run.
+    /// A harness of the registry (`harness::registry`), or any name when `command` says what to run.
     #[serde(default = "default_harness")]
     pub harness: String,
+    /// How its program is run. Left out by earlier builds: decided at its next start
+    /// (see [`BotConfig::default_driver`]) and kept from then on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<Driver>,
     /// The program and its arguments, used exactly as given instead of the harness's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
@@ -95,6 +99,25 @@ pub enum MemoryUpdates {
     Off,
 }
 
+/// How a bot's program is run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Driver {
+    /// As a child of the daemon, by the protocol that the registry has for its harness.
+    Structured,
+    /// The same by ACP: also a `command`, which is then taken for an ACP agent.
+    Acp,
+    /// In a herdr-core terminal.
+    Terminal,
+}
+
+impl Driver {
+    /// Whether it runs without a terminal.
+    pub fn structured(self) -> bool {
+        self != Driver::Terminal
+    }
+}
+
 /// How far a bot goes before it asks the person, in its harness's own terms.
 /// None of these makes it approve everything: that takes a `command`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +150,7 @@ impl BotConfig {
             id: id.into(),
             name: name.into(),
             harness: default_harness(),
+            driver: None,
             command: None,
             model: None,
             autonomy: Autonomy::default(),
@@ -182,18 +206,81 @@ impl BotConfig {
     }
 
     /// Whether the settings make sense together, before they are written.
-    pub fn validate(&self) -> io::Result<()> {
-        if self.command.is_none() && !is_known_harness(&self.harness) {
+    /// `known` are the harnesses of the registry, the person's own among them.
+    pub fn validate(&self, known: &[Harness]) -> io::Result<()> {
+        let harness = known.iter().find(|harness| harness.id == self.harness);
+        if self.command.is_none() && harness.is_none() {
             return Err(invalid(format!(
-                "unknown harness {:?}: use claude or codex, or give a command",
+                "unknown harness {:?}: see nightherd-botd harness list, or give a command",
                 self.harness
             )));
         }
-        self.validate_job()
+        let protocol = harness
+            .filter(|_| self.command.is_none())
+            .and_then(|harness| harness.structured.as_ref())
+            .map(|s| s.protocol);
+        match self.driver {
+            Some(Driver::Structured) if self.command.is_some() => {
+                return Err(invalid(
+                    "a command runs in a terminal; with the driver acp it is run as an ACP agent",
+                ));
+            }
+            Some(Driver::Structured) if protocol.is_none() => {
+                return Err(invalid(format!(
+                    "{} can only run in a terminal: nobody knows how else to speak to it",
+                    self.harness
+                )));
+            }
+            Some(Driver::Acp) if self.command.is_none() && protocol != Some(Protocol::Acp) => {
+                return Err(invalid(format!(
+                    "{} is no ACP agent; give a command that is one",
+                    self.harness
+                )));
+            }
+            _ => {}
+        }
+        // In a terminal only some are known to take such options.
+        let told = self.command.is_some()
+            || self.driver.is_some_and(Driver::structured)
+            || CODING_AGENTS.contains(&self.harness.as_str());
+        if self.autonomy != Autonomy::Ask && !told {
+            return Err(invalid(format!(
+                "nobody knows how {} is told that in a terminal; it asks as it does by itself",
+                self.harness
+            )));
+        }
+        self.validate_rest(known)
+    }
+
+    /// How a bot without a `driver` runs: without a terminal only when its harness
+    /// was tried that way for real, and the person gave no command of their own.
+    pub fn default_driver(&self, known: &[Harness]) -> Driver {
+        let harness = known.iter().find(|harness| harness.id == self.harness);
+        let tried = harness.is_some_and(|harness| {
+            harness.structured.is_some() && harness.verified == Verification::Live
+        });
+        if tried && self.command.is_none() {
+            Driver::Structured
+        } else {
+            Driver::Terminal
+        }
+    }
+
+    /// Whether its answers and the daemon's tools reach it by themselves: in a
+    /// session of the daemon's, or in a terminal by the hooks of claude and codex.
+    pub fn integrated(&self) -> bool {
+        match self.driver {
+            Some(driver) if driver.structured() => true,
+            _ => self.command.is_none() && is_known_harness(&self.harness),
+        }
     }
 
     /// The same for a job, which more programs can do.
     pub fn validate_job(&self) -> io::Result<()> {
+        self.validate_rest(&harnesses::built_in())
+    }
+
+    fn validate_rest(&self, known: &[Harness]) -> io::Result<()> {
         own_id(&self.id)?;
         if self.name.trim().is_empty() || self.name.chars().any(char::is_control) {
             return Err(invalid("a bot needs a name of printable text"));
@@ -202,7 +289,7 @@ impl BotConfig {
         if program.is_some_and(|program| program.is_none_or(|program| program.is_empty())) {
             return Err(invalid("command needs a program"));
         }
-        self.argv()?;
+        self.argv_among(known)?;
         if self.command.is_some() && self.autonomy != Autonomy::Ask {
             return Err(invalid("a command has no levels of autonomy; it brings its own options"));
         }
@@ -236,15 +323,29 @@ impl BotConfig {
         Ok(())
     }
 
-    /// What to run in the bot's terminal. A custom `command` is used as is, so
-    /// `model` only reaches the harnesses whose flags are known.
+    /// What to run in a terminal, with the harnesses that come with the app.
     pub fn argv(&self) -> io::Result<Vec<String>> {
+        self.argv_among(&harnesses::built_in())
+    }
+
+    /// What to run in a terminal. A custom `command` is used as is, so `model`
+    /// only reaches the harnesses whose flags are known.
+    pub fn argv_among(&self, known: &[Harness]) -> io::Result<Vec<String>> {
         if let Some(command) = &self.command {
             return Ok(command.clone());
         }
-        let mut argv = harness_argv(&self.harness)
-            .ok_or_else(|| invalid(format!("unknown program {:?}: use {}, or give a command", self.harness, CODING_AGENTS.join(", "))))?;
-        if let Some(model) = &self.model {
+        let harness = known.iter().find(|harness| harness.id == self.harness);
+        let mut argv = harness.map(|harness| harness.argv.clone()).ok_or_else(|| {
+            invalid(format!(
+                "unknown program {:?}: see nightherd-botd harness list, or give a command",
+                self.harness
+            ))
+        })?;
+        if let Some(model) = self
+            .model
+            .as_ref()
+            .filter(|_| CODING_AGENTS.contains(&self.harness.as_str()))
+        {
             argv.extend(["--model".into(), model.clone()]);
         }
         argv.extend(autonomy_args(&self.harness, self.autonomy).iter().map(|arg| arg.to_string()));
@@ -279,20 +380,9 @@ fn is_word(word: &str) -> bool {
     (1..=16).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_lowercase())
 }
 
-/// Whether it can be told to report its answers by itself, as a bot has to.
+/// Whether it can be told to report its answers by itself from a terminal.
 pub fn is_known_harness(harness: &str) -> bool {
     [CLAUDE, CODEX].contains(&harness)
-}
-
-/// The same commands as the desktop app's `defaults/programs.json`.
-fn harness_argv(harness: &str) -> Option<Vec<String>> {
-    let argv: &[&str] = match harness {
-        CLAUDE => &["claude"],
-        CODEX => &["codex", "--no-daemon"],
-        GROK => &["grok"],
-        _ => return None,
-    };
-    Some(argv.iter().map(|arg| arg.to_string()).collect())
 }
 
 /// The names mentions use are no bot's: its messages would pass for the person's.
@@ -316,6 +406,10 @@ fn invalid_data(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> i
 mod tests {
     use super::*;
     use crate::paths::BotHome;
+
+    fn known() -> Vec<Harness> {
+        harnesses::built_in()
+    }
 
     #[test]
     fn config_round_trips_json() {
@@ -352,7 +446,7 @@ mod tests {
         assert_eq!(config.version, CONFIG_VERSION);
         assert_eq!(config.harness, DEFAULT_HARNESS);
         assert_eq!(config.created_at.as_deref(), Some("2026-12-22T00:00:00Z"));
-        config.validate().unwrap();
+        config.validate(&known()).unwrap();
         config.save(&path).unwrap();
         let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["version"], CONFIG_VERSION);
@@ -380,9 +474,9 @@ mod tests {
             ["codex", "--no-daemon", "--model", "opus"]
         );
         config.harness = "mine".into();
-        assert!(config.validate().is_err());
+        assert!(config.validate(&known()).is_err());
         config.command = Some(vec!["my-agent".into(), "--fast".into()]);
-        config.validate().unwrap();
+        config.validate(&known()).unwrap();
         assert_eq!(config.argv().unwrap(), ["my-agent", "--fast"]);
     }
 
@@ -400,17 +494,21 @@ mod tests {
         config.autonomy = Autonomy::Edits;
         assert_eq!(all(&config), "--no-daemon --sandbox workspace-write --ask-for-approval on-request");
         assert!(!approves_itself(&config.argv().unwrap()));
-        config.validate().unwrap();
-        // It takes jobs, but cannot be a bot.
+        config.validate(&known()).unwrap();
         config.harness = "grok".into();
         assert_eq!(all(&config), "--permission-mode acceptEdits");
-        assert!(config.validate().is_err());
-        config.validate_job().unwrap();
+        config.validate(&known()).unwrap();
+        // Nobody knows the options of the others in a terminal. Their own protocol has a way.
+        config.harness = "opencode".into();
+        assert!(config.validate(&known()).is_err());
+        config.driver = Some(Driver::Structured);
+        config.validate(&known()).unwrap();
+        config.driver = None;
         // Nobody knows how a program of the person's own is told.
         config.command = Some(vec!["my-agent".into()]);
-        assert!(config.validate().is_err());
+        assert!(config.validate(&known()).is_err());
         config.autonomy = Autonomy::Ask;
-        config.validate().unwrap();
+        config.validate(&known()).unwrap();
     }
 
     #[test]
@@ -433,7 +531,81 @@ mod tests {
         for (i, change) in bad.iter().enumerate() {
             let mut config = good.clone();
             change(&mut config);
-            assert!(config.validate().is_err(), "case {i}");
+            assert!(config.validate(&known()).is_err(), "case {i}");
         }
+    }
+
+    #[test]
+    fn every_harness_of_the_registry_can_be_a_bot() {
+        let mut known = known();
+        let mut config = BotConfig::new("demo", "Demo").unwrap();
+        for harness in &known {
+            config.harness = harness.id.clone();
+            config.validate(&known).unwrap();
+            assert_eq!(config.argv_among(&known).unwrap(), harness.argv);
+        }
+        // Also one of the person's own.
+        config.harness = "mine".into();
+        assert!(config.validate(&known).is_err());
+        known.push(Harness {
+            id: "mine".into(),
+            name: "Mine".into(),
+            argv: vec!["my-agent".into()],
+            built_in: false,
+            ..known[0].clone()
+        });
+        config.validate(&known).unwrap();
+        assert_eq!(config.argv_among(&known).unwrap(), ["my-agent"]);
+        assert!(config.argv().is_err());
+    }
+
+    #[test]
+    fn a_driver_has_to_fit_the_harness() {
+        let known = known();
+        let mut config = BotConfig::new("demo", "Demo").unwrap();
+        let mut fits = |harness: &str, command: Option<&[&str]>, driver: Driver| {
+            config.harness = harness.into();
+            config.command =
+                command.map(|command| command.iter().map(|arg| arg.to_string()).collect());
+            config.driver = Some(driver);
+            config.validate(&known).is_ok()
+        };
+        assert!(fits("claude", None, Driver::Structured) && fits("claude", None, Driver::Terminal));
+        // It speaks another protocol.
+        assert!(!fits("claude", None, Driver::Acp) && fits("opencode", None, Driver::Acp));
+        // Nobody knows how to run it without a terminal.
+        assert!(!fits("amp", None, Driver::Structured) && fits("amp", None, Driver::Terminal));
+        // A command is an ACP agent only when the person says so.
+        assert!(
+            fits("mine", Some(&["my-agent", "acp"]), Driver::Acp)
+                && fits("mine", Some(&["my-agent"]), Driver::Terminal)
+        );
+        assert!(!fits("mine", Some(&["my-agent"]), Driver::Structured));
+    }
+
+    #[test]
+    fn without_a_driver_only_what_was_tried_for_real_leaves_the_terminal() {
+        let known = known();
+        let mut config = BotConfig::new("demo", "Demo").unwrap();
+        assert_eq!(config.default_driver(&known), Driver::Structured);
+        assert!(config.integrated());
+        for harness in ["codex", "opencode", "grok", "amp", "gone"] {
+            config.harness = harness.into();
+            assert_eq!(config.default_driver(&known), Driver::Terminal, "{harness}");
+        }
+        assert!(!config.integrated());
+        config.harness = "claude".into();
+        config.command = Some(vec!["claude".into(), "--verbose".into()]);
+        assert_eq!(config.default_driver(&known), Driver::Terminal);
+        // Old files have none, and none is written for them.
+        let old: BotConfig = serde_json::from_str(r#"{"id":"demo","name":"Demo"}"#).unwrap();
+        assert_eq!(old.driver, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("driver"));
+        config.driver = Some(Driver::Acp);
+        assert!(
+            serde_json::to_string(&config)
+                .unwrap()
+                .contains(r#""driver":"acp""#)
+        );
     }
 }

@@ -337,8 +337,11 @@ fn grok_gets_its_job_when_it_starts() {
     assert_eq!(rig.step(id), "running");
     rig.advance(5_000);
     assert_eq!(rig.step(id), "failed");
-    // It cannot be a bot: nobody would hear its answers.
-    assert_eq!(rig.ask("bot.create", json!({"id": "g", "harness": "grok"})), Err("invalid".into()));
+    // As a bot it runs in a terminal until somebody asks for its session.
+    assert_eq!(
+        rig.ok("bot.create", json!({"id": "g", "harness": "grok"}))["bot"]["driver"],
+        "terminal"
+    );
 }
 
 #[test]

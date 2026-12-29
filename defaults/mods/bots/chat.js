@@ -51,6 +51,7 @@ export class Chat {
     const { host } = this, one = { id: m.id, at: m.at, text: m.text, steps: m.steps, state: m.outgoing ? null : m.state, error: m.error };
     // What the daemon asks by itself is no part of the conversation.
     if (m.kind === "reflection") return { ...one, quiet: `Asked what is worth remembering · ${(STATES[m.state] ?? m.state).toLowerCase()}` };
+    if (m.kind === "notice") return { ...one, card: { icon: I("terminal"), title: "Runs without a terminal now", note: "Nightherd" } };
     const from = host.bots.find((bot) => bot.id === m.from), to = host.bots.find((bot) => bot.id === m.to);
     if (m.room) return { ...one, card: { icon: I("layers"), title: `${m.from === "user" ? "You" : this.name(m.from)} in ${host.rooms.find((room) => room.id === m.room)?.name ?? m.room}`, note: "A room" } };
     if (m.kind === "task") return { ...one, card: { icon: I("terminal"), title: m.title || "A job", note: m.cloud ? "Claude in the cloud" : m.coding ? "Coding agent" : "Subagent" } };

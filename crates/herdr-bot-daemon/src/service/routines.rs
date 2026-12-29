@@ -17,11 +17,13 @@ use std::time::Duration;
 use super::channels::for_the_person;
 use super::choices::CHOICE;
 use super::questions::QUESTION;
+use super::sessions::APPROVAL;
 use super::subagents::{GONE_MS, IDLE_MS, SILENT_MS};
 use super::{Flushing, Params, Reply, Service, ServiceError, to_json};
-use crate::config::{BotConfig, is_known_harness};
+use crate::config::{BotConfig, Driver, is_known_harness};
 use crate::core::{BOT_LABEL, CoreEvent, DAEMON_LABEL, Seen, Status, TASK_LABEL, Terminal};
 use crate::guard;
+use crate::harness::SessionStatus;
 use crate::process;
 use crate::registry;
 use crate::routines::{Cause, NOTHING_NEW, Routine, RoutineState, Run, RunState, says_nothing};
@@ -382,6 +384,7 @@ impl Service {
             notices.push((out.id.clone(), notice));
         }
         notices.extend(self.asked(store));
+        notices.extend(self.approval_notices());
         notices.extend(self.questions(store));
         Ok(notices)
     }
@@ -389,6 +392,8 @@ impl Service {
     fn told(&self, store: &mut Store, id: &str) -> Result<(), ServiceError> {
         if let Some(key) = id.strip_prefix(QUESTION) {
             self.question_told(key);
+        } else if let Some(id) = id.strip_prefix(APPROVAL) {
+            self.approval_told(id);
         } else if let Some(id) = id.strip_prefix(CHOICE) {
             store.told_open(id);
         } else if store.routines.find(id).is_some() {
@@ -569,6 +574,7 @@ impl Service {
                 || routines.all_runs().any(|run| run.tell)
                 || store.channels.outgoing().any(|o| for_the_person(o) && !o.told)
                 || !self.questions(&store).is_empty()
+                || !self.approval_notices().is_empty()
         };
         if untold && !self.tending.taken(NOTIFYING) {
             let service = Arc::clone(self);
@@ -752,6 +758,23 @@ impl Service {
         }
         // Its harness reports the answer. If it does not, the turn is over once the bot is idle for a while.
         let config = registry::load(&self.home, &run.bot)?;
+        if config.driver.is_some_and(Driver::structured) {
+            // Without a terminal its session says what it is at.
+            return match self.session_status(&run.bot) {
+                Some(SessionStatus::Working | SessionStatus::Waiting) => {
+                    self.since.lock().unwrap().remove(&run.id);
+                    Ok(())
+                }
+                // A turn without words leaves no answer.
+                Some(_) if self.lasted(&run.id, "idle", SILENT_MS) => {
+                    self.run_done(routine, run, None, false)
+                }
+                None if self.lasted(&run.id, "gone", GONE_MS) => {
+                    self.run_failed(routine, run, "the bot's program ended")
+                }
+                _ => Ok(()),
+            };
+        }
         // A program started since knows nothing of it, and after a reboot core has only the terminal left.
         let same = |t: &Terminal| message.terminal.as_ref().is_none_or(|had| *had == t.address);
         let terminal = match self.core.find(BOT_LABEL, &run.bot)?.filter(same) {

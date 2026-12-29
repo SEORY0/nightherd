@@ -211,7 +211,11 @@ impl Service {
         if !own.is_file() && library::having(&config.packs, name).is_none() {
             return None;
         }
-        let tool = if config.command.is_none() { "the tool read_skill, or with " } else { "" };
+        let tool = if config.integrated() {
+            "the tool read_skill, or with "
+        } else {
+            ""
+        };
         let read = format!("{} skill show {} {name}", self.command(), config.id);
         let how = format!("[herdr] The person started your skill {name}. Read it first, with {tool}`{read}`. Then do what it says");
         Some(match rest.trim() {

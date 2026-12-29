@@ -14,6 +14,21 @@ use herdr_bot_daemon::service::RetryPolicy;
 use herdr_bot_daemon::{BotHome, Request, Service, ServiceOptions, ipc, registry};
 use serde_json::{Value, json};
 
+/// The harnesses as they are, but none verified to run without a terminal:
+/// the bots of these tests stay in terminals unless they are told otherwise.
+fn in_terminals() -> herdr_bot_daemon::service::Harnesses {
+    use herdr_bot_daemon::harness::registry::{self, Verification};
+    Box::new(|home| {
+        let (mut harnesses, problems) = registry::list(home)?;
+        for harness in &mut harnesses {
+            if harness.verified == Verification::Live {
+                harness.verified = Verification::ProtocolOnly;
+            }
+        }
+        Ok((harnesses, problems))
+    })
+}
+
 struct Rig {
     tmp: tempfile::TempDir,
     core: Arc<MemoryCore>,
@@ -52,6 +67,7 @@ impl Rig {
             clock: Box::new(move || clock.load(Ordering::Relaxed)),
             lock_wait: Duration::from_secs(5),
             delivery_wait: Duration::from_secs(10),
+            harnesses: in_terminals(),
             ..Default::default()
         }
     }

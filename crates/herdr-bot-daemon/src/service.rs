@@ -5,7 +5,7 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,7 +18,7 @@ use crate::awake;
 use crate::changes::Subject;
 use crate::channels::Messenger;
 use crate::channels::store::Reader;
-use crate::config::{Autonomy, BotConfig, CODING_AGENTS, CONFIG_VERSION, RESERVED_LABELS};
+use crate::config::{Autonomy, BotConfig, CODING_AGENTS, CONFIG_VERSION, Driver, RESERVED_LABELS};
 use crate::context;
 use crate::core::{BOT_LABEL, CoreClient, CoreError, Launch, SEEN_LABEL, Status, TASK_LABEL, Terminal, is_bare_shell};
 use crate::harness;
@@ -32,8 +32,8 @@ use crate::routines::{RoutineState, RunState};
 use crate::settings::{KeepAwake, Settings, shares};
 use crate::shell::quoted;
 use crate::store::{
-    Event, Kind, Message, NewMessage, NewReply, State, Store, Trail, Turn, mark, new_message_id, preview,
-    validate_message_id, validate_text,
+    Event, Kind, MAX_SESSION_TEXT_BYTES, MAX_TEXT_BYTES, Message, NewMessage, NewReply, State,
+    Store, Trail, Turn, mark, new_message_id, preview, validate_message_id, validate_text,
 };
 use crate::tasks;
 use crate::time;
@@ -46,6 +46,7 @@ mod knowledge;
 mod overview;
 mod questions;
 mod routines;
+mod sessions;
 mod subagents;
 
 use channels::{Lines, Turned};
@@ -53,6 +54,7 @@ use questions::Asking;
 use routines::{Known, Watching};
 
 pub use channels::MakeAdapter;
+pub use sessions::{INTERRUPTED, SESSION_CALLER, SESSION_VARIABLE};
 
 /// The sender of messages from the daemon itself. No bot can have this name:
 /// it is not a valid id.
@@ -60,9 +62,23 @@ pub const HERDR: &str = "[herdr]";
 /// The sender of messages that come from the person.
 pub const USER: &str = crate::mentions::USER;
 /// What `bot.create` and `bot.update` take.
-const SETTINGS: [&str; 15] = [
-    "id", "name", "harness", "command", "model", "autonomy", "working_directory", "labels", "memory_updates", "reflect_every",
-    "about", "color", "shape", "packs", "caller",
+const SETTINGS: [&str; 16] = [
+    "id",
+    "name",
+    "harness",
+    "driver",
+    "command",
+    "model",
+    "autonomy",
+    "working_directory",
+    "labels",
+    "memory_updates",
+    "reflect_every",
+    "about",
+    "color",
+    "shape",
+    "packs",
+    "caller",
 ];
 const DEFAULT_HISTORY: usize = 100;
 const PROBE_INTERVAL: Duration = Duration::from_secs(60);
@@ -119,7 +135,27 @@ pub struct ServiceOptions {
     pub awake: Option<Hold>,
     /// Whether work for a repository with this remote can go to the cloud.
     pub cloud_remote: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    /// Whether this process keeps sessions for the bots that run without a
+    /// terminal. A command that stands in for the daemon does not: they would
+    /// end with it.
+    pub sessions: bool,
+    /// The harnesses there are, and the files of the person's own that cannot be
+    /// used. Tests put stand-ins here.
+    pub harnesses: Harnesses,
+    /// What the processes of such sessions get on top of the daemon's environment.
+    pub session_env: BTreeMap<String, String>,
+    /// After how long without work a session is closed.
+    pub session_idle: Duration,
+    /// How long a delivery waits for the harness to say that it has the message.
+    /// It is delivered whenever that comes.
+    pub accept_wait: Duration,
 }
+
+pub type Harnesses = Box<
+    dyn Fn(&BotHome) -> io::Result<(Vec<harness::registry::Harness>, Vec<registry::Problem>)>
+        + Send
+        + Sync,
+>;
 
 /// Told the same thing again and again.
 pub type Hold = Box<dyn Fn(bool) -> io::Result<()> + Send + Sync>;
@@ -139,6 +175,11 @@ impl Default for ServiceOptions {
             adapter: Box::new(Messenger::adapter),
             awake: None,
             cloud_remote: Box::new(crate::cloud::on_github),
+            sessions: true,
+            harnesses: Box::new(harness::registry::list),
+            session_env: BTreeMap::new(),
+            session_idle: Duration::from_secs(30 * 60),
+            accept_wait: Duration::from_secs(5),
         }
     }
 }
@@ -194,6 +235,9 @@ type Reply = Result<Value, ServiceError>;
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Delivered,
+    /// A session without a terminal was given the message, and has yet to say
+    /// that it has it.
+    Handed,
     /// Nothing queued.
     Empty,
     /// A delivery to this bot is still under way.
@@ -264,6 +308,8 @@ pub struct Service {
     awake_failed: AtomicBool,
     lines: Lines,
     turned: Turned,
+    /// The bots that run without a terminal.
+    sessions: sessions::Sessions,
     /// This program, for the commands that prompts tell bots to run. Asked for
     /// once: after an update Linux says the running file is deleted.
     program: String,
@@ -311,6 +357,7 @@ impl Service {
             awake_failed: AtomicBool::new(false),
             lines: Lines::default(),
             turned: Turned::default(),
+            sessions: sessions::Sessions::default(),
             program: program.unwrap_or_else(|_| "nightherd-botd".into()),
         };
         // Deliveries of room messages that a crash kept from being queued.
@@ -320,6 +367,7 @@ impl Service {
                 service.route(&mut store, &room, &message, &bot)?;
             }
         }
+        service.sessions_recover();
         Ok(service)
     }
 
@@ -351,6 +399,8 @@ impl Service {
 
     fn dispatch(&self, request: &Request) -> Reply {
         let params = Params(&request.params);
+        // What the sessions said meanwhile is known before anything is answered.
+        self.pump();
         match request.op.as_str() {
             "ping" => Ok(json!({ "pong": true })),
             "status" => self.status(),
@@ -425,6 +475,8 @@ impl Service {
             "choice.list" => self.choice_list(params),
             "choice.answer" => self.choice_answer(params),
             "choice.skip" => self.choice_skip(params),
+            "approval.list" => self.approval_list(params),
+            "approval.decide" => self.approval_decide(params),
             "queue.list" => self.queue_list(params),
             "queue.flush" => self.queue_flush(params),
             "history.list" => self.history_list(params),
@@ -541,7 +593,7 @@ impl Service {
             }
             all.extend(store.tasks.all().filter(|t| t.state.open()).map(|t| (TASK_LABEL, t.id.clone())));
         }
-        all.iter().any(|(label, id)| matches!(self.core.find(label, id), Ok(Some(terminal)) if terminal.status == Status::Working))
+        self.sessions_at_work() || all.iter().any(|(label, id)| matches!(self.core.find(label, id), Ok(Some(terminal)) if terminal.status == Status::Working))
     }
 
     // Bots
@@ -554,6 +606,9 @@ impl Service {
         bot["memory"] = json!(paths.memory);
         bot["skills"] = json!(paths.skills);
         bot["primary"] = json!(self.primary().as_ref() == Some(&config.id));
+        // Null until its next start decides it.
+        bot["driver"] = json!(config.driver);
+        bot["session"] = self.session_json(config);
         Ok(bot)
     }
 
@@ -564,6 +619,11 @@ impl Service {
         let mut config = BotConfig::new(id.clone(), name.unwrap_or(id))?;
         config.packs = self.packs_of_the_maker(&params)?;
         apply_settings(&mut config, &params)?;
+        if config.driver.is_none() {
+            // A new bot has nothing to move away from: decided here, not at its first start.
+            config.driver = Some(config.default_driver(&self.harnesses()?));
+        }
+        self.may_drive(&params)?;
         self.may_loosen(&params, Autonomy::Ask)?;
         self.may_introduce(&params)?;
         self.may_reach(&config)?;
@@ -576,7 +636,7 @@ impl Service {
     /// Each with what its adapter can do at best, if it has one.
     fn harness_list(&self, params: Params) -> Reply {
         params.only(&[])?;
-        let (known, problems) = harness::registry::list(&self.home)?;
+        let (known, problems) = (self.options.harnesses)(&self.home)?;
         let harnesses: Vec<_> = known
             .iter()
             .map(|known| {
@@ -626,24 +686,59 @@ impl Service {
         // Before the store is held: core is asked whose terminal the caller's is.
         self.may_loosen(&params, registry::load(&self.home, &id)?.autonomy)?;
         self.may_introduce(&params)?;
+        self.may_drive(&params)?;
         if params.has("packs") {
             self.person_only(&params)?;
         }
-        let store = self.store();
-        let mut config = registry::load(&self.home, &id)?;
-        if let Some(name) = params.optional::<String>("name")? {
-            config.name = name;
+        let known = self.harnesses()?;
+        let (before, config) = {
+            let store = self.store();
+            let before = registry::load(&self.home, &id)?;
+            let mut config = before.clone();
+            if let Some(name) = params.optional::<String>("name")? {
+                config.name = name;
+            }
+            apply_settings(&mut config, &params)?;
+            // Another program may not speak the way the one before did.
+            let moved = (&before.harness, &before.command) != (&config.harness, &config.command);
+            if moved
+                && !params.has("driver")
+                && config.driver.is_some_and(Driver::structured)
+                && config.validate(&known).is_err()
+            {
+                config.driver = Some(config.default_driver(&known));
+            }
+            let link = store
+                .channels
+                .links()
+                .find(|(_, link)| link.reader.is(&store, &id));
+            if let Some((_, link)) = link.filter(|_| config.autonomy != Autonomy::Ask) {
+                let error = format!(
+                    "{id} reads the channel {}, where others write to it, so it has to ask you first",
+                    link.name
+                );
+                return Err(ServiceError::new("not_allowed", error));
+            }
+            self.may_reach(&config)?;
+            config.version = CONFIG_VERSION;
+            (before, registry::update(&self.home, config, self.now())?)
+        };
+        // A session of the program it was goes; the next message opens one of what it is now.
+        if (&before.harness, &before.command, before.driver)
+            != (&config.harness, &config.command, config.driver)
+        {
+            self.close_session(&id, true);
         }
-        apply_settings(&mut config, &params)?;
-        let link = store.channels.links().find(|(_, link)| link.reader.is(&store, &id));
-        if let Some((_, link)) = link.filter(|_| config.autonomy != Autonomy::Ask) {
-            let error = format!("{id} reads the channel {}, where others write to it, so it has to ask you first", link.name);
-            return Err(ServiceError::new("not_allowed", error));
-        }
-        self.may_reach(&config)?;
-        config.version = CONFIG_VERSION;
-        let config = registry::update(&self.home, config, self.now())?;
         Ok(json!({ "bot": self.bot_json(&config)? }))
+    }
+
+    /// Only the person says how a bot's program is run: in a terminal they see all
+    /// it does, and without one what it asks comes to them another way.
+    fn may_drive(&self, params: &Params) -> Result<(), ServiceError> {
+        if params.has("driver") {
+            self.person_only(params)?;
+        }
+        Ok(())
     }
 
     /// A bot that another one makes begins with what the person gave that one.
@@ -737,6 +832,8 @@ impl Service {
             killed = self.kill_terminal(&id)?.or(killed);
         }
         self.end_subagents(&id);
+        // Before its records go: nothing it still says may reach a new bot with this id.
+        self.forget_session(&id);
         let mut store = self.store();
         // First: a new bot with this id is not the main one by that.
         if let Some(mut settings) = Settings::load(&self.home).ok().filter(|settings| settings.primary.as_ref() == Some(&id)) {
@@ -770,25 +867,57 @@ impl Service {
     fn bot_status(&self, params: Params) -> Reply {
         params.only(&["id"])?;
         let id = params.text("id")?;
-        registry::load(&self.home, &id)?;
-        let terminal = self.find_terminal(&id)?;
-        Ok(json!({ "id": id, "terminal": terminal }))
+        let config = registry::load(&self.home, &id)?;
+        // One without a terminal has `session` instead, and needs no core for it.
+        let session = self.session_json(&config);
+        let terminal = if session.is_null() {
+            self.find_terminal(&id)?
+        } else {
+            None
+        };
+        Ok(json!({ "id": id, "driver": config.driver, "terminal": terminal, "session": session }))
     }
 
-    /// Finds the bot's terminal or starts one. `restart` ends a running one
-    /// first, e.g. for its new settings.
+    /// Finds the bot's terminal or starts one; for a bot without a terminal,
+    /// its session. `restart` ends a running one first, e.g. for its new
+    /// settings: a session then goes on with the same conversation.
     fn bot_start(&self, params: Params) -> Reply {
         params.only(&["id", "restart"])?;
         let id = params.text("id")?;
         let config = registry::load(&self.home, &id)?;
-        if params.flag("restart")? {
+        let restart = params.flag("restart")?;
+        let in_session = config.driver.is_some_and(Driver::structured);
+        if restart {
             let _launching = self.launching.lock().unwrap();
-            if let Some(terminal) = self.find_terminal(&id)? {
-                self.core.kill(&terminal.address)?;
+            // Also one left from before the bot ran without a terminal. Core need not be there for that.
+            let found = if in_session {
+                self.find_terminal(&id).ok().flatten()
+            } else {
+                self.find_terminal(&id)?
+            };
+            if let Some(terminal) = found {
+                let killed = self.core.kill(&terminal.address);
+                if !in_session {
+                    killed?;
+                }
             }
         }
+        let driver = self.launch_driver(&config)?;
+        if driver.structured() {
+            // The decision may be new.
+            let config = registry::load(&self.home, &id)?;
+            if restart {
+                self.close_session(&id, true);
+            }
+            let (_, started) = self.ensure_session(&config, driver)?;
+            return Ok(
+                json!({ "id": id, "driver": driver, "terminal": null, "session": self.session_json(&config), "started": started }),
+            );
+        }
         let (terminal, started) = self.ensure_terminal(&config)?;
-        Ok(json!({ "id": id, "terminal": terminal, "started": started }))
+        Ok(
+            json!({ "id": id, "driver": driver, "terminal": terminal, "session": null, "started": started }),
+        )
     }
 
     /// The bot's terminal, and whether it was started just now.
@@ -811,7 +940,10 @@ impl Service {
             Some(dir) => dir.clone(),
             None => self.home.bot(&config.id).map_err(failed)?.dir,
         };
-        let mut argv = config.argv().map_err(failed)?;
+        let mut argv = self
+            .harnesses()
+            .and_then(|known| config.argv_among(&known))
+            .map_err(failed)?;
         let mut told = None;
         if config.command.is_none() {
             // Whoever the person chose for the coding work gets it without another question.
@@ -845,7 +977,8 @@ impl Service {
     /// after a reboot. It would never be ready for a message.
     fn lost_program(&self, config: &BotConfig, terminal: &Terminal) -> Result<bool, CoreError> {
         // One whose own program is a shell has lost nothing.
-        if terminal.status != Status::Unknown || config.argv().is_ok_and(|argv| is_bare_shell(&argv)) {
+        let argv = self.harnesses().and_then(|known| config.argv_among(&known));
+        if terminal.status != Status::Unknown || argv.is_ok_and(|argv| is_bare_shell(&argv)) {
             return Ok(false);
         }
         Ok(self.core.get(&terminal.address)?.is_some_and(|record| record.bare_shell))
@@ -954,14 +1087,34 @@ impl Service {
             client_id: params.optional("client_id")?,
             trail,
         };
-        let (mut message, duplicate) = {
+        let (mut message, duplicate, in_session) = {
             let mut store = self.store();
-            registry::load(&self.home, &bot)?;
-            store.enqueue(new, self.now())?
+            let in_session = registry::load(&self.home, &bot)?
+                .driver
+                .is_some_and(Driver::structured);
+            // A session takes more than can be typed into a terminal.
+            let max = if in_session {
+                MAX_SESSION_TEXT_BYTES
+            } else {
+                MAX_TEXT_BYTES
+            };
+            let (message, duplicate) = store.enqueue_within(new, self.now(), max)?;
+            (message, duplicate, in_session)
         };
         let mut delivery = None;
-        if deliver && message.state == State::Queued {
-            delivery = Some(self.flush_bot(&bot, false)?);
+        // What the person writes to a bot at work in a session changes its direction now, not after its turn.
+        let steers = in_session
+            && kind == Kind::Message
+            && self
+                .session_status(&bot)
+                .is_some_and(|status| status != harness::SessionStatus::Idle);
+        if (deliver || steers) && message.state == State::Queued {
+            delivery = match self.flush_bot(&bot, false) {
+                Ok(flushed) => Some(flushed),
+                Err(e) if deliver => return Err(e),
+                // It is queued, and the next look tries again.
+                Err(_) => None,
+            };
             if let Some(now) = self.store().get(&bot, &message.message_id) {
                 message = now.clone();
             }
@@ -1267,11 +1420,35 @@ impl Service {
             return Ok(flushed);
         };
         flushed.message_id = Some(message.message_id.clone());
+        let config = registry::load(&self.home, bot)?;
+        if let Some(driver) = config.driver.filter(|driver| driver.structured()) {
+            return self.flush_session(&config, driver, ignore_backoff, flushed);
+        }
         if !ignore_backoff && message.next_attempt_ms.is_some_and(|at| at > self.now()) {
             flushed.outcome = Outcome::Waiting;
             return Ok(flushed);
         }
-        let config = registry::load(&self.home, bot)?;
+        // A bot of an earlier build: now is when it is decided how it runs.
+        let driver = self.launch_driver(&config)?;
+        if driver.structured() {
+            let config = registry::load(&self.home, bot)?;
+            return self.flush_session(&config, driver, ignore_backoff, flushed);
+        }
+        if message.text.len() > MAX_TEXT_BYTES {
+            // Queued while the bot ran in a session. Nothing makes it shorter, so it is not tried again.
+            let error = format!(
+                "too long to type into a terminal: {} bytes, and at most {MAX_TEXT_BYTES} fit",
+                message.text.len()
+            );
+            self.record(&message, Event::Failed, |m| {
+                m.state = State::Failed;
+                m.next_attempt_ms = None;
+                m.last_error = Some(error.clone());
+            })?;
+            flushed.outcome = Outcome::Failed;
+            flushed.error = Some(error);
+            return Ok(flushed);
+        }
 
         let terminal = match self.find_terminal(bot) {
             Ok(terminal) => terminal,
@@ -1355,7 +1532,14 @@ impl Service {
             Kind::Question => self.question(message, config),
             Kind::Message => self.started(&message.text, config).unwrap_or_else(|| message.text.clone()),
             Kind::Choice => self.answer(message),
-            Kind::Room | Kind::Task | Kind::Routine | Kind::Channel | Kind::Reflection | Kind::Answer | Kind::Reply => message.text.clone(),
+            Kind::Room
+            | Kind::Task
+            | Kind::Routine
+            | Kind::Channel
+            | Kind::Reflection
+            | Kind::Answer
+            | Kind::Reply
+            | Kind::Notice => message.text.clone(),
         }
     }
 
@@ -1444,6 +1628,7 @@ impl Service {
                 probed = Some(Instant::now());
             }
             self.tend_all();
+            self.sessions_tend();
             self.stay_awake();
             self.routines_all(stop);
             self.channels_all();
@@ -1465,9 +1650,12 @@ impl Service {
             let next = Instant::now() + self.options.flush_interval;
             while Instant::now() < next && !stop.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(50).min(self.options.flush_interval));
+                // Answers and questions of the sessions do not wait for the next look.
+                self.pump();
             }
         }
         self.hang_up_all();
+        self.close_sessions();
         if let Some(hold) = &self.options.awake {
             let _ = hold(false);
         }
@@ -1531,6 +1719,9 @@ impl Drop for Flushing<'_> {
 fn apply_settings(config: &mut BotConfig, params: &Params) -> Result<(), ServiceError> {
     if let Some(harness) = params.optional("harness")? {
         config.harness = harness;
+    }
+    if params.has("driver") {
+        config.driver = params.optional("driver")?;
     }
     if params.has("command") {
         config.command = params.optional("command")?;

@@ -160,12 +160,12 @@ failure `{"ok":false,"error":"…","code":"not_found"}`. Unknown parameters are 
 | --- | --- | --- |
 | `ping` | | `pong` |
 | `status` | | `version`, `pid`, `home`, `endpoint`, `bots`, `rooms`, `problems`, `queue`, `core` |
-| `bot.create`, `bot.update` | `id`, `name`, `harness`, `command`, `model`, `autonomy`, `working_directory`, `labels`, `memory_updates`, `reflect_every`, `about`, `color`, `shape`, `caller` | `bot` |
+| `bot.create`, `bot.update` | `id`, `name`, `harness`, `driver` (Phase 16), `command`, `model`, `autonomy`, `working_directory`, `labels`, `memory_updates`, `reflect_every`, `about`, `color`, `shape`, `caller` | `bot` |
 | `bot.list` | | `bots`, `problems` |
 | `bot.show` | `id` | `bot` |
 | `bot.delete` | `id`, `kill_terminal` | `deleted`, `killed_terminal` |
-| `bot.status` | `id` | `id`, `terminal` |
-| `bot.start` | `id`, `restart` | `id`, `terminal`, `started` |
+| `bot.status` | `id` | `id`, `driver`, `terminal`, `session` (Phase 16) |
+| `bot.start` | `id`, `restart` | `id`, `driver`, `terminal`, `session`, `started` |
 | `message.send` | `bot`, `text`, `client_id`, `message_id`, `deliver` | `message`, `duplicate`, `delivery` |
 | `dm` | `from`, `to`, `ask` (Phase 11), and as above | the same |
 | `queue.list` | `bot`, `all` | `messages` |
@@ -177,7 +177,7 @@ Bots in answers also have `message_count`, `pending_changes`, `open_choices` (Ph
 
 A dm is typed as `[dm from <id>] <text>` and is in both bots' transcripts. In history, only
 the first entry of a message (`queued` or `sent`) carries its text. A message has at most 24,000 bytes, since hc takes
-it as a command line argument.
+it as a command line argument. For a bot without a terminal (Phase 16) it is 256 KiB.
 
 ### Command line
 
@@ -1305,7 +1305,8 @@ A question has 2 to 6 answers to pick from, and a bot at most 8 open questions; 
 A bot runs on an agent program, its harness. In a terminal the daemon can only type into it and look at the screen. Many of these programs also have a protocol: they say what they do while
 they do it, ask for approvals in a way that can be answered from elsewhere, and can be stopped for certain. `src/harness/` has the parts for that.
 
-**So far these are parts only.** The registry, the adapters and `harness list` are there. The delivery of messages does not use them yet, so bots run in terminals as before.
+A bot says with `driver` how it runs: `structured` (the harness's own protocol), `acp` (the Agent Client Protocol), or `terminal` (as in Phase 1). The first two have no terminal: the
+daemon keeps a session for the bot and talks to it there. See "Bots without a terminal" below.
 
 ### The registry
 
@@ -1356,7 +1357,55 @@ An adapter opens a `Session`: a conversation with a harness in a process of its 
 
 A harness never outlives the daemon. On Unix it has a process group, and a small shell beside it ends that group and what was started outside of it if the daemon is killed. On Windows it is a job object.
 
+### Bots without a terminal
+
+`src/service/sessions.rs` keeps one session for each bot whose driver is `structured` or `acp`. The queue, the transcript, rooms, routines, channels, `ask_bot` and the chat are the same as for
+a bot in a terminal: only how a message gets in and how the answer comes out differ.
+
+**Which driver.** `bot create` and `bot update` take `--driver structured|acp|terminal`. Only the person sets it.
+
+- Without one, a new bot is `structured` if its harness was tried `live` and it has no command of the person's own. Today that is `claude`. Everything else is `terminal`.
+- Harnesses that are `protocol-only`, `simulated` or `unverified` run without a terminal only when the person asks: `--driver structured`.
+- A command of the person's own runs in a terminal. With `--driver acp` it is started as an ACP agent.
+- Every harness of the registry can be a bot, also one the person added.
+- A bot from before this phase has no `driver`. It is decided when its program is next started: a terminal that still runs is kept, and otherwise the rule above applies and the choice is
+  written to `bot.json`. A bot that left the terminal that way gets one notice in its chat (kind `notice`, not sent to the bot), with the way back: `bot update <id> --driver terminal`.
+- When a session cannot be opened, the message fails with the harness's reason and that same way back. No terminal is started in its place.
+
+**The session.** It is opened when the first message is due, or by `bot start`. `.state/sessions/<bot>.json` has its `harness`, `driver`, `handle`, `capabilities`, `started_at`,
+`last_active_at`, `prompt_hash` and `active_turn`.
+
+- It gets the bot's persona, memory and skills as its system prompt, `model` and `autonomy`, and the daemon's tools as the MCP server `herdr`. If those texts change later, the next message
+  says so in front.
+- After 30 minutes without work it is closed. So it is on `bot delete`, `bot start --restart`, a change of `harness`, `command` or `driver`, and when the daemon stops.
+- The next one resumes from `handle`. If the harness cannot, a new conversation begins, and its first message has the end of what the person and the bot said in front.
+- Its processes never have `HC_TERMINAL_ID`. They have `HERDR_BOT_SESSION` instead, which the daemon's tools and commands pass on as `caller`, so that what only the person may do stays
+  theirs. It is good for that one session.
+- A session lives in the daemon. A command that runs without one only queues: `not_ready`, "no daemon is up".
+
+**Delivery.** The states are those of Phase 1. A message is `delivering` when it is handed to the harness and `delivered` when the harness says that it has it.
+
+- What the person writes does not wait for the turn to end: it is steered into the work under way. A harness that cannot take it in is interrupted, and begins again with it. Messages of
+  every other kind (routines, jobs, other bots, rooms, channels, reflection) wait until the session is idle.
+- A message found in `delivering` after a restart is not sent again: nobody knows whether it arrived. It becomes `failed` (event `uncertain`) with that reason, for the person to send again.
+- A turn that was under way when the daemon stopped gets a failed answer, so that nobody waits for it forever.
+
+**Answers.** When a turn ends, its last text is recorded as the bot's answer to the message that began the turn, as the hooks of Phase 2 do for a terminal. A turn that failed is a failed
+answer with the reason. One that was interrupted keeps what was said, with `[interrupted]` below.
+
+**Status.** `bot.status`, `bot.list` and `overview` have `driver` and `session` for these bots: `status` (`idle`, `working`, `blocked`, `error`, `exited` or `none`), `harness`,
+`capabilities`, `handle`, `active_turn`, `approvals` and `error`. Routines and `ask_bot` look at this status where they look at a terminal's for other bots.
+
+**Approvals.** What a harness asks before it uses a tool waits in the daemon, and the bot is `blocked`. Only the person decides. It is under `waiting` in `overview`, and they are told
+once, like the other things that wait. The daemon's own tools that only look are allowed without a question, as in a terminal. They do not outlive the session or the daemon: the turn
+that asked is over then.
+
+A question with answers to pick from that the harness asks by itself (`AskUserQuestion`, `requestUserInput`) becomes a card as in Phase 15, and the harness is told that the person sees
+it. One that cannot be a card is refused with the reason, so that the harness never stands still.
+
 ### Trying them
+
+`tests/sessions.rs` runs bots without terminals against the same stand-ins: delivery, answers, steering, approvals, resuming, the move of older bots, and failures.
 
 `tests/harness.rs` puts all three through the same checks, against stand-ins for the programs. The same with an installed one, which may cost something:
 
@@ -1369,10 +1418,20 @@ TRY_HARNESS=claude TRY_MODEL=haiku cargo test -p herdr-bot-daemon --test harness
 | Command | Op | Parameters | Answer |
 | --- | --- | --- | --- |
 | `harness list` | `harness.list` | | `harnesses`: `id`, `name`, `argv`, `structured`, `verified`, `terminal`, `built_in`, and `capabilities` at best; `problems` |
+| `bot create\|update --driver <how>` | `bot.create`, `bot.update` | `driver`: `structured`, `acp` or `terminal` | `bot` |
+| `approval list [--bot]` | `approval.list` | `bot` | `approvals`: `id`, `bot`, `tool`, `args`, `reason`, `at` |
+| `approval allow\|deny <id> [--reason]` | `approval.decide` | `id`, `allow`, `reason`, `caller` | `approval`, `allowed` |
 
 ### Limits
 
 - Only Linux was tried. For Windows it is compiled, and for macOS not even that.
+- The window shows a bot without a terminal as before: its answers arrive when a turn ends, not while it writes, and approvals are decided on the command line. "Watch" has no terminal
+  to show.
+- Subagents, coding work and the fresh runs of routines still start in terminals, with the harnesses that come with the app. A bot without a terminal can start them; they are not
+  below a terminal of its own then.
+- A routine that waits for an event of herdr-core (a terminal's status) does not see a bot without a terminal.
+- There is no command yet that only interrupts a turn. Writing to the bot redirects it, and `bot start --restart` ends its session.
+- A failure to open a session is retried like any failed delivery before the message is given up.
 - claude looks at a message between tools. While it only writes, the message waits until the answer is finished and then begins a turn. To redirect it at once, interrupt first.
 - If a harness ends by itself, something it had started in a process group of its own can stay. When the daemon ends it, that is found and ended too, unless its parent had ended before.
 - What codex runs in the background after a turn cannot be seen or stopped alone: that is only in its experimental protocol. Closing the session ends it.
@@ -1398,7 +1457,7 @@ TRY_HARNESS=claude TRY_MODEL=haiku cargo test -p herdr-bot-daemon --test harness
 | **13** | A calm look: talking to bots has a view of its own, and all of it is made of the same few shapes. |
 | **14** | Coding work in cloud sessions of Claude Code, which go on while the machine is off. |
 | **15** | Questions with answers to pick from: a card in the chat instead of a dialog in a terminal, and the answer as a message. |
-| **16** | Harnesses: one way to run Claude Code, Codex and ACP agents without a terminal. So far the registry and the adapters; bots still run in terminals. |
+| **16** | Harnesses: one way to run Claude Code, Codex and ACP agents without a terminal. Bots on a harness that was tried for real run in a session of the daemon's, with approvals that wait for the person; the others stay in terminals unless asked. |
 
 `nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.

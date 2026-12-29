@@ -38,6 +38,11 @@ pub fn unasked(coding: bool) -> impl Iterator<Item = &'static str> {
     HARMLESS.into_iter().chain(coding.then_some(CODING))
 }
 
+/// What a bot is told once a question of its is in the chat.
+pub const SHOWN: &str = "The person sees it in their chat with you and picks an answer there. That reaches you as a message, maybe much \
+later. Do not ask again, here or in words. Finish what does not depend on the answer, then end your turn with a few words at most: \
+they stand below the question.";
+
 /// claude's own tool for a question with answers to pick from.
 const ASKS: &str = "AskUserQuestion";
 
@@ -97,6 +102,38 @@ pub fn launch_args(home: &BotHome, harness: &str, bot: &str, program: &str, runs
     }
 }
 
+/// What a harness adds to its command line for a session without a terminal. Its
+/// answers and questions come by its protocol, so it has no hooks: only what
+/// `bot` may use without asking, the same as in a terminal. The daemon allows
+/// its harmless tools itself when a harness asks (`service::sessions`); with
+/// this claude need not ask at all, nor for what it is told to read.
+pub fn session_args(
+    home: &BotHome,
+    harness: &str,
+    bot: &str,
+    coding: bool,
+) -> io::Result<Vec<String>> {
+    if harness != CLAUDE {
+        return Ok(Vec::new());
+    }
+    let mut allow: Vec<_> = unasked(coding)
+        .map(|tool| format!("mcp__herdr__{tool}"))
+        .collect();
+    create_private_dir(&home.state_dir())?;
+    allow.extend(may_read(&home.state_dir(), "library/**"));
+    allow.extend(may_read(&home.state_dir(), &format!("context/{bot}.md")));
+    let settings = json!({ "permissions": { "allow": allow } });
+    let path = settings_path(home, bot)?.with_extension("session.json");
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    write_atomic(&path, format!("{settings:#}\n").as_bytes())?;
+    Ok(vec![
+        "--settings".into(),
+        path.to_string_lossy().into_owned(),
+    ])
+}
+
 /// claude's rules to read something in `dir` without asking. Behind a link, it looks for both names of a place.
 fn may_read(dir: &Path, what: &str) -> Vec<String> {
     let mut places = vec![dir.to_path_buf()];
@@ -146,6 +183,7 @@ fn settings_path(home: &BotHome, bot: &str) -> io::Result<PathBuf> {
 pub fn forget(home: &BotHome, bot: &str) {
     if let Ok(path) = settings_path(home, bot) {
         let _ = fs::remove_file(path.with_extension("mcp.json"));
+        let _ = fs::remove_file(path.with_extension("session.json"));
         let _ = fs::remove_file(path);
     }
 }
@@ -232,7 +270,7 @@ fn names_the_conversation(prompt: &str) -> bool {
     instructions.is_some_and(|text| text.starts_with("Generate a ") && text.contains(" title "))
 }
 
-fn clipped(text: &str) -> String {
+pub(crate) fn clipped(text: &str) -> String {
     let text = text.trim().replace('\0', "");
     if text.len() <= MAX_REPLY_BYTES {
         return text;

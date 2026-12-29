@@ -251,6 +251,10 @@ impl Service {
         let Some(mut address) = params.optional::<String>("caller")? else {
             return Ok(None);
         };
+        // A bot without a terminal: what runs in its session says so.
+        if let Some(session) = address.strip_prefix(super::SESSION_CALLER) {
+            return self.session_owner(session).map(Some);
+        }
         for _ in 0..16 {
             let Some(terminal) = self.core.get(&address)? else { break };
             for label in [TASK_LABEL, BOT_LABEL] {

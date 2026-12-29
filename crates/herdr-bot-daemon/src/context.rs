@@ -100,7 +100,13 @@ pub(crate) fn skill_lines<'a>(skills: impl Iterator<Item = (&'a str, &'a str, bo
 pub fn compose(home: &BotHome, store: &mut Store, config: &BotConfig, command: &str, part: &str, now: u64) -> io::Result<Context> {
     let (bot, mut context) = (config.id.as_str(), Context::default());
     // Only the programs that are known have the daemon's tools, and not in every session.
-    let tool = |name: &str| if config.command.is_none() { format!(" the tool {name}, or with") } else { String::new() };
+    let tool = |name: &str| {
+        if config.integrated() {
+            format!(" the tool {name}, or with")
+        } else {
+            String::new()
+        }
+    };
     let told = |context: &mut Context, store: &mut Store, subject: Subject| -> String {
         match store.changes.trusted(home, bot, &subject, now) {
             Ok((text, held)) => {
@@ -181,6 +187,11 @@ fn write(home: &BotHome, bot: &str, text: &str) -> io::Result<PathBuf> {
     let path = path(home, bot, "md")?;
     write_atomic(&path, text.as_bytes())?;
     Ok(path)
+}
+
+/// The file that a session without a terminal has its context from.
+pub fn prompt_file(home: &BotHome, bot: &str, text: &str) -> io::Result<PathBuf> {
+    write(home, bot, text)
 }
 
 /// What to add to a harness's command line so that it knows the context from

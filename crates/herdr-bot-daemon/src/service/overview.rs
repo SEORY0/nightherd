@@ -81,6 +81,7 @@ impl Service {
                 "terminal": task.terminal, "at": task.updated_at,
             }));
         }
+        all.extend(self.approvals_waiting());
         all.sort_by(|a, b| a["at"].as_str().cmp(&b["at"].as_str()));
         all
     }
