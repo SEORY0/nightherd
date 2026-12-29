@@ -64,7 +64,7 @@ function field() {
   let value = "", at = 0;
   const cx = { notify() {}, spawn(work: Function) { return work(cx); } };
   return {
-    value: () => value, focus() {}, blur() {}, set_auto_grow() {},
+    value: () => value, focus() {}, blur() {}, set_auto_grow() {}, masked: false, set_masked(on: boolean) { this.masked = on; },
     set_value(next: string) { value = next; at = next.length; },
     /** What a person does: only that tells the mod of a change. */
     type(next: string) { this.set_value(next); on.change?.({}, cx); },
@@ -99,7 +99,7 @@ function open_window(options: Options = {}) {
     return null;
   };
   const it: any = {
-    node, terminals: options.terminals ?? [], panes: options.panes ?? [], calls: [], waits: [], effects: [], area: { y: 0, height: 0, content: 0 }, // where every scroll area is
+    node, terminals: options.terminals ?? [], panes: options.panes ?? [], calls: [], waits: [], effects: [], written: [], area: { y: 0, height: 0, content: 0 }, // where every scroll area is
     look: { bots: [ada, bob], rooms: [design], routines: [], tasks: [], channels: [], waiting: [], problems: [], autostart: null, settings: { coding: { agent: "claude", agents: ["claude", "codex"], autonomy: "ask", projects: [], packs: [], cloud: false } }, ...options.look },
     answers: {
       status: ok({ version: "0" }), overview: () => ok(it.look), activity: ok({ activity: [], more: false }), history: ok({ entries: [] }), "room history": ok({ room: design, messages: [] }),
@@ -154,6 +154,8 @@ function open_window(options: Options = {}) {
     hc: async (args: string[]) => { it.effects.push(["hc", ...args]); return { code: 0, stdout: args.includes("interrupt") ? '{"outcome":"interrupted"}' : "$ screen\n", stderr: "" }; },
     home: () => "/home/me", terminals: () => it.terminals, agents: () => options.agents ?? [], panes: () => it.panes, spaces: () => options.spaces ?? [], focused: () => null, layout: () => root, theme: () => colors, settings: () => ({ zoom: 1, font_family: "Mono" }),
     window: () => options.platform ?? { platform: "linux", visible: true }, knownAgents: async () => options.programs ?? [{ key: "claude", name: "Claude Code", installed: true }, { key: "codex", name: "Codex", installed: true }], pickFolder: async () => options.folder === undefined ? "/work/shop" : options.folder, nextCommand: () => new Promise(() => {}),
+    // What the mod writes to a file: never part of a command.
+    writeTextFile: async (path: string, text: string, expected: string | null) => { it.written.push([path, text, expected]); return null; },
     run: it.run, notify: (n: object) => it.effects.push(["notify", n]), openOverlay: (o: object) => it.effects.push(["openOverlay", o]), closeOverlay: (id: string) => it.effects.push(["closeOverlay", id]),
     shared: (key: string) => data.get(key) ?? null, setShared: (key: string, value: any) => { data.set(key, value); },
   };
@@ -1079,7 +1081,7 @@ test("what the sidebar chose is what the page, the row over it and the panel sho
   await w.press("side", "bots-side-room-design");
   expect(w.text("panel", "bots-room-design")).toStartWith("In this room Ada host · not running Bob not running");
   await w.press("foot", "bots-first");
-  expect(w.text("head")).toBe("Overview Automations Channels");
+  expect(w.text("head")).toBe("Overview Automations Channels Safety");
   expect(find(w.parts.page.draw(), "bots-home")).not.toBeNull();
 });
 
@@ -2525,8 +2527,9 @@ test("what a bot asks to be allowed is a card in its chat, which keeps what came
   await d.follow(s);
   await d.happen(s, added(wanted));
   // Once: where it was asked, and not over the place to write as well.
-  expect(s.text("bots-approval-ap-1")).toBe("Wants to use Bash It deletes the build folder Details Deny Allow");
-  expect(s.text("bots-msg-ap-1")).toBe("Wants to use Bash It deletes the build folder Details Deny Allow");
+  // With the exact action, also before anybody asks for the details.
+  expect(s.text("bots-approval-ap-1")).toBe("Wants to use Bash It deletes the build folder rm -rf build Details Deny Allow");
+  expect(s.text("bots-msg-ap-1")).toBe("Wants to use Bash It deletes the build folder rm -rf build Details Deny Allow");
   expect(s.text().match(/Wants to use Bash|wants to use Bash/g)).toHaveLength(1);
   await s.click("bots-approval-details-ap-1");
   expect(s.text("bots-approval-ap-1")).toContain('{ "command": "rm -rf build" } Hide details');
@@ -2716,4 +2719,386 @@ test("what was seen is kept by the daemon for every window, and what the windows
   const first = timelines([], { marks: { seen: {}, last: { "bot:ada": 5 } } });
   const fresh = await open({ answers: first.answers });
   expect(fresh.calls).toContainEqual(["timeline", "seen", "bot:ada"]);
+});
+
+// Phase 18: balanced autonomy, the safety review and its rules, drafts, the vault and the record.
+import * as safetyModule from "../defaults/mods/bots/safety.js";
+const { actionOf, draftOf, draftSaid, draftWaits, heldFor, nameFor, named: wellNamed, quickRules, recordSaid, reviewNote, reviewSaid, ruleOf, ruleSaid } = safetyModule as any;
+
+/** What a daemon with drafts answers: none wait unless a test says so. */
+const safe = (drafts: object[] = []) => ({ "draft list": () => ok({ drafts, more: false }) });
+const mail = (more: object = {}) => ({ id: "d-1", bot: "ada", kind: "email", target: "mina@example.com", title: "Friday", body: "See you at ten.", state: "pending", warning: null, outcome: null, created: WHEN, updated: WHEN, ...more });
+const posted = (more: object = {}) => ({ id: "x1", bot: "ada", kind: "channel", target: "eng", title: "", body: "Hello, all", state: "pending", warning: "a first post there", outcome: null, created: WHEN, updated: WHEN, ...more });
+
+test("why a request waits, the exact action, and the rules that a card may offer are put in the window's words", () => {
+  expect(reviewSaid({ by: "fixed", reason: "It deletes something. That always waits for you." })).toBe("Always waits for you: It deletes something. That always waits for you.");
+  expect(reviewSaid({ by: "reviewer", reason: "It installs a package." })).toBe("Safety review: It installs a package.");
+  expect([reviewSaid(null), reviewSaid(undefined), reviewSaid({ by: "new", reason: "Why" })]).toEqual(["", "", "Why"]);
+  // A command as it is; of anything else, all that the tool was given.
+  expect(actionOf({ command: "cargo test --all", description: "Runs the tests" })).toBe("cargo test --all");
+  expect(actionOf({ file_path: "/w/a.rs", content: "x" })).toBe('{\n  "file_path": "/w/a.rs",\n  "content": "x"\n}');
+  expect([actionOf(null), actionOf("plain")]).toEqual(["", "plain"]);
+
+  const card = (by: string | null, more: object = {}) => ({ id: "ap-1", raw: "Bash", args: { command: "cargo test --all" }, cut: false, review: by ? { by, reason: "" } : null, ...more });
+  expect(ruleOf(card("reviewer"))).toEqual({ words: "cargo test --all", args: ["--command=cargo test --all"] });
+  expect(ruleOf(card("reviewer", { raw: "Write", args: { file_path: "/home/me/app/src/a.rs", content: "x" } }), "/home/me")).toEqual({ words: "Write in ~/app/src", args: ["--tool=Write", "--path=/home/me/app/src"] });
+  expect(ruleOf(card("reviewer", { raw: "mcp__github__create_issue", args: { title: "x" } }))).toEqual({ words: "create_issue", args: ["--tool=mcp__github__create_issue"] });
+  // Not from what is not all of it, nor from a command over several lines.
+  expect([ruleOf(card("reviewer", { cut: true })), ruleOf(card("reviewer", { args: { command: "a\nb" } })), ruleOf(card("reviewer", { raw: "", args: {} }))]).toEqual([null, null, null]);
+  // What the review passed on can be allowed or asked about from now on; a bot that asks about everything asks already.
+  expect(quickRules(card("reviewer"), "ada")).toEqual([
+    { action: "allow", label: "Always allow: cargo test --all", args: ["review", "add", "allow", "--command=cargo test --all", "--bot=ada"] },
+    { action: "ask", label: "Always ask: cargo test --all", args: ["review", "add", "ask", "--command=cargo test --all", "--bot=ada"] },
+  ]);
+  expect(quickRules(card("autonomy"), "ada").map((one: any) => one.action)).toEqual(["allow"]);
+  // No rule allows what always waits, what a rule of the person's asks about, or anything in a turn that began outside.
+  for (const by of ["fixed", "rule", "outside", "retry", null]) expect(quickRules(card(by), "ada")).toEqual([]);
+  expect(quickRules(card("reviewer"), undefined)).toEqual([]);
+});
+
+test("drafts, rules, the record and a held message are said in few words", () => {
+  expect(["pending", "failed", "unsure", "sending", "sent", "discarded"].map((state) => draftWaits({ state }))).toEqual([true, true, true, false, false, false]);
+  // The same draft from the daemon's list, from an entry of a timeline and from what the overview says waits.
+  const listed = draftOf(mail()), entry = draftOf({ id: "d-1", draft_kind: "email", target: "mina@example.com", title: "Friday", text: "See you at ten.", state: "pending", warning: null, outcome: null }, "ada");
+  expect(entry).toEqual(listed);
+  expect(draftOf({ kind: "draft", id: "d-1", bot: "ada", title: "Friday", text: "See you…", draft_kind: "email", target: "mina@example.com", state: "pending", partial: true })).toMatchObject({ kind: "email", body: "See you…", part: true });
+  expect(draftOf({ id: "d-2", draft_kind: "post", text: "long", text_clipped: true }, "ada").part).toBe(true);
+  expect(draftSaid(listed, "Ada")).toEqual({ title: "Ada · email draft to mina@example.com", state: "Waits for you", bad: false });
+  expect(draftSaid(draftOf(posted({ state: "unsure" })), "Ada")).toEqual({ title: "Ada · post to eng", state: "May have been sent", bad: true });
+  expect(draftSaid(draftOf(mail({ bot: null, target: "" })), undefined).title).toBe("You · email draft");
+
+  expect(ruleSaid({ id: "r-1", action: "allow", tool: "Bash", command: "make *", path: "/home/me/app", bot: "ada", note: "builds" }, "/home/me")).toEqual({ title: "Allow · Bash · make * · in ~/app", note: "Only for @ada · builds" });
+  expect(ruleSaid({ id: "r-2", action: "deny", tool: "edit" })).toEqual({ title: "Deny · edit", note: "For every bot" });
+  expect(recordSaid({ at: WHEN, actor: "person", bot: "ada", kind: "approval", summary: "Bash: rm -r build", outcome: "allowed" })).toEqual({ title: "Bash: rm -r build", note: "You · approval allowed · @ada", bad: false });
+  expect(recordSaid({ at: WHEN, actor: "bot:ada", bot: null, kind: "refused", summary: "vault.list: only the person", outcome: "refused" })).toEqual({ title: "vault.list: only the person", note: "@ada · refused refused", bad: true });
+  expect(recordSaid({ at: WHEN, actor: "daemon", bot: "ada", kind: "draft", summary: "email draft d-1", outcome: "marked_sent" }).note).toBe("Nightherd · draft marked sent · @ada");
+
+  const refusal = "this looks like it has a secret in it: github_token (line 1), password (line 3). It was not sent. Keep it in the vault instead (nightherd-botd vault set <name>), or send it as it is with --keep-secret";
+  expect(heldFor(refusal)).toEqual(["github_token", "password"]);
+  expect([heldFor("something else"), heldFor(undefined)]).toEqual([[], []]);
+  expect([nameFor(["github_token"]), nameFor([])]).toEqual(["github.token", "secret"]);
+  expect(["github.token", "a", "A-1_b.c"].map(wellNamed)).toEqual([true, true, true]);
+  expect(["", ".hidden", "no good", "a/b", "x".repeat(129)].map(wellNamed)).toEqual([false, false, false, false, false]);
+  // Who looks at what a bot is about to do: in a terminal only Nightherd's own tools are reviewed.
+  expect(reviewNote({ reviewed_by: "tools_only" })).toContain("its own commands are not reviewed");
+  expect([reviewNote({ reviewed_by: "person" }), reviewNote({}), reviewNote(null)]).toEqual(["", "", ""]);
+});
+
+test("a bot is balanced unless the person says otherwise, and its settings say who looks at what it does", async () => {
+  // A new bot gets what the daemon gives by itself: nothing is said about it, and no folder is asked for.
+  const s = await open({ answers: { ...safe(), "bot create": ok({}), "harness list": ok({ harnesses: registry }) } });
+  await s.click("bots-new-bot");
+  s.view.newName.type("Cy");
+  expect(["balanced", "ask", "edits", "auto"].map((key) => Boolean(find(s.draw(), `bots-new-${key}`)))).toEqual([true, true, true, true]);
+  expect(s.text("bots-form")).toContain("Edits in its folder go ahead, a safety review looks at the rest, and what cannot be undone waits for you.");
+  expect(s.view.ready()).toBe(true);
+  await s.click("bots-create");
+  expect(s.calls.find((call: string[]) => call[1] === "create")).toEqual(["bot", "create", "cy", "--harness", "claude", "--name=Cy"]);
+  // One that asks first is said, as every other choice.
+  await s.click("bots-new-bot");
+  s.view.newName.type("Di");
+  await s.click("bots-new-ask");
+  await s.click("bots-create");
+  expect(s.calls.findLast((call: string[]) => call[1] === "create")).toEqual(["bot", "create", "di", "--harness", "claude", "--name=Di", "--autonomy", "ask"]);
+  // Only a harness that changes files by itself needs a folder first.
+  await s.click("bots-new-bot");
+  s.view.newName.type("Ed");
+  await s.click("bots-new-edits");
+  expect(s.view.ready()).toBe(false);
+
+  // A daemon from before knows no balanced bots: they are not offered, and a new one asks first as it did.
+  const old = await open({ answers: { "bot create": ok({}) } });
+  await old.click("bots-new-bot");
+  old.view.newName.type("Cy");
+  expect(find(old.draw(), "bots-new-balanced")).toBeNull();
+  expect(old.text("bots-form")).toContain("As Claude Code or Codex does by itself.");
+  await old.click("bots-create");
+  expect(old.calls.find((call: string[]) => call[1] === "create")).toEqual(["bot", "create", "cy", "--harness", "claude", "--name=Cy"]);
+
+  // Its settings: balanced without a terminal is reviewed, and in a terminal only the daemon's own tools are.
+  const reviewed = apart({ autonomy: "balanced", reviewed_by: "daemon" }), inTerminal = { ...bob, autonomy: "balanced", driver: "terminal", reviewed_by: "tools_only" };
+  const set = await open({ props: { bot: "ada" }, look: { bots: [reviewed, inTerminal] }, answers: { ...safe(), "bot update": ok({}) } });
+  await set.click("bots-tab-setup");
+  expect(set.text("bots-autonomy-about")).toContain("Balanced");
+  expect(set.text("bots-setup-autonomy")).toBe("Edits in its folder go ahead, a safety review looks at the rest, and what cannot be undone waits for you. Your review rules come before the review.");
+  // Balanced needs no folder of its own, as asking first needs none.
+  await set.click("bots-autonomy-about");
+  await set.click("bots-autonomy-about-ask");
+  expect(set.calls).toContainEqual(["bot", "update", "ada", "--autonomy", "ask"]);
+  expect(set.calls.some((call: string[]) => call[0] === "choose")).toBe(false);
+  const term = await open({ props: { bot: "bob" }, look: { bots: [reviewed, inTerminal] }, answers: safe() });
+  await term.click("bots-tab-setup");
+  expect(term.text("bots-setup-autonomy")).toContain("But it runs in a terminal: there its program asks you as it does by itself, and its own commands are not reviewed. Only what it does with Nightherd's tools is.");
+});
+
+test("a card says why the review passed a request on, and adds a rule only where a rule can change that", async () => {
+  const asked = (seq: number, id: string, args: object, review: object | null, more: object = {}) => entryOf(seq, id, "bot:ada", "approval", { tool: "Bash", args, state: "pending", ...(review ? { review } : {}), ...more });
+  const d = timelines([toBot(1, "Set it up")]);
+  const look = { bots: [apart({ autonomy: "balanced", reviewed_by: "daemon" }, { status: "blocked", approvals: 2 }), bob], waiting: [wants("ap-1"), wants("ap-2")] };
+  const s = await open({ props: { bot: "ada" }, look, answers: { ...d.answers, ...safe(), "approval allow": ok({ allowed: true }), "review add": ok({ rule: { id: "r-1" } }) } });
+  await d.follow(s);
+  await d.happen(s, added(asked(2, "ap-1", { command: "npm install left-pad", description: "Adds a package" }, { by: "reviewer", reason: "You did not ask for a new package." })),
+    added(asked(3, "ap-2", { command: "rm -rf build" }, { by: "fixed", reason: "It deletes something. That always waits for you." })));
+  // The command as it is, and why it waits.
+  expect(s.text("bots-approval-action-ap-1")).toBe("npm install left-pad");
+  expect(s.text("bots-approval-why-ap-1")).toBe("Safety review: You did not ask for a new package.");
+  expect(s.text("bots-approval-why-ap-2")).toBe("Always waits for you: It deletes something. That always waits for you.");
+  // Deleting is never allowed by a rule, so none is offered for it.
+  expect(find(s.draw(), "bots-approval-rule-ap-2")).toBeNull();
+  await s.click("bots-approval-rule-ap-1");
+  expect(s.text("bots-approval-rule-ap-1-list")).toContain("Always allow: npm install left-pad");
+  expect(s.text("bots-approval-rule-ap-1-list")).toContain("Always ask: npm install left-pad");
+  // Allowing from now on allows this one too.
+  await s.click("bots-approval-rule-ap-1-allow");
+  expect(s.calls).toContainEqual(["review", "add", "allow", "--command=npm install left-pad", "--bot=ada"]);
+  expect(s.calls).toContainEqual(["approval", "allow", "ap-1"]);
+  expect(s.text()).toContain("Rule added: Always allow: npm install left-pad. Your rules are under Safety.");
+  // Asking from now on decides nothing about this one.
+  await d.happen(s, added(asked(4, "ap-3", { command: "make deploy-docs" }, { by: "reviewer", reason: "It may publish." })));
+  await s.click("bots-approval-rule-ap-3");
+  await s.click("bots-approval-rule-ap-3-ask");
+  expect(s.calls).toContainEqual(["review", "add", "ask", "--command=make deploy-docs", "--bot=ada"]);
+  expect(s.calls).not.toContainEqual(["approval", "allow", "ap-3"]);
+  // A card of a daemon that says no reason has none, and offers no rule.
+  await d.happen(s, added(asked(5, "ap-4", { command: "ls" }, null)));
+  expect(find(s.draw(), "bots-approval-why-ap-4")).toBeNull();
+  expect(find(s.draw(), "bots-approval-rule-ap-4")).toBeNull();
+  // Once it is decided, the way to a rule is gone with the yes and the no.
+  await d.happen(s, changed("ap-3", { state: "denied" }));
+  expect(find(s.draw(), "bots-approval-rule-ap-3")).toBeNull();
+});
+
+test("a draft is a card in the chat with Send, Edit and Discard, and what nothing here can send is marked as sent", async () => {
+  const body = { draft_kind: "email", target: "mina@example.com", title: "Friday", text: "See you at ten.", state: "pending", warning: "it may have a secret in it: password (line 1)", outcome: null };
+  const d = timelines([toBot(1, "Write to Mina")]);
+  let state = "pending", text = "See you at ten.";
+  const drafts = () => ok({ drafts: ["sent", "discarded"].includes(state) ? [] : [mail({ state, body: text })], more: false });
+  const answers = {
+    ...d.answers, "draft list": drafts, "draft show": () => ok({ draft: mail({ body: text }) }),
+    "draft send": no("no_backend", "nothing here can send a draft of kind email yet"), "draft done": () => { state = "sent"; return ok({ draft: mail({ state }), duplicate: false }); },
+    "draft edit": (args: string[]) => { text = args[3].replace(/^--body=/, ""); return ok({ draft: mail({ body: text }) }); }, "draft discard": () => { state = "discarded"; return ok({ draft: mail({ state }), duplicate: false }); },
+  };
+  const look = { bots: [apart({ autonomy: "balanced" }), bob], waiting: [{ kind: "draft", id: "d-1", bot: "ada", title: "Friday", text: "See you at ten.", draft_kind: "email", target: "mina@example.com", state: "pending", at: WHEN }] };
+  const s = await open({ props: { bot: "ada" }, look, answers });
+  await d.follow(s);
+  await d.happen(s, added(entryOf(2, "d-1", "bot:ada", "draft", body)));
+  // Once: where it was made, and not over the place to write as well.
+  expect(s.text("bots-draft-chat-d-1")).toBe("Ada · email draft to mina@example.com Waits for you Friday See you at ten. Look twice: it may have a secret in it: password (line 1) Discard Edit Send");
+  expect(find(s.draw(), "bots-drafts")).toBeNull();
+  expect(s.text().match(/email draft to mina/g)).toHaveLength(1);
+  // Changed in place.
+  await s.click("bots-draft-edit-chat-d-1");
+  s.view.edits.get("d-1").type("See you at eleven.");
+  await s.click("bots-draft-save-chat-d-1");
+  expect(s.calls).toContainEqual(["draft", "edit", "d-1", "--body=See you at eleven."]);
+  expect(s.view.edits.has("d-1")).toBe(false);
+  await d.happen(s, changed("d-1", { text: "See you at eleven." }));
+  expect(s.text("bots-draft-chat-d-1")).toContain("See you at eleven.");
+  // Nothing here sends an email yet: the card says so, and the person marks it once they sent it.
+  await s.click("bots-draft-send-chat-d-1");
+  expect(s.calls).toContainEqual(["draft", "send", "d-1"]);
+  expect(s.text("bots-draft-chat-d-1")).toContain("Nothing here can send this yet. Send it yourself, then mark it as sent. Discard Edit Copy Mark as sent");
+  await s.click("bots-draft-copy-chat-d-1");
+  expect(s.effects).toContainEqual(["copy", "See you at eleven."]);
+  await s.click("bots-draft-done-chat-d-1");
+  expect(s.calls).toContainEqual(["draft", "done", "d-1"]);
+  await d.happen(s, changed("d-1", { state: "sent", outcome: "sent by the person, outside Nightherd" }));
+  expect(s.text("bots-draft-chat-d-1")).toBe("Ada · email draft to mina@example.com Sent Friday See you at eleven. sent by the person, outside Nightherd");
+  // One that was discarded keeps its card, without anything to press.
+  await d.happen(s, added(entryOf(3, "d-2", "bot:ada", "draft", { ...body, warning: null })));
+  await s.click("bots-draft-discard-chat-d-2");
+  expect(s.calls).toContainEqual(["draft", "discard", "d-2"]);
+  await d.happen(s, changed("d-2", { state: "discarded", outcome: "discarded by the person" }));
+  expect(s.text("bots-draft-chat-d-2")).toBe("Ada · email draft to mina@example.com Discarded Friday See you at ten. discarded by the person");
+});
+
+test("a channel's post that waits is the same card as a draft, once, in the chat and under Needs you", async () => {
+  const eng = { id: "work", messenger: "slack", state: "connected", links: [{ name: "eng", channel: "C1", reader: { bot: "ada" }, allow: ["U1"], per_hour: 20 }] };
+  const waiting = [{ kind: "outgoing", id: "x1", bot: "ada", title: "eng", text: "Hello, all", state: "waiting" }, { kind: "draft", id: "d-1", bot: "ada", title: "Friday", text: "See you at ten.", draft_kind: "email", target: "mina@example.com", state: "pending", at: WHEN }];
+  const out = { id: "x1", connection: "work", link: "eng", bot: "ada", text: "Hello, all", state: "waiting", reason: "a first post there" };
+  let left = [posted(), mail()];
+  const answers = {
+    "draft list": () => ok({ drafts: left, more: false }), "channel list": ok({ connections: [eng], waiting: [out] }),
+    "draft send": (args: string[]) => { left = left.filter((one) => one.id !== args[2]); return ok({ draft: posted({ state: "sending" }), duplicate: false }); },
+    "draft discard": (args: string[]) => { left = left.filter((one) => one.id !== args[2]); return ok({ draft: mail({ state: "discarded" }), duplicate: false }); },
+    "draft edit": ok({ draft: posted({ body: "Hello, team" }) }),
+  };
+  const s = await open({ props: { bot: "ada" }, look: { channels: [eng], waiting }, answers });
+  // Over the place to write, as drafts, and not as the outbox's own card as well.
+  expect(s.text("bots-draft-desk-x1")).toBe("Ada · post to eng Waits for you Hello, all Look twice: a first post there Discard Edit Send");
+  expect(s.text("bots-draft-desk-d-1")).toContain("Ada · email draft to mina@example.com");
+  expect(find(s.draw(), "bots-outgoing")).toBeNull();
+  expect(find(s.draw(), "bots-out-x1")).toBeNull();
+  await s.click("bots-draft-edit-desk-x1");
+  s.view.edits.get("x1").type("Hello, team");
+  await s.click("bots-draft-save-desk-x1");
+  expect(s.calls).toContainEqual(["draft", "edit", "x1", "--body=Hello, team"]);
+  await s.click("bots-draft-send-desk-x1");
+  expect(s.calls).toContainEqual(["draft", "send", "x1"]);
+  expect(find(s.draw(), "bots-draft-desk-x1")).toBeNull();
+
+  // On the first page each is one card with all that would go out, and counted once.
+  left = [posted({ state: "unsure", outcome: "no answer from Slack" }), mail()];
+  const home = await open({ look: { channels: [eng], waiting: [{ ...waiting[0], state: "unsure" }, waiting[1]] }, answers });
+  expect(home.text()).toContain("2 things need you");
+  expect(find(home.draw(), "bots-need-x1")).toBeNull();
+  expect(home.text("bots-draft-home-x1")).toBe("Ada · post to eng May have been sent Hello, all Look twice: a first post there no answer from Slack Discard Send again");
+  // One that may have gone out is sent again only because the person says so.
+  await home.click("bots-draft-send-home-x1");
+  expect(home.calls).toContainEqual(["draft", "send", "x1", "--again"]);
+  await home.click("bots-draft-discard-home-d-1");
+  expect(home.calls).toContainEqual(["draft", "discard", "d-1"]);
+
+  // A daemon from before has no drafts: the outbox's own card is there as it was.
+  const old = await open({ props: { bot: "ada" }, look: { channels: [eng], waiting: [waiting[0]] }, answers: { "channel list": ok({ connections: [eng], waiting: [out] }) } });
+  expect(old.text("bots-out-x1")).toContain("@ada to eng · Waits for you");
+  expect(find(old.draw(), "bots-drafts")).toBeNull();
+  const before = await open({ look: { channels: [eng], waiting: [waiting[0]] }, answers: { "channel list": ok({ connections: [eng], waiting: [out] }) } });
+  expect(before.text("bots-need-x1")).toBe("Ada wants to post in eng Hello, all Look");
+});
+
+test("a message with a secret in it is held back, and goes into the vault through a file or out as it is", async () => {
+  // Put together here, so that no scanner takes this file for a leak.
+  const token = `ghp_${"d4".repeat(18)}`, text = `deploy with ${token}`;
+  const refusal = no("secret_found", "this looks like it has a secret in it: github_token (line 1). It was not sent. Keep it in the vault instead (nightherd-botd vault set <name>), or send it as it is with --keep-secret");
+  const answers: Record<string, any> = {
+    ...safe(), send: (args: string[]) => args.includes("--keep-secret") || !args.at(-1)!.includes(token) ? ok({ delivery: {} }) : refusal,
+    "vault handoff": (args: string[]) => args.includes("--cancel") ? ok({ cancelled: true }) : ok({ id: "0123456789abcdef0123456789abcdef", path: "/bots/.state/vault/handoff/0123456789abcdef0123456789abcdef" }),
+    "vault set": ok({ name: "deploy.token", backend: "file", rest: "deploy with [in the vault: deploy.token]" }),
+  };
+  const s = await open({ props: { bot: "ada" }, answers });
+  s.view.composer.type(text);
+  await s.click("bots-send");
+  // Not sent, and back where it was written.
+  expect(s.text("bots-held")).toContain("Not sent: this looks like it has a secret in it Found: github_token.");
+  expect(s.view.composer.value()).toBe(text);
+  expect(s.text()).not.toContain("--keep-secret");
+  // Into the vault: the name is asked for, and the value goes through the file that only the person can read.
+  await s.click("bots-held-vault");
+  expect(s.view.heldName.value()).toBe("github.token");
+  s.view.heldName.type("no good");
+  expect(find(s.draw(), "bots-held-store").click).toBeUndefined();
+  s.view.heldName.type("deploy.token");
+  await s.click("bots-held-store");
+  expect(s.written).toEqual([["/bots/.state/vault/handoff/0123456789abcdef0123456789abcdef", text, ""]]);
+  expect(s.calls).toContainEqual(["vault", "set", "deploy.token", "--handoff", "0123456789abcdef0123456789abcdef", "--from-message"]);
+  // Only the first send, which nobody knew of yet, ever had it among a command's words.
+  expect(s.calls.filter((call: string[]) => call.join(" ").includes(token)).map((call: string[]) => call[0])).toEqual(["send"]);
+  expect(s.view.composer.value()).toBe("deploy with [in the vault: deploy.token]");
+  expect(find(s.draw(), "bots-held")).toBeNull();
+  expect(s.text()).toContain("Kept in the vault as deploy.token.");
+  await s.click("bots-send");
+  expect(s.calls.at(-1)?.[0] === "send" || s.calls.some((call: string[]) => call[0] === "send" && call.at(-1) === "deploy with [in the vault: deploy.token]")).toBe(true);
+
+  // Sent as it is, because the person says so.
+  s.view.composer.type(text);
+  await s.click("bots-send");
+  await s.click("bots-held-send");
+  const kept = s.calls.findLast((call: string[]) => call[0] === "send");
+  expect(kept.slice(-3)).toEqual(["--keep-secret", "--", text]);
+  expect(find(s.draw(), "bots-held")).toBeNull();
+  expect(s.view.composer.value()).toBe("");
+  // Or left for the person to change.
+  s.view.composer.type(text);
+  await s.click("bots-send");
+  await s.click("bots-held-drop");
+  expect(find(s.draw(), "bots-held")).toBeNull();
+  expect(s.view.composer.value()).toBe(text);
+
+  // What cannot be handed over is not left in the file: the handoff is taken back.
+  s.answers["vault set"] = no("no_secret", "nothing in it can be taken out as one secret");
+  await s.click("bots-send");
+  await s.click("bots-held-vault");
+  await s.click("bots-held-store");
+  expect(s.calls.at(-1)).toEqual(["vault", "handoff", "--cancel", "0123456789abcdef0123456789abcdef"]);
+  expect(s.text()).toContain("Nothing in it can be taken out as one secret. Add it to the vault under Safety");
+  expect(s.view.composer.value()).toBe(text);
+});
+
+test("the safety page has the review's rules, the vault's names and the record", async () => {
+  let rules = [{ id: "r-1", action: "allow", tool: "Bash", command: "make *", note: "builds", created: WHEN }, { id: "r-2", action: "deny", tool: "edit", path: "/home/me/app/secrets", bot: "ada" }];
+  let names = ["github.token"];
+  const records = [
+    { at: WHEN, actor: "person", bot: "ada", kind: "approval", summary: "Bash: rm -r build", outcome: "allowed" },
+    { at: WHEN, actor: "bot:ada", bot: null, kind: "refused", summary: "vault.list: only the person", outcome: "refused" },
+  ];
+  const answers: Record<string, any> = {
+    ...safe(), "review rules": () => ok({ rules, path: "/bots/.shared/review-rules.json", problem: null }), "vault list": () => ok({ names, backend: "file" }), audit: () => ok({ records }),
+    "review add": (args: string[]) => { rules = [...rules, { id: "r-3", action: args[2], command: "git push*" } as any]; return ok({ rule: rules.at(-1) }); },
+    "review remove": (args: string[]) => { rules = rules.filter((one) => one.id !== args[2]); return ok({ removed: {} }); },
+    "vault handoff": (args: string[]) => args.includes("--cancel") ? ok({ cancelled: false }) : ok({ id: "f".repeat(32), path: `/bots/.state/vault/handoff/${"f".repeat(32)}` }),
+    "vault set": (args: string[]) => { names = [...names, args[2]].sort(); return ok({ name: args[2], backend: "file" }); },
+    "vault delete": (args: string[]) => { names = names.filter((one) => one !== args[2]); return ok({ deleted: args[2] }); },
+  };
+  const s = await open({ answers });
+  await s.click("bots-page-safety");
+  expect(s.calls).toContainEqual(["review", "rules"]);
+  expect(s.calls).toContainEqual(["vault", "list"]);
+  expect(s.calls).toContainEqual(["audit", "--limit", "31"]);
+  expect(s.text("bots-rule-r-1")).toBe("Allow · Bash · make * For every bot · builds Remove");
+  expect(s.text("bots-rule-r-2")).toBe("Deny · edit · in ~/app/secrets Only for @ada Remove");
+  // The vault says where it keeps them, and what that does not hold back.
+  expect(s.text("bots-safety")).toContain("Secrets are kept in an encrypted file in Nightherd's folder, with its key beside it. Only their names show here.");
+  expect(s.text("bots-safety")).toContain("That is no wall: bots run as you, and a program that runs as you can read what you can.");
+  expect(s.text("bots-secret-github.token")).toBe("github.token Delete");
+  expect(s.text("bots-record-0")).toContain("Bash: rm -r build You · approval allowed · @ada");
+  expect(s.text("bots-record-1")).toContain("vault.list: only the person @ada · refused refused");
+
+  // A rule needs a tool, a command or a folder.
+  const page = s.view.pages.safety;
+  await s.click("bots-rule-new");
+  expect(find(s.draw(), "bots-rule-add").click).toBeUndefined();
+  page.command.type("git push*");
+  page.note.type("-f is never fine");
+  await s.click("bots-rule-bot-ada");
+  await s.click("bots-rule-add");
+  expect(s.calls).toContainEqual(["review", "add", "ask", "--command=git push*", "--bot=ada", "--note=-f is never fine"]);
+  expect(s.text("bots-rule-r-3")).toContain("Ask · git push*");
+  expect(find(s.draw(), "bots-rule-form")).toBeNull();
+  // Removing takes two presses.
+  await s.click("bots-rule-remove-r-1");
+  expect(s.calls.some((call: string[]) => call[1] === "remove")).toBe(false);
+  await s.click("bots-sure-rule-remove-r-1");
+  expect(s.calls).toContainEqual(["review", "remove", "r-1"]);
+  expect(find(s.draw(), "bots-rule-r-1")).toBeNull();
+
+  // A secret: its field is drawn as a password, its value goes through the file, and the field is empty afterwards.
+  await s.click("bots-vault-new");
+  expect(page.value.masked).toBe(true);
+  page.name.type("slack.bot");
+  page.value.type("xoxb-made-up-0123456789");
+  await s.click("bots-vault-store");
+  expect(s.written).toEqual([[`/bots/.state/vault/handoff/${"f".repeat(32)}`, "xoxb-made-up-0123456789", ""]]);
+  expect(s.calls).toContainEqual(["vault", "set", "slack.bot", "--handoff", "f".repeat(32)]);
+  expect(s.calls.some((call: string[]) => call.join(" ").includes("xoxb-made-up"))).toBe(false);
+  expect([page.name.value(), page.value.value()]).toEqual(["", ""]);
+  expect(s.text("bots-secret-slack.bot")).toBe("slack.bot Delete");
+  expect(find(s.draw(), "bots-vault-form")).toBeNull();
+  // The value is gone from the field also when it could not be stored, and the handoff is taken back.
+  s.answers["vault set"] = no("vault", "another program is changing the vault");
+  await s.click("bots-vault-new");
+  page.name.type("other");
+  page.value.type("correct-horse-battery");
+  await s.click("bots-vault-store");
+  expect(s.calls).toContainEqual(["vault", "handoff", "--cancel", "f".repeat(32)]);
+  expect(s.calls.some((call: string[]) => call.join(" ").includes("correct-horse"))).toBe(false);
+  expect(page.value.value()).toBe("");
+  expect(s.text()).toContain("another program is changing the vault");
+  await s.click("bots-vault-delete-github.token");
+  await s.click("bots-sure-vault-delete-github.token");
+  expect(s.calls).toContainEqual(["vault", "delete", "github.token"]);
+  expect(find(s.draw(), "bots-secret-github.token")).toBeNull();
+
+  // A daemon from before knows none of it, and says so instead of three errors.
+  const old = await open({ answers: { "review rules": no("usage", "unknown command"), "vault list": no("usage", "unknown command"), audit: no("usage", "unknown command") } });
+  await old.click("bots-page-safety");
+  expect(old.text("bots-safety")).toBe("The daemon that runs is from before there were review rules, a vault and a record. Start it again to use them.");
+});
+
+test("a draft that waits is announced as a draft, not as work that is done", async () => {
+  const notices = [{ kind: "draft", bot: "ada", name: "Friday", text: "See you\nat ten.", state: "pending" }, { kind: "draft", bot: "ada", name: "", text: "Hello", state: "pending" }];
+  const s = await open({ answers: { ...safe(), "routine notices": ok({ notices }) } });
+  expect(s.effects.filter(([kind]: [string]) => kind === "notify").map(([, n]: [string, any]) => [n.title, n.body, n.level])).toEqual([
+    ["@ada prepared a draft for you to send", "Friday: See you at ten.", "info"], ["@ada prepared a draft for you to send", "Hello", "info"],
+  ]);
 });

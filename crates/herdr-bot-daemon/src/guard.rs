@@ -146,6 +146,50 @@ pub fn mask(text: &str) -> Cow<'_, str> {
     Cow::Owned(masked)
 }
 
+/// The first secret in `text` that can be lifted out of it as a value, with
+/// the rule that found it: where it begins and ends. For a message that was
+/// held back, so that its secret goes into the vault and the rest is sent.
+/// A rule that finds only where a secret begins (a private key) gives nothing.
+pub fn first_secret(text: &str) -> Option<(std::ops::Range<usize>, &'static str)> {
+    let secrets = &RULES[0];
+    let mut found: Vec<(usize, usize, &'static str)> = Vec::new();
+    for i in secrets.set.matches(text) {
+        found.extend(secrets.each[i].find_iter(text).map(|hit| (hit.start(), hit.end(), secrets.names[i])));
+    }
+    let cards = CARD.find_iter(text).filter(|hit| luhn(hit.as_str()));
+    found.extend(cards.map(|hit| (hit.start(), hit.end(), "card_number")));
+    found.sort_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));
+    found.into_iter().find_map(|(start, end, rule)| value_of(text, start, end, rule).map(|range| (range, rule)))
+}
+
+/// The part of a match that is the secret itself.
+fn value_of(text: &str, start: usize, end: usize, rule: &str) -> Option<std::ops::Range<usize>> {
+    let token = |c: char| c.is_ascii_alphanumeric() || "_-/+=.".contains(c);
+    match rule {
+        "private_key" => None,
+        // `password: hunter2hunter2`: what follows the word and its sign.
+        "password" => {
+            let said = &text[start..end];
+            let from = said.rfind(|c: char| c.is_whitespace() || "\"'`:=".contains(c)).map_or(0, |at| at + said[at..].chars().next().map_or(1, char::len_utf8));
+            (from < said.len()).then(|| start + from..end)
+        }
+        // `scheme://user:password@`
+        "url_password" => {
+            let said = &text[start..end - 1];
+            let from = said.rfind(':')? + 1;
+            Some(start + from..end - 1)
+        }
+        // These rules find the start of a token: the rest of it belongs to it.
+        "jwt" | "slack_token" => {
+            let rest = &text[end..];
+            let more = rest.find(|c: char| !token(c)).unwrap_or(rest.len());
+            let all = text[start..end + more].trim_end_matches('.');
+            Some(start..start + all.len())
+        }
+        _ => Some(start..end),
+    }
+}
+
 /// Every text in `value` masked, however deep. `true` when something was hidden.
 pub fn mask_value(value: &mut serde_json::Value) -> bool {
     use serde_json::Value;
@@ -240,6 +284,27 @@ mod tests {
         assert!(mask_value(&mut value));
         assert_eq!(value, serde_json::json!({ "input": { "command": "curl -H [hidden: api_key]" }, "n": 1, "list": ["fine", "[hidden: api_key]"] }));
         assert!(!mask_value(&mut serde_json::json!({ "text": "plain" })));
+    }
+
+    #[test]
+    fn the_first_secret_is_lifted_out_as_its_value_alone() {
+        let key = format!("sk-{}", "abc123".repeat(5));
+        let jwt = format!("eyJ{0}.eyJ{0}.{0}", "abcdefghij12");
+        let cases = [
+            (format!("deploy with {key} please"), key.clone(), "api_key"),
+            ("the db password: hunter2hunter2 ok".into(), "hunter2hunter2".into(), "password"),
+            ("비밀번호는 abcd1234!".into(), "abcd1234!".into(), "password"),
+            ("at postgres://app:s3cret@db/x".into(), "s3cret".into(), "url_password"),
+            (format!("bearer {jwt}. Thanks"), jwt.clone(), "jwt"),
+            ("card 4111 1111 1111 1111 here".into(), "4111 1111 1111 1111".into(), "card_number"),
+        ];
+        for (text, value, rule) in cases {
+            let (range, found) = first_secret(&text).unwrap();
+            assert_eq!((&text[range], found), (value.as_str(), rule), "{text}");
+        }
+        assert_eq!(first_secret("nothing to hide here"), None);
+        // Only its first line is found: nothing to lift out.
+        assert_eq!(first_secret(&format!("-----BEGIN {} KEY-----\nabc", "OPENSSH PRIVATE")), None);
     }
 
     #[test]

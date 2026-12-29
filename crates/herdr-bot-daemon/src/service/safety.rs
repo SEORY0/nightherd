@@ -57,6 +57,7 @@ impl Service {
                 "nightherd-botd: cannot take the earlier refusals into the audit record: {e}"
             );
         }
+        self.sweep_handoffs();
         // Looked at first, so that a home without such files never asks for a vault.
         if !self.home.state_dir().join("secrets").is_dir() {
             return;
@@ -76,6 +77,17 @@ impl Service {
         }
     }
 
+    /// Removes what a window began to hand to the vault and never finished
+    /// (see `vault::handoff`). Without such files the vault is not asked.
+    fn sweep_handoffs(&self) {
+        if !self.home.state_dir().join("vault/handoff").is_dir() {
+            return;
+        }
+        if let Err(e) = self.vault.handoff_sweep(crate::vault::HANDOFF_AGE) {
+            eprintln!("nightherd-botd: cannot remove what was left of handing a secret over: {e}");
+        }
+    }
+
     /// The record, the latest first.
     pub(super) fn audit_list(&self, params: Params) -> Reply {
         params.only(&["bot", "limit", "caller"])?;
@@ -92,6 +104,7 @@ impl Service {
     pub(super) fn vault_list(&self, params: Params) -> Reply {
         params.only(&["caller"])?;
         self.person_only(&params)?;
+        self.sweep_handoffs();
         let names = self.vault.names()?;
         Ok(json!({ "names": names, "backend": self.vault.backend()?.word() }))
     }

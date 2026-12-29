@@ -14,6 +14,17 @@ Secrets, drafts and the record (yours alone; a bot is refused)
   vault set <name>          store a secret under a name such as github.token. Its
                             value is read from standard input, never from the
                             command line; again to replace it
+      [--handoff <id>]      take the value from a handoff instead (below)
+      [--from-message]      what was handed over is a message with a secret in
+                            it: the secret is stored, and the answer has the
+                            message without it (rest)
+  vault handoff             for a window, which has no standard input to write
+                            to: makes an empty file that only you can read and
+                            prints its id and path. The value is written there,
+                            and vault set <name> --handoff <id> moves it into
+                            the vault and removes the file. One that nobody
+                            takes is removed after ten minutes
+      [--cancel <id>]       remove one that is not needed after all
   vault delete <name>
   draft list [--bot <id>] [--kind <kind>] [--all] [--limit <n>]
                             what bots prepared for you to send, and what waits
@@ -65,28 +76,63 @@ pub(super) fn vault(context: &mut Context, action: &str, args: Vec<String>) -> R
             })
         }
         "set" => {
-            let ([name], _) = plain(context, args, ["name"], &[], &[])?;
+            let ([name], args) = plain(context, args, ["name"], &["handoff"], &["from-message"])?;
             let bad = |e: std::io::Error| failed("invalid", e);
             vault::validate_name(&name).map_err(bad)?;
+            if args.switch("from-message") && args.value("handoff").is_none() {
+                return usage("--from-message goes with --handoff <id>");
+            }
             // A bot is refused before it can put anything there.
             context.ask(&by_caller(Request::new("person.may")))?;
-            let value = secret(&format!("value of {name}: "))?;
+            let vault = Vault::new(&context.home, Choice::Auto);
+            let (value, rest) = match args.value("handoff") {
+                Some(id) => {
+                    let handed = vault.handoff_take(id).map_err(handoff_failed)?;
+                    match args.switch("from-message") {
+                        true => lifted(handed, &name)?,
+                        false => (handed, None),
+                    }
+                }
+                None => (secret(&format!("value of {name}: "))?, None),
+            };
             if value.is_empty() {
                 return Err(failed("invalid", "no value on standard input"));
             }
-            Vault::new(&context.home, Choice::Auto)
-                .set(&name, &value)
-                .map_err(|e| failed("vault", e))?;
-            context.show(
-                &by_caller(Request::new("vault.note").with("name", name.as_str())),
-                |body| {
-                    format!(
-                        "stored {} in the vault ({})",
-                        word(&body["name"]),
-                        word(&body["backend"])
-                    )
-                },
-            )
+            vault.set(&name, &value).map_err(|e| failed("vault", e))?;
+            let mut body = context.ask(&by_caller(
+                Request::new("vault.note").with("name", name.as_str()),
+            ))?;
+            if let Some(rest) = rest {
+                body["rest"] = rest.into();
+            }
+            context.print(body, |body| {
+                format!(
+                    "stored {} in the vault ({})",
+                    word(&body["name"]),
+                    word(&body["backend"])
+                )
+            });
+            Ok(())
+        }
+        "handoff" => {
+            let (_, args) = plain(context, args, [], &["cancel"], &[])?;
+            context.ask(&by_caller(Request::new("person.may")))?;
+            let vault = Vault::new(&context.home, Choice::Auto);
+            if let Some(id) = args.value("cancel") {
+                let cancelled = vault.handoff_cancel(id).map_err(handoff_failed)?;
+                context.print(json!({ "cancelled": cancelled }), |body| {
+                    match body["cancelled"] == true {
+                        true => "removed".into(),
+                        false => "there was none".into(),
+                    }
+                });
+                return Ok(());
+            }
+            let (id, path) = vault.handoff_begin().map_err(|e| failed("vault", e))?;
+            context.print(json!({ "id": id, "path": path }), |body| {
+                format!("{}\t{}", word(&body["id"]), word(&body["path"]))
+            });
+            Ok(())
         }
         "delete" => {
             let ([name], _) = plain(context, args, ["name"], &[], &[])?;
@@ -140,6 +186,32 @@ pub(super) fn review(context: &mut Context, action: &str, args: Vec<String>) -> 
         "" => usage("review needs a subcommand"),
         _ => usage(format!("unknown command \"review {action}\"")),
     }
+}
+
+fn handoff_failed(error: std::io::Error) -> Failure {
+    let code = match error.kind() {
+        std::io::ErrorKind::NotFound => "not_found",
+        std::io::ErrorKind::InvalidInput => "invalid",
+        _ => "vault",
+    };
+    failed(code, error)
+}
+
+/// The secret of a message that was held back, and the message without it:
+/// where the secret was, it says under which name the vault has it.
+fn lifted(message: String, name: &str) -> Result<(String, Option<String>)> {
+    let Some((at, _)) = herdr_bot_daemon::guard::first_secret(&message) else {
+        let error =
+            "nothing in it can be taken out as one secret. Store it by its name and value instead";
+        return Err(failed("no_secret", error));
+    };
+    let value = message[at.clone()].to_owned();
+    let rest = format!(
+        "{}[in the vault: {name}]{}",
+        &message[..at.start],
+        &message[at.end..]
+    );
+    Ok((value, Some(rest)))
 }
 
 fn rule_line(rule: &Value) -> String {

@@ -1416,8 +1416,22 @@ impl Service {
         let before = params.optional("before")?;
         let store = self.store();
         registry::load(&self.home, &bot)?;
-        let entries = store.history(&bot, limit, before)?;
+        let mut entries = to_json(&store.history(&bot, limit, before)?)?;
+        drop(store);
+        if self.for_the_person(&params) {
+            for entry in entries.as_array_mut().into_iter().flatten() {
+                crate::timeline::hide_secrets(&mut entry["message"]["text"]);
+            }
+        }
         Ok(json!({ "bot": bot, "entries": entries }))
+    }
+
+    /// Whether what is answered is shown to the person: then the texts of a
+    /// log have their secrets masked, as a chat has (see
+    /// `timeline::hide_secrets`). A bot that asks gets them as they were
+    /// said: it answers from them. The store itself is never changed.
+    fn for_the_person(&self, params: &Params) -> bool {
+        !matches!(self.owner(params), Ok(Some(_)))
     }
 
     /// The bot a request names, else every bot.
@@ -1659,8 +1673,15 @@ impl Service {
         let older = store.rooms.messages(&id)?.iter();
         let older: Vec<_> = older.filter(|m| before.is_none_or(|before| m.seq < before)).collect();
         let page = older[older.len().saturating_sub(limit)..].iter();
-        let page = page.map(|m| message_json(&store, m)).collect::<Result<Vec<_>, _>>()?;
-        Ok(json!({ "room": room_json(&store, room)?, "messages": page }))
+        let mut page = page.map(|m| message_json(&store, m)).collect::<Result<Vec<_>, _>>()?;
+        let room = room_json(&store, room)?;
+        drop(store);
+        if self.for_the_person(&params) {
+            for message in &mut page {
+                crate::timeline::hide_secrets(&mut message["text"]);
+            }
+        }
+        Ok(json!({ "room": room, "messages": page }))
     }
 
     // Delivery

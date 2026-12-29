@@ -1260,7 +1260,13 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   input, `vault list` has the names and `vault delete <name>` removes one. No command prints a secret, and never
   put one on a command line or into a message: `send` and `room send` refuse a message that has one in it (code
   `secret_found`) unless the person adds `--keep-secret`, and chats show secrets masked. A bot is started without
-  the vault's secrets and is refused these commands.
+  the vault's secrets and is refused these commands. A program without a standard input (a mod) hands a value
+  over through a private file instead: `vault handoff` prints an `id` and the `path` of an empty file only the
+  person can read, the value is written there, and `vault set <name> --handoff <id>` moves it into the vault and
+  removes the file (`vault handoff --cancel <id>` if it is not used).
+  In the window, **Safety** (beside Overview, Automations and Channels) has the review's rules, the vault's names
+  and the record; approvals are cards with the exact action and why it waits, drafts are cards with Send, Edit and
+  Discard, and a message that was held back for a secret offers the vault or sending it as it is.
   What should go out in the person's name (a mail, a post) a bot prepares with the tool `draft`, and the person
   decides: `nightherd-botd draft list` (with what waits in the channels' outboxes), `draft show <id>`,
   `draft edit <id> --body <text>`, `draft send <id>` (only a channel's can be sent from here yet; `--again` for one

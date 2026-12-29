@@ -352,9 +352,36 @@ fn a_secret_is_held_back_from_a_message_and_masked_in_the_chat() {
         "{}",
         texts(&rig)
     );
-    // The store keeps what was said, for what reads answers.
+    // The log that the person is shown is masked like the chat.
     let history = rig.ok("history.list", json!({"bot": "a"})).to_string();
-    assert!(history.contains(&token()));
+    assert!(
+        !history.contains(&token()) && !history.contains(plain),
+        "{history}"
+    );
+    assert!(
+        history.contains("Use [hidden: github_token] for the release")
+            && history.contains("The wifi is [secret] today"),
+        "{history}"
+    );
+    // A bot that asks gets what was said: it answers from it. And the store
+    // keeps it, for what reads there.
+    let own = rig
+        .ok("history.list", json!({"bot": "a", "caller": a}))
+        .to_string();
+    assert!(own.contains(&token()) && own.contains(plain), "{own}");
+    assert!(on_disk(&rig, &token()).is_some());
+    // The same for what was said in a room.
+    rig.ok(
+        "room.send",
+        json!({"room": "team", "text": format!("@a {text}"), "keep_secret": true}),
+    );
+    let room = rig.ok("room.history", json!({"room": "team"}));
+    assert_eq!(
+        room["messages"][0]["text"],
+        "@a Use [hidden: github_token] for the release"
+    );
+    let own = rig.ok("room.history", json!({"room": "team", "caller": a}));
+    assert_eq!(own["messages"][0]["text"], format!("@a {text}"));
 }
 
 #[test]

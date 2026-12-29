@@ -5,6 +5,7 @@
 //!
 //! 1. The vault is never read by a bot. No rule changes that.
 //! 2. The person's rules that say `deny` or `ask` (`<home>/.shared/review-rules.json`).
+//!    Only after them, Nightherd's own tools that need no question are let through.
 //! 3. What always waits for the person: Nightherd's own files and commands,
 //!    places where keys are kept, and deleting, sending, publishing, buying
 //!    and sharing. No rule allows these.
@@ -385,26 +386,13 @@ pub fn decide(asked: &Asked, rules: &io::Result<Vec<Rule>>) -> Verdict {
         let reason = "It would read Nightherd's vault. Bots never read the secrets kept there.";
         return Verdict::new(Outcome::Deny, By::Fixed, reason);
     }
-    // The daemon's tools that need no question anywhere, however they are called.
-    if let Kind::Own(name) = &read.kind
-        && (name == "list" || replies::unasked(asked.coding).any(|harmless| harmless == name))
-    {
-        let reason = "One of Nightherd's own tools that needs no question.";
-        return Verdict::new(Outcome::Allow, By::Fixed, reason);
-    }
-    // 2. The person's rules that hold back.
-    let rules = match rules {
-        Ok(rules) => rules,
-        Err(e) => {
-            let reason =
-                format!("Your review rules cannot be read, so everything waits for you: {e}");
-            return Verdict::new(Outcome::Ask, By::Rule, reason);
-        }
-    };
-    let matching = |action: RuleAction| {
+    // 2. The person's rules that hold back. They come before everything that
+    // lets something through, also before Nightherd's own harmless tools.
+    let matching = |rules: &[Rule], action: RuleAction| {
         rules
             .iter()
             .find(|rule| rule.action == action && read.fits(rule))
+            .cloned()
     };
     let by_rule = |outcome: Outcome, rule: &Rule, word: &str| {
         let note = rule.note.as_ref().map(|note| format!(" ({note})"));
@@ -418,12 +406,30 @@ pub fn decide(asked: &Asked, rules: &io::Result<Vec<Rule>>) -> Verdict {
             ..Verdict::new(outcome, By::Rule, reason)
         }
     };
-    if let Some(rule) = matching(RuleAction::Deny) {
-        return by_rule(Outcome::Deny, rule, "refuse");
+    if let Ok(rules) = rules {
+        if let Some(rule) = matching(rules, RuleAction::Deny) {
+            return by_rule(Outcome::Deny, &rule, "refuse");
+        }
+        if let Some(rule) = matching(rules, RuleAction::Ask) {
+            return by_rule(Outcome::Ask, &rule, "ask about");
+        }
     }
-    if let Some(rule) = matching(RuleAction::Ask) {
-        return by_rule(Outcome::Ask, rule, "ask about");
+    // The daemon's tools that need no question anywhere, however they are
+    // called. Also while the rules cannot be read: a bot still answers then.
+    if let Kind::Own(name) = &read.kind
+        && (name == "list" || replies::unasked(asked.coding).any(|harmless| harmless == name))
+    {
+        let reason = "One of Nightherd's own tools that needs no question.";
+        return Verdict::new(Outcome::Allow, By::Fixed, reason);
     }
+    let rules = match rules {
+        Ok(rules) => rules,
+        Err(e) => {
+            let reason =
+                format!("Your review rules cannot be read, so everything waits for you: {e}");
+            return Verdict::new(Outcome::Ask, By::Rule, reason);
+        }
+    };
     // 3. What no rule allows.
     if let Some(reason) = read.guarded() {
         return Verdict::new(Outcome::Ask, By::Fixed, reason);
@@ -432,8 +438,8 @@ pub fn decide(asked: &Asked, rules: &io::Result<Vec<Rule>>) -> Verdict {
         return Verdict::new(Outcome::Ask, By::Fixed, risk.reason());
     }
     // 4. The person's rules that let through. Not what somebody outside began.
-    if let Some(rule) = matching(RuleAction::Allow).filter(|_| !asked.outside) {
-        return by_rule(Outcome::Allow, rule, "allow");
+    if let Some(rule) = matching(rules, RuleAction::Allow).filter(|_| !asked.outside) {
+        return by_rule(Outcome::Allow, &rule, "allow");
     }
     // 5. Asked about everything.
     if asked.outside {
@@ -1797,7 +1803,10 @@ impl Reviewer for ClaudeReviewer {
         match crate::process::run_fed(&mut command, input.as_bytes(), self.wait) {
             Ok(output) if output.success => answer(&output.stdout)
                 .unwrap_or_else(|| failed("its answer could not be read".into())),
-            Ok(output) => failed(format!("{} ended with {:?}", self.program, output.code)),
+            Ok(output) => failed(match output.code {
+                Some(code) => format!("{} ended with an error ({code})", self.program),
+                None => format!("{} was stopped", self.program),
+            }),
             Err(e) if e.kind() == io::ErrorKind::TimedOut => failed("it took too long".into()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 failed(format!("{} is not installed", self.program))
@@ -2384,6 +2393,24 @@ mod tests {
             ..asked.clone()
         };
         assert_eq!(decide(&own, &Ok(Vec::new())).outcome, Outcome::Allow);
+        // Unless the person's rule holds them back: deny and ask come first.
+        for (action, outcome) in [
+            (RuleAction::Deny, Outcome::Deny),
+            (RuleAction::Ask, Outcome::Ask),
+        ] {
+            let held = rule(action, Some("mcp__herdr__read_*"), None, None);
+            let said = decide(&own, &Ok(vec![held]));
+            assert_eq!((said.outcome, said.by), (outcome, By::Rule));
+            assert_eq!(said.rule.as_deref(), Some("r-1"));
+        }
+        // A rule about something else, or one that lets through, changes nothing.
+        let other = rule(RuleAction::Deny, Some("command"), None, None);
+        assert_eq!(decide(&own, &Ok(vec![other])).outcome, Outcome::Allow);
+        // While the rules cannot be read a bot can still use them, and all else waits.
+        let broken = || Err(io::Error::other("not JSON"));
+        assert_eq!(decide(&own, &broken()).outcome, Outcome::Allow);
+        let said = decide(&asked, &broken());
+        assert_eq!((said.outcome, said.by), (Outcome::Ask, By::Rule));
         let job = Asked {
             tool: "mcp__herdr__start_coding",
             args: &none,

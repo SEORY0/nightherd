@@ -2104,6 +2104,8 @@ that a draft waits (`routine.notices`, `kind: "draft"`).
 | `audit [--bot <id>] [--limit <n>]` | `audit.list` | `bot`, `limit` (100, at most 5000) | `records`, the latest first |
 | `vault list` | `vault.list` | | `names`, `backend` |
 | `vault set <name>` (the value on standard input) | `vault.note` | `name` | `name`, `backend` |
+| `vault handoff [--cancel <id>]` | | | `id`, `path`; or `cancelled` |
+| `vault set <name> --handoff <id> [--from-message]` | `vault.note` | `name` | `name`, `backend`; with `--from-message` also `rest` |
 | `vault delete <name>` | `vault.delete` | `name` | `deleted` |
 | | `draft.create` | `bot`, `kind`, `target`, `title`, `body`, `client_id`, `caller` | `draft`, `duplicate` |
 | `draft list [--bot <id>] [--kind <kind>] [--all] [--limit <n>]` | `draft.list` | `bot`, `kind`, `all`, `limit` | `drafts` |
@@ -2117,16 +2119,26 @@ that a draft waits (`routine.notices`, `kind: "draft"`).
 All but `draft.create`, `draft.list` and `draft.show` are the person's alone. `vault.note` only records that the person stored a secret
 that is in the vault; without one of that name it answers `not_found`.
 
+**Handing a value over without standard input.** A window's mods run commands without a standard input, and a value must never be
+a word of a command. So `vault handoff` makes an empty file that only your account can read (0600, in the 0700 folder
+`.state/vault/handoff`, its name 32 random hex digits) and prints its `id` and `path`; the window writes the value into it; and
+`vault set <name> --handoff <id>` moves the value into the vault and removes the file, whether or not storing worked. The file
+must still be private and at most 256 KiB; line ends at its end are dropped. `--from-message` takes a whole message that was
+refused with `secret_found`: the first secret in it goes into the vault, and `rest` is the message with `[in the vault: <name>]` in
+its place (`no_secret` if nothing in it can be taken out as one value, as with a private key). `vault handoff --cancel <id>`
+removes a file that was not used. Files older than ten minutes are removed when one is made, when the daemon starts and with
+`vault.list`. All of it is the person's alone, as `vault set` is.
+
 ### Limits
 
-- Balanced autonomy and the review of what a bot is about to do are in the second half, below. A window for the vault, the record,
-  drafts and the rules is not there yet.
+- Balanced autonomy and the review of what a bot is about to do are in the second half, below; the window for all of it after that.
 - Only the file vault was run, on Linux. The backends for the Secret Service, macOS and Windows are compiled and not tried.
 - claude 2.1 takes the settings as they are written: with them its `Read` of a file in the vault and its `Write` under `.shared` end with
   "denied by your permission settings" (tried in a session). `sandbox.filesystem.denyRead` is accepted with them; that claude's sandbox,
   once the person turns it on, then keeps commands from the vault was not tried.
 - Masking is by the rules of Phase 6 and by the values in the vault. A secret that looks like neither is shown as it is.
-- `history.list` and a bot's transcript keep what was said, unmasked: bots answer from them. Only timelines and events are masked.
+- The store and a bot's transcript keep what was said, unmasked: bots answer from them. Timelines and events are masked, and so
+  is what `history.list` and `room.history` answer to the person; a bot that asks for its own history gets it as it was said.
 - A bot in a terminal is started by herdr-core, with herdr-core's environment and not the daemon's.
 - Drafts of other kinds than `channel` are delivered by nobody yet.
 - The audit record is a file of yours: a program that runs as you can change it.
@@ -2163,9 +2175,10 @@ taken back waits for the person at a card.
 
 In this order; the first that fits decides.
 
-1. **Never.** Reading the vault (`.state/vault`, `.state/secrets`), with a file tool or in a command, is refused. The daemon's own
-   tools that need no question anywhere (Phase 4) are allowed.
-2. **The person's rules that hold back**: a `deny` rule refuses, then an `ask` rule asks. If the rules cannot be read, everything asks.
+1. **Never.** Reading the vault (`.state/vault`, `.state/secrets`), with a file tool or in a command, is refused.
+2. **The person's rules that hold back**: a `deny` rule refuses, then an `ask` rule asks. After them, the daemon's own tools that
+   need no question anywhere (Phase 4) are allowed, so a rule of the person's can hold one of those back too. If the rules cannot
+   be read, those tools are still allowed and everything else asks.
 3. **What no rule allows**, each time at a card:
    - Nightherd's own: its files in the bots' home other than the bot's folder (and `bot.json`, `SOUL.md`, `MEMORY.md`, `skills`
      there, which have their own ways to change), commands that run `nightherd-botd`, and the usual places of keys (`.ssh`,
@@ -2255,6 +2268,38 @@ Adding and removing a rule is in the audit record as kind `permission` (`created
 - `edits` and `auto` bots still cannot read channels.
 - `draft.list` is the oldest first, as documented; it was the newest first before.
 
+## Phase 18: safety, the window
+
+The `bots` mod shows all of the above (`defaults/mods/bots/safety.js`, and the cards in `chat.js` and `home.js`).
+
+- **How far a bot goes.** The pill and the form of a new bot offer Balanced, Ask first, Edits and Auto. A new bot is made without
+  `--autonomy` unless the person chose something else than the daemon's own default. Set up says who looks at what the bot does,
+  from `reviewed_by`; for a balanced bot in a terminal, that its program's own commands are not reviewed.
+- **Approval cards** show the exact action (the command, or what the tool was given) and why it waits, from `review`. "Always…"
+  adds a rule for this bot from the card: always allow (which also allows this request) where the reviewer or the bot's autonomy
+  asked, always ask where the reviewer asked. It is not offered where `by` is `fixed`, `rule`, `outside` or `retry`: no rule
+  allows deleting, sending, publishing, buying, sharing or Nightherd's own files, and none counts in a turn that began outside.
+  A rule is made from a command of one line as it is, or from a tool and the folder of its file; never from what was cut.
+- **Drafts** are cards with Send, Edit and Discard: in the chat where the bot made one (the timeline's `draft` entry), over the
+  place to write for those of `draft.list` that are not in the chat's lines, and under Needs you on the first page. A channel's
+  post that waits is in `draft.list` under the id of its outbox item, so it is one card and not two. What nothing can send yet
+  (`no_backend`) turns into Copy and Mark as sent; one that may have gone out is sent with `--again` only by its own button.
+- **A message with a secret in it** (`secret_found`) comes back to the place to write with a card: keep the secret in the vault
+  (through a handoff, `--from-message`; the message then names it), send it as it is (`--keep-secret`), or change it.
+- **Safety**, beside Overview, Automations and Channels: the review's rules (add, remove), the vault (names only, where it keeps
+  them, and that a program that runs as you can read what you can; add through a handoff from a masked field that is emptied
+  afterwards; delete), and the latest of the audit record.
+
+With a daemon from before (`draft list` fails), Balanced is not offered, a new bot is made as before, the outbox's own cards are
+shown, and Safety says that the daemon is older.
+
+### Limits
+
+- Editing a draft in the window changes its text only; `draft edit` on the command line also changes the title and to whom.
+- Whether "always allow" is offered is read from `review.by`, not asked of the daemon: a rule that is added and still cannot
+  allow (a request that step 3 holds back for another reason) leaves the card as it is.
+- The value of a secret is in the window's memory while it is typed, and for a moment in the handoff file.
+
 ## Roadmap
 
 | Phase | Goal |
@@ -2277,7 +2322,7 @@ Adding and removing a rule is in the audit record as kind `permission` (`created
 | **15** | Questions with answers to pick from: a card in the chat instead of a dialog in a terminal, and the answer as a message. |
 | **16** | Harnesses: one way to run Claude Code, Codex and ACP agents without a terminal. Bots on a harness that was tried for real run in a session of the daemon's, with approvals that wait for the person; the others stay in terminals unless asked. |
 | **17** | Chat as it happens, the daemon's half: a timeline for each conversation and events that follow it, with texts while they are written, tools, approvals, how a message went into work, how each turn ended, and what the person has seen. |
-| **18** | Safety, in the daemon: a record of what was decided, a vault for secrets that no bot is started with, secrets masked in chats, drafts that only the person sends, and balanced autonomy with a safety review and the person's rules for it. |
+| **18** | Safety, in the daemon: a record of what was decided, a vault for secrets that no bot is started with, secrets masked in chats, drafts that only the person sends, and balanced autonomy with a safety review and the person's rules for it. In the window: cards for approvals with the reason and for drafts, and a Safety page with the rules, the vault and the record. |
 
 `nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.

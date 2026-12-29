@@ -5,6 +5,7 @@
 import { logo, mainBot, setMain, worker } from "./coding.js";
 import { WIDE, ago, avatar, card, desk, dropdown, entry, flip, folderName, label, link, lit, pill, plate, round, tilde, unbreak, until } from "./look.js";
 import { oneLine, outcome } from "./routines.js";
+import { draftCard, draftOf } from "./safety.js";
 import { subjectName } from "./memory.js";
 import { taskColor, TASK_WORDS } from "./subagents.js";
 import { structured } from "./transcript.js";
@@ -184,6 +185,7 @@ export class HomePage {
       change: [`${name} wants to change ${subjectName(one.title ?? "")}`, one.text],
       routine: [`${name} suggests a routine: ${one.title}`, `${one.when} · ${one.text}`],
       outgoing: [one.state === "waiting" ? `${name} wants to post in ${one.title}` : `A post of ${name} did not reach ${one.title}`, one.text],
+      draft: [`${name} prepared ${one.title || `a ${one.draft_kind ?? "draft"}`}${one.target ? ` for ${one.target}` : ""}`, one.text],
       choice: [`${name} asks`, one.text],
       approval: [`${name} wants to use ${one.title || "a tool"}`, one.text],
       task: [job?.coding ? `${worker(host, job)} needs you for ${name}` : `A subagent of ${name} needs you`, one.title],
@@ -199,6 +201,7 @@ export class HomePage {
       change: () => [button("look", "Look", (_e, cx) => host.see(one.bot, "memory", cx)), button("yes", "Allow", tell(["change", "approve", one.bot, id]), true)],
       routine: () => [button("look", "Look", (_e, cx) => host.go({ kind: "page", id: "automations" }, cx)), button("yes", "Turn on", tell(["routine", "approve", id]), true)],
       outgoing: () => [button("look", "Look", (_e, cx) => host.go({ kind: "bot", id: one.bot }, cx))],
+      draft: () => [button("look", "Look", (_e, cx) => host.go({ kind: "bot", id: one.bot }, cx), true)],
       choice: () => [button("answer", "Answer", (_e, cx) => host.go({ kind: "bot", id: one.bot, asked: id }, cx), true)],
       task: () => [button("open", "Open", () => host.openTerminal(one.terminal ?? host.taskTerminal(id)?.address), true)],
       approval: () => decides,
@@ -256,9 +259,22 @@ export class HomePage {
         .child(host.button(t, "bots-main-new", host.bots.length ? "A new one" : "Create it", make, { primary: !host.bots.length })))];
   }
 
+  /**
+   * What waits to go out, as the card it is in a chat: a bot's draft, or a post in a channel's outbox. All of it comes from the
+   * daemon's list of drafts; of one that is not there yet, what the overview says. Null with a daemon from before, which lists neither.
+   */
+  draft(one) {
+    const { host } = this;
+    if (!host.prepared || !["draft", "outgoing"].includes(one.kind)) return null;
+    const listed = host.prepared.find((draft) => draft.id === one.id);
+    return listed ? draftOf(listed) : one.kind === "draft" ? draftOf({ ...one, partial: true }) : null;
+  }
+
   view(t) {
     const { div, h_flex, v_flex } = this.ui, { host } = this;
     const { bot, agent } = this.who(), text = this.job.value().trim(), waiting = host.needs();
+    // Drafts are cards with all that would go out, below the lines of what else waits.
+    const cards = waiting.map((one) => this.draft(one)).filter(Boolean), lines = waiting.filter((one) => !this.draft(one));
     const going = this.going(t), past = this.done?.activity ?? [], calm = !past.length && !waiting.length;
     const next = host.routines.filter((one) => one.state !== "paused" && one.state !== "proposed" && one.next_at).sort((a, b) => a.next_at.localeCompare(b.next_at)).slice(0, 3);
     const strip = host.strip(t, "bots-home-trouble"), wrong = ["missing", "outdated", "error"].includes(host.daemon.state);
@@ -272,7 +288,8 @@ export class HomePage {
         .when(Boolean(this.said), (el) => el.child(quiet(this.said?.text ?? ""))))
       .children(strip ? [strip.w_full().max_w(WIDE)] : [])
       .children(this.main(t))
-      .children(waiting.length ? [this.section(t, "Needs you", waiting.length, list(waiting.map((one) => this.need(t, one))))] : [])
+      .children(waiting.length ? [this.section(t, "Needs you", waiting.length, ...(lines.length ? [list(lines.map((one) => this.need(t, one)))] : []),
+        ...cards.map((draft) => draftCard(host, this.ui, t, draft, { where: "home" })))] : [])
       .children(going.length ? [this.section(t, "Under way", going.length, list(going))] : [])
       .children(next.length ? [this.section(t, "Next", 0, list(next.map((one) => entry(this.ui, t, `bots-next-${one.id}`, {
         mark: this.face(t, one.bot), title: one.name, end: [this.aside(t, until(one.next_at))], onClick: (_e, cx) => host.go({ kind: "page", id: "automations", open: one.id }, cx),

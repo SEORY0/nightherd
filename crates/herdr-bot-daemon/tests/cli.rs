@@ -1095,6 +1095,77 @@ fn the_vault_the_record_and_drafts_from_the_command_line() {
 }
 
 #[test]
+fn a_window_hands_a_secret_to_the_vault_through_a_private_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    assert!(text(home, &["--help"]).contains("vault handoff"));
+    text(home, &["bot", "create", "ada"]);
+    // Put together here, so that no scanner takes this file for a leak.
+    let token = format!("ghp_{}", "c3".repeat(18));
+
+    // An empty file that is the person's alone, in the vault's own folder.
+    let handed = json(home, &["vault", "handoff"]);
+    let (id, path) = (handed["id"].as_str().unwrap().to_owned(), std::path::PathBuf::from(handed["path"].as_str().unwrap()));
+    assert!(path.starts_with(home.join(".state/vault/handoff")) && path.ends_with(&id), "{handed}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+    // The value goes into the file, and the command names only the secret and the handoff.
+    std::fs::write(&path, &token).unwrap();
+    let stored = json(home, &["vault", "set", "github.token", "--handoff", &id]);
+    assert_eq!((&stored["ok"], &stored["name"], &stored["backend"]), (&json!(true), &json!("github.token"), &json!("file")), "{stored}");
+    assert!(!stored.to_string().contains(&token) && !path.exists());
+    assert_eq!(json(home, &["vault", "list"])["names"], json!(["github.token"]));
+    // It is taken once.
+    assert_eq!(json(home, &["vault", "set", "github.token", "--handoff", &id])["code"], "not_found");
+    assert_eq!(json(home, &["vault", "set", "x", "--handoff", "../key"])["code"], "invalid");
+    // One with nothing in it stores nothing, and is gone.
+    let empty = json(home, &["vault", "handoff"]);
+    assert_eq!(json(home, &["vault", "set", "other", "--handoff", empty["id"].as_str().unwrap()])["code"], "invalid");
+    assert!(!std::path::Path::new(empty["path"].as_str().unwrap()).exists());
+    assert_eq!(json(home, &["vault", "list"])["names"], json!(["github.token"]));
+    // One that is not needed after all is removed with what was written.
+    let dropped = json(home, &["vault", "handoff"]);
+    std::fs::write(dropped["path"].as_str().unwrap(), "typed").unwrap();
+    assert_eq!(json(home, &["vault", "handoff", "--cancel", dropped["id"].as_str().unwrap()])["cancelled"], true);
+    assert!(!std::path::Path::new(dropped["path"].as_str().unwrap()).exists());
+    assert_eq!(json(home, &["vault", "handoff", "--cancel", dropped["id"].as_str().unwrap()])["cancelled"], false);
+
+    // A message that was held back: its secret goes into the vault, and the rest comes back to be sent.
+    let message = json(home, &["vault", "handoff"]);
+    std::fs::write(message["path"].as_str().unwrap(), format!("deploy with {token} today")).unwrap();
+    let lifted = json(home, &["vault", "set", "deploy.token", "--handoff", message["id"].as_str().unwrap(), "--from-message"]);
+    assert_eq!(lifted["rest"], "deploy with [in the vault: deploy.token] today", "{lifted}");
+    assert!(!lifted.to_string().contains(&token));
+    assert_eq!(json(home, &["send", "ada", lifted["rest"].as_str().unwrap()])["ok"], true);
+    let plain = json(home, &["vault", "handoff"]);
+    std::fs::write(plain["path"].as_str().unwrap(), "nothing to hide").unwrap();
+    assert_eq!(json(home, &["vault", "set", "none", "--handoff", plain["id"].as_str().unwrap(), "--from-message"])["code"], "no_secret");
+    assert_eq!(run(home, &["vault", "set", "none", "--from-message"]).status.code(), Some(2));
+    assert_eq!(json(home, &["vault", "list"])["names"], json!(["deploy.token", "github.token"]));
+
+    // The record has the names, and a bot gets no handoff.
+    let record = text(home, &["audit"]);
+    assert!(record.contains("secret\tset\tgithub.token") && record.contains("secret\tset\tdeploy.token") && !record.contains(&token), "{record}");
+    let as_bot = |args: &[&str]| {
+        let output = bin(home).env("HERDR_BOT_SESSION", "s-0123456789a-0123456789abcdef").arg("--json").args(args).output().unwrap();
+        serde_json::from_slice::<Value>(&output.stdout).unwrap_or_else(|e| panic!("{args:?}: {e}: {output:?}"))
+    };
+    let waiting = json(home, &["vault", "handoff"]);
+    std::fs::write(waiting["path"].as_str().unwrap(), "the person's").unwrap();
+    for args in [&["vault", "handoff"][..], &["vault", "set", "mine", "--handoff", waiting["id"].as_str().unwrap()], &["vault", "handoff", "--cancel", waiting["id"].as_str().unwrap()]] {
+        assert_eq!(as_bot(args)["ok"], false, "{args:?}");
+    }
+    assert_eq!(std::fs::read(waiting["path"].as_str().unwrap()).unwrap(), b"the person's");
+    let files = std::fs::read_dir(home.join(".state/vault/handoff")).unwrap().count();
+    assert_eq!(files, 1);
+}
+
+#[test]
 fn the_rules_of_the_safety_review_from_the_command_line() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();

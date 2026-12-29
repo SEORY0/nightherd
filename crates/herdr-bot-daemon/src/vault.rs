@@ -44,6 +44,9 @@ use crate::paths::BotHome;
 use crate::random;
 use crate::store::create_private_dir;
 
+mod handoff;
+pub use handoff::{HANDOFF_AGE, MAX_HANDOFF_BYTES};
+
 /// Says which backend to use, for this process.
 pub const BACKEND_VARIABLE: &str = "NIGHTHERD_VAULT_BACKEND";
 /// A secret is a token or a password, not a file.
