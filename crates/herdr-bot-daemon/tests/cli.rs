@@ -206,7 +206,9 @@ fn memory_and_skills_from_the_command_line() {
     assert_eq!(json(home, &["bot", "show", "ada"])["bot"]["reflect_every"], 5);
     // Without a persona, memory or skills there is still how any bot works, and its tools.
     let bare = text(home, &["bot", "context", "ada"]);
-    assert!(bare.starts_with("# How you work") && bare.contains("# Tools in Nightherd") && !bare.contains("# Who you are"), "{bare}");
+    // And who it is, even if only by its name.
+    assert!(bare.starts_with("# How you work") && bare.contains("# Tools in Nightherd"), "{bare}");
+    assert!(bare.contains("\n\n# Who you are\n\nYou are ada.\n\nYour character shapes") && !bare.contains("# Skills"), "{bare}");
     text(home, &["soul", "write", "ada", "You are Ada."]);
     text(home, &["memory", "propose", "ada", "--add", "--summary", "--summary=why"]);
     assert_eq!(json(home, &["memory", "show", "ada"])["text"], "- --summary\n");
@@ -851,10 +853,10 @@ esac
     let got = std::fs::read_to_string(tmp.path().join("got")).unwrap();
     // Not typed: it is in a file, and the terminal is told to read that.
     let told = tmp.path().join(".state").join("context").join("ada.md");
-    let intro = format!("[herdr] Who you are, what you remember and which skills you have:\n\nRead the file {} before you go on.", told.display());
+    let intro = format!("[nightherd] Who you are, what you remember and which skills you have:\n\nRead the file {} before you go on.", told.display());
     assert!(got.starts_with(&intro), "{got}");
     assert!(std::fs::read_to_string(&told).unwrap().starts_with("# How you work\n"));
-    assert!(got.ends_with("\n\n[herdr] The message:\n\ndo it\n"), "{got}");
+    assert!(got.ends_with("\n\n[nightherd] The message:\n\ndo it\n"), "{got}");
 }
 
 #[cfg(unix)]

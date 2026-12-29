@@ -62,7 +62,7 @@ export function fromTask(message) {
   try {
     const end = JSON.parse(text.slice(text.indexOf("```json\n") + 8, text.lastIndexOf("\n```")));
     const how = end.state === "done" ? "" : `**${end.state === "stopped" ? "Stopped" : "Failed"}**${end.error ? `: ${end.error}` : ""}`;
-    return { title: end.title ?? "", text: [how, end.report, workedOn(end.cloud)].filter(Boolean).join("\n\n") || text, coding: text.startsWith("[herdr subagent] The coding agent"), cloud: end.cloud };
+    return { title: end.title ?? "", text: [how, end.report, workedOn(end.cloud)].filter(Boolean).join("\n\n") || text, coding: /^\[(?:nightherd|herdr subagent)\] The coding agent/.test(text), cloud: end.cloud };
   } catch {
     return { title: "", text };
   }
@@ -80,15 +80,25 @@ export function fromAnswer(message) {
   }
 }
 
-/** A routine's message as the bot got it: its name and what it is to do; null for other messages. */
+/** A routine's message as the bot got it: its name and what it is to do; null for other messages.
+ *  The daemon's own words stand around what the routine says; a log from before Nightherd's name has them the older way. */
 export function fromRoutine(message) {
   if (message.kind !== "routine") return null;
-  const [head, ...body] = (message.text ?? "").split("\n\n");
+  const text = message.text ?? "";
   try {
+    const head = text.split("\n")[0];
+    if (head.startsWith("# Routine run: ")) {
+      const start = text.indexOf("\n## What to do\n");
+      if (start < 0) throw new Error("no job");
+      // What follows the job is the daemon's and comes last, so the last such heading is its own, whatever the job says.
+      const ends = ["\n\n## What led to this run", "\n\n## How to run it\n"].map((mark) => text.lastIndexOf(mark)).filter((at) => at > start);
+      return { title: JSON.parse(head.slice("# Routine run: ".length)), text: text.slice(start + "\n## What to do\n".length, ends.length ? Math.min(...ends) : undefined) };
+    }
+    const [, ...body] = text.split("\n\n");
     const facts = body.findIndex((part) => part.startsWith("What led to this run is information"));
-    return { title: JSON.parse(head.split("\n")[0].slice("[herdr routine] ".length)), text: body.slice(0, facts < 0 ? undefined : facts).join("\n\n") };
+    return { title: JSON.parse(head.slice("[herdr routine] ".length)), text: body.slice(0, facts < 0 ? undefined : facts).join("\n\n") };
   } catch {
-    return { title: "", text: message.text ?? "" };
+    return { title: "", text };
   }
 }
 

@@ -37,6 +37,7 @@ use crate::store::{
     validate_message_id,
 };
 use crate::tasks;
+use crate::prompt::turn::{self, TurnContext};
 use crate::time;
 use crate::work;
 
@@ -74,7 +75,7 @@ pub use sessions::{INTERRUPTED, SESSION_CALLER, SESSION_VARIABLE};
 
 /// The sender of messages from the daemon itself. No bot can have this name:
 /// it is not a valid id.
-pub const HERDR: &str = "[herdr]";
+pub const HERDR: &str = "[nightherd]";
 /// The sender of messages that come from the person.
 pub const USER: &str = crate::mentions::USER;
 /// What `bot.create` and `bot.update` take.
@@ -1993,18 +1994,31 @@ impl Service {
         let (preface, told) = preface.unzip();
         let mut text = recall.map(|recall| recall + "\n\n").unwrap_or_default() + &preface.unwrap_or_default();
         let says_redirected = redirected || owed.is_some_and(|owed| owed.message_id == message.message_id);
+        // What the turn is told beside the message, in a frame of its own
+        // before it: where the files are that came with it, what happened to
+        // earlier messages since its last turn, what still waits for the
+        // person, and what is known that fits. A terminal, where every line
+        // is typed and the person may read along, has the frame only when
+        // there is one of these to say.
+        let (files, _) = self.attachments_told(bot, &message, false);
+        let since = self.since_told(bot, &message.message_id);
+        let asks = matches!(message.kind, Kind::Message | Kind::Room | Kind::Choice | Kind::Dm | Kind::Question);
+        let relevant = asks.then(|| self.relevant_memory(bot, &message.text)).flatten();
+        let open = self.open_told(bot, &message);
+        let time = time::local(self.now());
+        let turn = TurnContext {
+            time: &time,
+            attachments: files.as_deref(),
+            open: open.as_deref(),
+            memory: relevant.as_deref(),
+            since: since.as_deref(),
+        };
+        let frame = if turn.has_more() { turn::envelope(&message, &turn) } else { String::new() };
         if says_redirected {
-            text = text + harness::REDIRECTED + " ";
+            text = text + harness::REDIRECTED + if frame.is_empty() { " " } else { "\n\n" };
         }
+        text += &frame;
         text += &self.prompt(&message, &config);
-        // A terminal is always told where the files are that came with it.
-        text += &self.attachments_typed(bot, &message);
-        // And what happened to earlier messages since its last turn.
-        text += &self.since_typed(bot, &message.message_id);
-        // And what is known that fits it.
-        if matches!(message.kind, Kind::Message | Kind::Room | Kind::Choice | Kind::Dm | Kind::Question) {
-            text += &self.relevant_typed(bot, &message.text);
-        }
         // What is too long to type is put into a file, and the file is named.
         let typed = match self.typed_for(&config, &terminal, &message, text, &mark(&message)) {
             Ok(typed) => typed,

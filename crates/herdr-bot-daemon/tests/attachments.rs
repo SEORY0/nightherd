@@ -294,13 +294,14 @@ fn a_bot_in_a_terminal_is_told_where_the_files_are() {
     let read = rig.deliver("a", &address);
     let image = given(&rig, "a", &attachments[0], "shot.png");
     let notes = given(&rig, "a", &attachments[1], "notes.txt");
+    // In a frame of its own, before the message and not in it.
     let told = format!(
-        "[nightherd] Attachments: shot.png (image/png, {} B) at {}; notes.txt (text/plain, 6 B) at {}",
+        "\nFrom: the person\nAttachments: shot.png (image/png, {} B) at {}; notes.txt (text/plain, 6 B) at {}\n[nightherd] End of context\n\n",
         PNG.len(),
         image.display(),
         notes.display()
     );
-    assert!(read.contains(&told), "{read}");
+    assert!(read.starts_with("[nightherd] Context for this turn\nTime: ") && read.ends_with(&told), "{read}");
     // A terminal is never shown an image: it opens the file.
     assert!(!read.contains("shown to you"), "{read}");
     assert_eq!(fs::read(&image).unwrap(), PNG);
@@ -330,7 +331,7 @@ fn a_bot_in_a_terminal_is_told_where_the_files_are() {
     let read = rig.deliver("a", &address);
     let renamed = given(&rig, "a", &attachments[1], "read me.txt");
     assert!(
-        read.contains("Look at these\n[nightherd] Attachments: shot.png"),
+        read.contains("\nAttachments: shot.png (image/png, ") && read.ends_with("\n[nightherd] End of context\n\nLook at these"),
         "{read}"
     );
     assert!(
@@ -402,7 +403,7 @@ fn a_room_passes_the_persons_files_on() {
     let image = given(&rig, "a", &attachments[0], "shot.png");
     assert!(
         read.contains(&format!(
-            "[nightherd] Attachments: shot.png (image/png, {} B) at {}",
+            "\nFrom: the person, in the room\nAttachments: shot.png (image/png, {} B) at {}\n[nightherd] End of context\n\n# Room chat: \"R\"\n",
             PNG.len(),
             image.display()
         )),

@@ -1434,7 +1434,10 @@ fn marked(kind: Kind) -> bool {
     matches!(kind, Kind::Routine | Kind::Channel | Kind::Question)
 }
 
-const MARK: &str = "[herdr message ";
+const MARK: &str = "[nightherd message ";
+/// What it was before the name changed. A terminal that was typed one, or a
+/// log from then, still has it.
+const OLD_MARK: &str = "[herdr message ";
 
 /// What goes to the end of such a message when it is typed in, so that the
 /// harness can say which message began a turn. Empty for others.
@@ -1444,7 +1447,9 @@ pub fn mark(message: &Message) -> String {
 
 /// The message that a prompt is, by its mark.
 pub fn marked_message(prompt: &str) -> Option<String> {
-    let (id, rest) = prompt.rsplit_once(MARK)?.1.split_once(']')?;
+    // The last of either kind: the daemon's own stands at the end.
+    let at = [MARK, OLD_MARK].into_iter().filter_map(|mark| prompt.rfind(mark).map(|at| at + mark.len())).max()?;
+    let (id, rest) = prompt[at..].split_once(']')?;
     // claude puts a longer paste into a tag of its own: `</pasted_content id="1a2b">` comes last then,
     // and what the person had typed before it stands outside.
     let rest = rest.trim();

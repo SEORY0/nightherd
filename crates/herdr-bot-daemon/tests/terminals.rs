@@ -415,7 +415,7 @@ fn a_message_too_long_to_type_goes_as_a_file() {
     assert!(typed.contains(&file.display().to_string()), "{typed}");
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(
-        text.starts_with("[herdr] Who you are") && text.contains(long.trim_end()),
+        text.starts_with("[nightherd] Who you are") && text.contains(long.trim_end()),
         "{}",
         &text[..200]
     );

@@ -9,6 +9,7 @@ use crate::changes::{BY_USER, Change, ChangeState, Edit, MAX_SOUL_BYTES, Subject
 use crate::config::{BotConfig, MemoryUpdates};
 use crate::context::{self, Context};
 use crate::prompt;
+use crate::prompt::template::{fill, part};
 use crate::core::Terminal;
 use crate::library::{self, Pack};
 use crate::paths::BotHome;
@@ -193,12 +194,12 @@ impl Service {
         } else {
             ""
         };
-        let read = format!("{} skill show {} {name}", self.command(), config.id);
-        let how = format!("[herdr] The person started your skill {name}. Read it first, with {tool}`{read}`. Then do what it says");
-        Some(match rest.trim() {
-            "" => format!("{how}."),
-            rest => format!("{how}, with this from them:\n\n{rest}"),
-        })
+        let read = format!("{tool}`{} skill show {} {name}`", self.command(), config.id);
+        let with = match rest.trim() {
+            "" => ".".to_owned(),
+            rest => format!(", with this from them:\n\n{rest}"),
+        };
+        Some(fill(part("turn", "skill"), &[("name", name), ("read", &read), ("with", &with)]))
     }
 
     pub(super) fn skill_write(&self, params: Params) -> Reply {

@@ -47,6 +47,8 @@ use crate::harness::{
     self, Capabilities, Decision, HarnessAdapter, HarnessError, HarnessEvent, McpServer, Session,
     SessionSpec, SessionStatus, SystemPrompt,
 };
+use crate::prompt::template::part;
+use crate::prompt::turn::{self, TurnContext};
 use crate::registry;
 use crate::replies;
 use crate::review::{self, Opinion, Outcome as Reviewed, Verdict};
@@ -1063,11 +1065,16 @@ impl Service {
         // What is known that fits what somebody wrote. Not for what the daemon itself says.
         let asks = matches!(message.kind, Kind::Message | Kind::Room | Kind::Choice | Kind::Dm | Kind::Question);
         let relevant = asks.then(|| self.relevant_memory(&config.id, &message.text)).flatten();
-        let body = format!(
-            "{}{}",
-            envelope(message, files.as_deref(), relevant.as_deref(), since.as_deref(), self.now()),
-            self.prompt(message, config)
-        );
+        let open = self.open_told(&config.id, message);
+        let time = time::local(self.now());
+        let turn = TurnContext {
+            time: &time,
+            attachments: files.as_deref(),
+            open: open.as_deref(),
+            memory: relevant.as_deref(),
+            since: since.as_deref(),
+        };
+        let body = format!("{}{}", turn::envelope(message, &turn), self.prompt(message, config));
         let context = self
             .context(&mut self.store(), config)
             .map(|context| context.text);
@@ -1078,14 +1085,12 @@ impl Service {
         let (mut before, mut told) = (Vec::new(), Told { images, ..Told::default() });
         if let Some(context) = context.ok().filter(|context| hash(context) != known) {
             let text = if context.is_empty() {
-                "(nothing any more)"
+                part("turn", "nothing")
             } else {
                 context.trim_end()
             };
             told.prompt_hash = Some(hash(&context));
-            before.push(format!(
-                "[nightherd] Your persona, memory or skills changed, or who else is there. This replaces what you were told about it before:\n\n{text}"
-            ));
+            before.push(format!("{}\n\n{text}", part("turn", "changed")));
         }
         if recall {
             told.recalled = true;
@@ -1096,11 +1101,40 @@ impl Service {
         }
         (
             format!(
-                "{}\n\n[nightherd] The message:\n\n{body}",
-                before.join("\n\n")
+                "{}\n\n{}\n\n{body}",
+                before.join("\n\n"),
+                part("turn", "message")
             ),
             told,
         )
+    }
+
+    /// What still waits for the person from this bot, for a turn of the
+    /// person's own: its questions without an answer, and what it drafted
+    /// and they have neither sent nor thrown away.
+    pub(super) fn open_told(&self, bot: &str, message: &Message) -> Option<String> {
+        let store = self.store();
+        // An answer to a question says itself how many more wait.
+        let questions = match message.kind {
+            Kind::Message => store.open(bot).count(),
+            _ => 0,
+        };
+        let drafts = match message.kind {
+            Kind::Message | Kind::Choice => store.drafts.all().filter(|draft| draft.bot.as_deref() == Some(bot) && draft.state.waits()).count(),
+            _ => 0,
+        };
+        let mut parts = Vec::new();
+        match questions {
+            0 => {}
+            1 => parts.push("1 question you asked the person has no answer yet".to_owned()),
+            n => parts.push(format!("{n} questions you asked the person have no answer yet")),
+        }
+        match drafts {
+            0 => {}
+            1 => parts.push("1 draft of yours waits for the person to send it or throw it away".to_owned()),
+            n => parts.push(format!("{n} drafts of yours wait for the person to send them or throw them away")),
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
     }
 
     /// What a session or a terminal that begins without the conversation is
@@ -1937,31 +1971,6 @@ impl Service {
             approval.told = true;
         }
     }
-}
-
-/// What a session is told of a turn beside the message: when it is, and who
-/// writes. In a frame of its own, so that it is not taken for their words.
-fn envelope(message: &Message, files: Option<&str>, relevant: Option<&str>, since: Option<&str>, now: u64) -> String {
-    let from = match message.kind {
-        Kind::Message => "the person".to_owned(),
-        Kind::Dm | Kind::Question => format!("the assistant {}", message.from),
-        Kind::Answer => format!("the assistant {}, answering you", message.from),
-        Kind::Room => "a room with other assistants".into(),
-        Kind::Task => "a background job of yours".into(),
-        Kind::Routine => "a routine of yours".into(),
-        Kind::Channel => "somebody outside, through a messenger".into(),
-        Kind::Choice => "the person, picking an answer".into(),
-        Kind::Reflection | Kind::Reply | Kind::Notice | Kind::Tool => "Nightherd".into(),
-    };
-    let files = files.map(|files| format!("\nAttachments: {files}")).unwrap_or_default();
-    // What happened to earlier messages while the bot was not at a turn (see `since`).
-    let since = since.map(|since| format!("\nSince last turn: {since}")).unwrap_or_default();
-    // Facts of memory that fit the message well (see `search`): background, as all memory is.
-    let relevant = relevant.map(|facts| format!("\nPossibly relevant memory: {facts}")).unwrap_or_default();
-    format!(
-        "[nightherd] Context for this turn\nTime: {}\nFrom: {from}{files}{relevant}{since}\n[nightherd] End of context\n\n",
-        time::local(now)
-    )
 }
 
 /// What a request is for, without the harness's own words about it.

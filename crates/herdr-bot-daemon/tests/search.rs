@@ -858,7 +858,7 @@ fn a_turn_is_given_the_memory_that_fits_its_message() {
     rig.advance(5_000);
     // A good match is put before the bot, with its id and marked as memory.
     let read = rig.say("a", &a, "INC-2026-0412 건을 다시 설명해 줘");
-    assert!(read.contains("\n[nightherd] Possibly relevant memory: [f-1] 결제 오류 INC-2026-0412 는 환불 한도 설정 때문이었다."), "{read}");
+    assert!(read.contains("\nFrom: the person\nPossibly relevant memory: [f-1] 결제 오류 INC-2026-0412 는 환불 한도 설정 때문이었다."), "{read}");
     rig.ok(
         "bot.reply",
         json!({"bot": "a", "text": "환불 한도 때문이었습니다."}),
@@ -1178,7 +1178,7 @@ fn a_mixed_turn_is_the_persons_only_if_all_of_it_is() {
     };
     let began = |bot: &str, read: &str| {
         let id = read
-            .rsplit_once("[herdr message ")
+            .rsplit_once("[nightherd message ")
             .and_then(|(_, id)| id.strip_suffix(']'));
         rig.ok("bot.prompt", json!({"bot": bot, "message_id": id}));
     };

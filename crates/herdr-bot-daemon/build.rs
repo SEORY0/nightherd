@@ -1,5 +1,5 @@
 //! Embeds the skills that come with the app: every folder of `library/` that
-//! has a `pack.json`. Paths are relative to the package, and the files are
+//! has a `pack.json`, and what bots are told: every `prompts/*.md`. Paths are relative to the package, and the files are
 //! included through the compiling crate's `CARGO_MANIFEST_DIR`, because
 //! worktrees may share one target dir (see the app's build script).
 
@@ -31,4 +31,24 @@ fn main() {
     }
     let code = format!("const FILES: &[(&str, &str)] = &[\n{}\n];\n", files.join("\n"));
     std::fs::write(Path::new(&std::env::var("OUT_DIR").unwrap()).join("library.rs"), code).unwrap();
+    prompts();
+}
+
+/// `prompts/<name>.md` as (name, text), in the order of their names.
+fn prompts() {
+    println!("cargo:rerun-if-changed=prompts");
+    let base = Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("prompts");
+    let mut names: Vec<String> = std::fs::read_dir(&base)
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_string_lossy().strip_suffix(".md").map(str::to_owned))
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    names.sort();
+    let files: Vec<_> = names
+        .iter()
+        .map(|name| format!("    ({name:?}, include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/prompts/{name}.md\"))),"))
+        .collect();
+    let code = format!("const PROMPTS: &[(&str, &str)] = &[\n{}\n];\n", files.join("\n"));
+    std::fs::write(Path::new(&std::env::var("OUT_DIR").unwrap()).join("prompts.rs"), code).unwrap();
 }

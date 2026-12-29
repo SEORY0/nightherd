@@ -193,14 +193,6 @@ impl Service {
         (!lines.is_empty()).then(|| lines.join("; "))
     }
 
-    /// The same for a bot in a terminal: a line below the message that is typed.
-    pub(super) fn since_typed(&self, bot: &str, message_id: &str) -> String {
-        match self.since_told(bot, message_id) {
-            Some(told) => format!("\n[nightherd] Since last turn: {told}"),
-            None => String::new(),
-        }
-    }
-
     /// The person changed or deleted what they said: what was derived from
     /// it goes or follows. The summaries that cover it are removed, and the
     /// search reads the conversation anew, so that neither still has what

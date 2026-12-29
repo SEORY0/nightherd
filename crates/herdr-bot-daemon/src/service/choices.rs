@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::routines::plain;
 use super::{Params, Reply, Service, ServiceError};
+use crate::prompt::template::{fill, part};
 use crate::registry;
 use crate::store::{Choice, Message, Offer, Store, preview};
 
@@ -131,14 +132,13 @@ impl Service {
     pub(super) fn answer(&self, message: &Message) -> String {
         let choice = message.choice.clone().unwrap_or_default();
         let question = preview(&choice.question);
+        let question = format!("\"{question}\"");
         let mut text = if choice.picked.is_empty() {
-            format!(
-                "[herdr] The person passed over your question \"{question}\". That is no answer, and allows nothing: go on with what does \
-                 not depend on it, or leave it at that."
-            )
+            fill(part("turn", "passed"), &[("question", &question)])
         } else {
             let picked = choice.picked.iter().filter_map(|n| Some(format!("{}. {}", letter(*n), choice.options.get(*n)?.label)));
-            format!("[herdr] The person answered your question \"{question}\": {}", picked.collect::<Vec<_>>().join("; "))
+            let picked = picked.collect::<Vec<_>>().join("; ");
+            fill(part("turn", "answered"), &[("question", &question), ("picked", &picked)])
         };
         let more = self.store().open(&message.bot).count();
         if more > 0 {

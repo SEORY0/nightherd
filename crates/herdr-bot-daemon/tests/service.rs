@@ -773,7 +773,7 @@ fn room_history_follows_each_delivery() {
     say(&rig, "user", "@a @b go");
     assert_eq!(rig.tick(), "delivered");
     let received = rig.core.received("t1");
-    assert!(received[0].starts_with("[herdr room r] You are @a"), "{received:?}");
+    assert!(received[0].starts_with("# Room chat: \"Design\"\n\nYou are @a, a member of this room"), "{received:?}");
     let answer = say(&rig, "a", "done, @user");
     assert_eq!(targets(&answer["message"]), [""; 0]);
     assert_eq!((&answer["message"]["hop"], &answer["message"]["mentions"]["user"]), (&json!(1), &json!(true)));

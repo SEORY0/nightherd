@@ -1294,8 +1294,10 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   channel (`channel link ... --owner <id,...>`). A bot stops its own work with the tool `stop_all`, never
   another bot's. `bot interrupt <id>` stops only the turn under way, and `room stop <room> <bot> --interrupt`
   the turn that a message of the room began.
-  Every bot is told how to work before anything else. The person can replace that text for all bots with
-  `.shared/prompts/base.md` in the bots' home; `nightherd-botd bot context <id>` shows what a bot is told.
+  Every bot is told how to work before anything else, then the person's standing rules, who it is, what is
+  known, its skills and its tools: about 16 KiB at most, each part cut to its share. The person can replace
+  the first part for all bots with `.shared/prompts/base.md` in the bots' home; `nightherd-botd bot context <id>`
+  shows what a bot is told, and with `--json` how much each part takes.
   Bots share a memory. What one learns about the person, every bot knows: `nightherd-botd know list` shows the
   facts (`--query <words>`, `--category profile|rule|world|project|bot`, `--subject`, `--bot <id>` with that bot's
   own notes, `--scope all`, `--all` with earlier states, `--pending`), `know show <id>` one with how it changed.

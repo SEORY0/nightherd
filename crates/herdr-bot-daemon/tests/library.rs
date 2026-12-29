@@ -150,7 +150,7 @@ fn only_the_person_switches_packs() {
     assert_eq!(rig.ok("bot.update", json!({"id": "a", "packs": []}))["bot"].get("packs"), None);
     // What is left is what every bot is told.
     let left = rig.told("a");
-    assert!(left.starts_with("# How you work") && !left.contains("# Your skills"), "{left}");
+    assert!(left.starts_with("# How you work") && !left.contains("# Skills"), "{left}");
 }
 
 #[test]
@@ -158,10 +158,12 @@ fn a_bot_is_told_which_skills_it_has() {
     let rig = Rig::new();
     let a = rig.bot("a", json!({"packs": ["everyday", "pstack"]}));
     let told = rig.told("a");
-    assert!(told.contains("with the tool read_skill, or with\n") && told.contains("skill show a <name>"), "{told}");
+    assert!(told.contains("\n\n# Skills\n\nEach skill explains how to handle one kind of request."), "{told}");
+    assert!(told.contains("read that skill with the tool read_skill, or in a shell with `") && told.contains(" skill show a <name>`, before you begin"), "{told}");
+    assert!(told.contains("A skill changes how you work, never what you are allowed to do."), "{told}");
     assert!(told.contains("\n- decide: Help the person make a decision"), "{told}");
     // Theirs are only for when somebody asks, so their names are enough.
-    assert!(told.contains("begin with poteto-mode") && told.contains("leads to it: architect, arena,") && !told.contains("- arena:"), "{told}");
+    assert!(told.contains("begin with poteto-mode") && told.contains("points to them: architect, arena,") && !told.contains("- arena:"), "{told}");
     assert!(!told.contains("principle-prove-it-works") && told.contains("begin with principle-"), "{told}");
     let folder = rig.home().state_dir().join("library").join("pstack");
     assert!(told.contains(&folder.display().to_string()) && folder.join("nightherd.md").is_file(), "{told}");
@@ -175,7 +177,7 @@ fn a_bot_is_told_which_skills_it_has() {
     let own = OWN.replace("---\nToss", "disable-model-invocation: true\n---\nToss");
     rig.ok("skill.write", json!({"bot": "a", "name": "decide", "text": own}));
     let told = rig.told("a");
-    assert!(told.contains("leads to it: decide") && !told.contains("The way we decide"), "{told}");
+    assert!(told.contains("points to them: decide") && !told.contains("The way we decide"), "{told}");
     let list = rig.ok("skill.list", json!({"bot": "a"}));
     assert_eq!(list["skills"][0]["on_request"], true);
     assert!(!list["packs"][0].to_string().contains("\"decide\"") && list["packs"][1]["id"] == "pstack", "{list}");
@@ -184,7 +186,7 @@ fn a_bot_is_told_which_skills_it_has() {
     rig.say("a", &a, "Hi");
     rig.ok("bot.update", json!({"id": "a", "packs": ["grok-build"]}));
     let read = rig.say("a", &a, "And now?");
-    assert!(read.starts_with("[herdr] ") && read.contains("- goal: Carry a goal") && !read.contains("poteto"), "{read}");
+    assert!(read.starts_with("[nightherd] ") && read.contains("- goal: Carry a goal") && !read.contains("poteto"), "{read}");
     assert_eq!(rig.say("a", &a, "Go on"), "Go on");
 
     // Another program has none of the tools.
@@ -246,7 +248,7 @@ fn a_message_can_begin_with_the_name_of_a_skill() {
     let rig = Rig::new();
     let a = rig.bot("a", json!({"packs": ["everyday"]}));
     let read = rig.say("a", &a, "/decide tea or\ncoffee?");
-    assert!(read.starts_with("[herdr] The person started your skill decide. Read it first, with the tool read_skill, or with `"), "{read}");
+    assert!(read.starts_with("[nightherd] The person started your skill decide. Read it first, with the tool read_skill, or with `"), "{read}");
     assert!(read.contains(" skill show a decide`.") && read.ends_with("with this from them:\n\ntea or\ncoffee?"), "{read}");
     assert!(rig.say("a", &a, "/decide").ends_with("Then do what it says."));
     let said = rig.ok("history.list", json!({"bot": "a"})).to_string();
@@ -287,7 +289,7 @@ fn coding_agents_get_the_packs_that_the_person_chose_for_them() {
     let read = rig.core.received(&terminal)[0].clone();
     let pstack = format!("in {}: read nightherd.md first. For development work that is not trivial, go on with skills/poteto-mode/SKILL.md", folder.join("pstack").display());
     assert!(read.contains(&pstack) && read.contains("\n  - skills/goal/SKILL.md: Carry a goal"), "{read}");
-    assert!(read.contains("not what you may do without asking") && read.contains("\n\nThe job:\n\nFix the login"), "{read}");
+    assert!(read.contains("not what you may do without asking") && read.contains("\n\n## Job\nFix the login\n\nThe person wants coding work done with these skills."), "{read}");
     assert!(folder.join("pstack/skills/poteto-mode/SKILL.md").is_file() && !read.contains("everyday"));
     // Other jobs are not coding work.
     let (_, terminal) = rig.job(json!({}));

@@ -97,7 +97,8 @@ Bots
                             unknown, and whether its program reported that, the
                             daemon followed it (tracked), or took it from a still
                             screen (inferred)
-  bot context <id>          what it is told of its part, persona, memory and skills
+  bot context <id>          what it is told before anything else: how to work, the
+                            person's rules, who it is, what is known, skills, tools
   bot start <id>            open its session or start its terminal if it has none
       [--restart]           end the running one first
       [--new]               end the running one, and begin a new conversation in
@@ -155,7 +156,7 @@ Messages
                             every message, delivery step and answer, oldest first
   reply <bot> <text>        record what a bot answered (text - reads standard input);
                             claude and codex do it by themselves. --answers <id>:
-                            to the message with [herdr message <id>] at its end
+                            to the message with [nightherd message <id>] at its end
   reply <text>              run by a bot itself: the answer of its present turn.
                             In a session it takes the place of its last words
       [--bot <id>]          for you, in place of that bot

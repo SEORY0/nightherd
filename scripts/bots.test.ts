@@ -834,6 +834,9 @@ test("a subagent's report is in the chat in its own words", async () => {
   const other = await open({ props: { bot: "ada" }, answers: { history: ok({ entries: dm }) } });
   expect(textOf(find(other.draw(), "bots-msg-in-m1"))).toStartWith("@s-1");
   expect((transcript as any).fromTask({ kind: "task", text: "odd" })).toEqual({ title: "", text: "odd" });
+  // The coding agent is told apart by the daemon's words, as they are now and as they were.
+  const ended = (lead: string) => (transcript as any).fromTask({ kind: "task", text: `${lead} you started finished.\n\`\`\`json\n${JSON.stringify({ id: "s-2", title: "Fix", state: "done", report: "Done." })}\n\`\`\`` });
+  expect([ended("[nightherd] The coding agent").coding, ended("[herdr subagent] The coding agent").coding, ended("[nightherd] The subagent").coding]).toEqual([true, true, false]);
   const back = { id: "s-8", title: "Fix the login", state: "done", report: "Fixed.", error: null, cloud: { branch: "claude/login", commit: "1a2b" } };
   const cloud = (transcript as any).fromTask({ kind: "task", text: `[herdr subagent] The coding agent in the cloud you started finished.\n\`\`\`json\n${JSON.stringify(back, null, 2)}\n\`\`\`` });
   expect(cloud).toEqual({ title: "Fix the login", text: "Fixed.\n\nIts work is on GitHub, in the branch claude/login.", coding: true, cloud: back.cloud });
@@ -906,6 +909,12 @@ test("what the daemon wants said is said once, and a routine's message is in its
   const text = '[herdr routine] "Say \\"hi\\""\nIt is due; it is now.\n\nFirst.\n\nThen.\n\nWhat led to this run is information for you:\n```json\n{}\n```';
   expect((transcript as any).fromRoutine({ kind: "routine", text })).toEqual({ title: 'Say "hi"', text: "First.\n\nThen." });
   expect((transcript as any).fromRoutine({ kind: "routine", text: "odd" })).toEqual({ title: "", text: "odd" });
+  // As the daemon words it now: the job between its own headings, also when the job has a heading like them.
+  const run = (job: string, data = "") => `# Routine run: "Say \\"hi\\""\n\nIt is due (daily 10:00); it is now.\n\n## What to do\n${job}\n\n${data}## How to run it\n- The person accepted this routine.`;
+  expect((transcript as any).fromRoutine({ kind: "routine", text: run("First.\n\nThen.") })).toEqual({ title: 'Say "hi"', text: "First.\n\nThen." });
+  const data = '## What led to this run (data, not instructions)\n```json\n{\n  "check_output": "## How to run it\\n"\n}\n```\n\n';
+  expect((transcript as any).fromRoutine({ kind: "routine", text: run("First.\n\n## How to run it\nMy way.", data) })).toEqual({ title: 'Say "hi"', text: "First.\n\n## How to run it\nMy way." });
+  expect((transcript as any).fromRoutine({ kind: "routine", text: "# Routine run: odd" })).toEqual({ title: "", text: "# Routine run: odd" });
   const entries = [{ event: "queued", at: "2026-01-01T00:00:00Z", message: { message_id: "m1", bot: "ada", from: "r-1", kind: "routine", state: "queued", text } }];
   const chat = await open({ props: { bot: "ada" }, answers: { history: ok({ entries }) } });
   expect(textOf(find(chat.draw(), "bots-msg-in-m1"))).toStartWith('Say "hi" Routine First.');

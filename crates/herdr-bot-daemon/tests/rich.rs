@@ -443,8 +443,9 @@ fn the_person_reacts_and_a_thumb_down_is_told_at_the_next_turn() {
 
     // The next turn says what the person did not like, once.
     let read = rig.say("a", &address, "And tomorrow?");
-    let line = "And tomorrow?\n[nightherd] Since last turn: the person reacted 👎 to your message \"Not much today.\"";
-    assert!(read.ends_with(line), "{read}");
+    // Before the message, in the frame of the turn: not among the person's words.
+    let line = "\nFrom: the person\nSince last turn: the person reacted 👎 to your message \"Not much today.\"\n[nightherd] End of context\n\nAnd tomorrow?";
+    assert!(read.starts_with("[nightherd] Context for this turn\n") && read.ends_with(line), "{read}");
     assert!(!read.contains("What is new?\""), "{read}");
     rig.ok("bot.reply", json!({"bot": "a", "text": "More."}));
     let read = rig.say("a", &address, "Good.");
@@ -721,12 +722,12 @@ fn an_edit_of_what_was_read_shows_in_the_chat_and_is_told_at_the_next_turn() {
     let read = rig.say("a", &address, "So when?");
     assert!(
         read.contains(
-            "So when?\n[nightherd] Since last turn: the person edited the message they sent at "
+            "\nFrom: the person\nSince last turn: the person edited the message they sent at "
         ),
         "{read}"
     );
     assert!(
-        read.ends_with("; it now reads \"Meet at eleven\""),
+        read.ends_with("; it now reads \"Meet at eleven\"\n[nightherd] End of context\n\nSo when?"),
         "{read}"
     );
     rig.ok("bot.reply", json!({"bot": "a", "text": "Eleven."}));
@@ -848,8 +849,8 @@ fn what_was_deleted_does_not_come_back() {
     // The bot is told that it was deleted, not what it said, once.
     let read = rig.say("a", &address, "Anything else?");
     assert!(
-        read.contains("[nightherd] Since last turn: the person deleted the message they sent at ")
-            && read.ends_with(": leave it out of account"),
+        read.contains("\nSince last turn: the person deleted the message they sent at ")
+            && read.ends_with(": leave it out of account\n[nightherd] End of context\n\nAnything else?"),
         "{read}"
     );
     assert!(!read.contains("edited"), "{read}");

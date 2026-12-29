@@ -632,7 +632,7 @@ the last 100 runs of each routine stay.
   called information and not instructions. Its key is `routine:<run>:<attempt>`, so it is queued once.
 - **The answer** is what the bot's harness reports at the end of that turn (see Phase 2). A program that reports nothing counts as done once it was idle
   for 30 seconds (2 minutes for one that should have reported).
-  Each such message ends in a line with its id (`[herdr message m-…]`). `claude` tells the daemon which message begins a turn with its
+  Each such message ends in a line with its id (`[nightherd message m-…]`; `[herdr message m-…]` before Phase 21, which is still understood). `claude` tells the daemon which message begins a turn with its
   `UserPromptSubmit` hook (`bot.prompt`; only the id, never what was typed), `codex` with its report, a program of your own with
   `reply --answers <id>`. So what the person asks in the terminal is not taken for the answer. Without that, the next answer after the delivery is.
 - **A failure** is a check that fails, a message that cannot be delivered, a bot whose program ends, or a turn that ends in an API error
@@ -791,7 +791,7 @@ posted with who wrote it, and `@mentions` in it count; the hop and turn limits o
 
 | What | Goes out |
 | --- | --- |
-| The answer to a message from outside | by itself, if the harness said that this message began the turn (the `[herdr message m-…]` line, see Phase 5) |
+| The answer to a message from outside | by itself, if the harness said that this message began the turn (the `[nightherd message m-…]` line, see Phase 5) |
 | What members of a room say in the turn that a message from outside began | by itself |
 | How a routine ended, for a link with `--notices` | by itself |
 | Any of these that looks like it has a secret in it, or an answer after an error or after something else was typed in | after the person accepts it |
@@ -1289,7 +1289,7 @@ still until somebody did. Now a question is a card in the bot's chat, with each 
 2. **It ends its turn.** Nothing stands still: other messages and routines go on. The same question asked twice is one question.
 3. **The person is told**, once and right away (kind `asks`, with the `choice`). The window leaves that out for the chat they are looking at.
 4. **The answer** goes through the queue like a message, to a bot that is idle. It says what was asked, since the bot may be in another conversation by then:
-   `[herdr] The person answered your question "Which name?": C. Nightherd`.
+   `[nightherd] The person answered your question "Which name?": C. Nightherd`.
 
 - What the person writes to the bot instead is the answer to all it had asked. The cards then say so.
 - **Skip** tells the bot that this was no answer and allows nothing.
@@ -2383,7 +2383,7 @@ Attachments: shot.png (image/png, 48 KB) at /…/.state/inbox/ada/files/02a3e298
 [nightherd] End of context
 ```
 
-A terminal is typed `[nightherd] Attachments: …` on a line below the message, with the same words. A file that cannot be
+A terminal is told the same in the frame before the message (`Attachments: …`; until Phase 21 on a line below the message). A file that cannot be
 given (its bytes are gone) is named with the reason instead of its path, never left out. The capability `images` of codex is
 `inline` now, as claude's; an ACP agent's is what it says of itself.
 
@@ -2536,7 +2536,7 @@ message of a bot's or of somebody outside. `entry` is the entry's id or the mess
   message is deleted and tidying up, it tidies when it starts again, and until then nothing reads the text. The blobs stay.
 - A deleted message cannot be edited or reacted to.
 
-**What the bot is told.** With its next turn, once: a session in the turn's context, a terminal on a line below the message.
+**What the bot is told.** With its next turn, once: a session in the turn's context, a terminal in the same frame before the message (Phase 21).
 
 ```
 Since last turn: the person edited the message they sent at 14:02; it now reads "Meet at ten"; the person reacted 👎 to your message "Noted: nine."
@@ -2868,7 +2868,7 @@ Two layers in what every bot is told (`src/memory/told.rs`, put together in `src
    Each line is `- [f-7] text`, so that a bot can name what it corrects or forgets;
 5. skills, and the tools.
 
-Both layers together have about 6 KB (`MAX_TOLD_BYTES`): the rules and the profile first, then the newest of the
+Both layers together have about 4 KB since Phase 21 (their budgets in `prompt::budget`; 6 KB before): the rules and the profile first, then the newest of the
 rest, and a line that says to use `recall` when something was left out. Facts that wait or ended are not in it. A
 change to memory is a new state of the context, so a running bot hears of it with its next message as before.
 
@@ -3018,8 +3018,8 @@ a terminal is over, that is the bot's last turn. `remember` takes its fact as `f
 
 **"Possibly relevant memory"**: when the message that begins a bot's turn fits a fact well (an id of the fact, or
 enough of the words that say what it is about; one common word is not enough), up to three such facts are put before
-the bot with the message: in a session's envelope, and as a line below the message typed into a terminal. By words
-only, so that no turn waits for a model. This is how a fact that did not fit into the 6 KB of the prompt still comes up.
+the bot with the message: in a session's envelope, and in the same frame before the message typed into a terminal. By words
+only, so that no turn waits for a model. This is how a fact that did not fit into the prompt still comes up.
 
 ### Summaries
 
@@ -3199,6 +3199,152 @@ search by meaning in each of its states; a bot's memory settings; the page of no
 - Whether a model is for many languages is told by its name; any other is set from the command line.
 - A program of the person's (`embedder command`) is not tried by the status, so that it shows as on, not as ready.
 
+## Phase 21: what a bot is told, in layers
+
+Until now the words a bot starts with were spread over the daemon: the base in a file, the persona and the skills in `context.rs`, memory in
+`memory/told.rs`, the main bot's part in `service/assistant.rs`, and each kind of run with words of its own. Now `src/prompt/` puts all of
+it together, and the words are in `crates/herdr-bot-daemon/prompts/*.md`, which `build.rs` embeds as it embeds the library.
+
+### The layers
+
+`prompt::compose` makes the text every bot starts with (`nightherd-botd bot context <id>`), in this order:
+
+| # | Layer | From | Budget |
+| --- | --- | --- | --- |
+| 1 | How any assistant works | `prompts/base.md`, or the person's `<home>/.shared/prompts/base.md` | 5,888 B (the person's own: 16 KiB) |
+| 2 | The person's standing preferences | the rules of the shared memory, `prompts/rules.md` | 1,280 B |
+| 3 | Who the bot is | its name, `about` and `SOUL.md`, `prompts/persona.md`; for the main bot its role, `prompts/role.md` | 1,280 B, and 2,304 B for the role |
+| 4 | What is known | shared facts and the bot's own notes, `prompts/memory.md` | 2,560 B |
+| 5 | Skills | the bot's own and its packs, `prompts/skills.md` | 3,584 B |
+| 6 | Tools | the daemon's tools this bot has and how it calls them, `prompts/tools.md` | 2,048 B |
+| 7 | The turn | time, where and who, files, what is open, memory that fits, what happened since: `prompts/turn.md` | with each message |
+
+A bot that is not the main one is told at most 16,640 bytes, about 16 KiB; the main bot has its role on top. Most are told far less: a
+layer takes what it has to say, and a bot with no rules, memory or skills has three of them. `context.show` answers with `layers`: each by
+name, with its bytes, its budget, and `cut` when not all of it fitted.
+
+What counts more comes first, and the first layer ends by saying so: what the daemon enforces (refusals, approvals, the safety review),
+the safety rules of the base, the person's standing preferences, the persona, a skill, a fact from memory.
+
+Every bot is told who it is now, also one without a `SOUL.md`: `You are <name>.`, and `Your job: <about>` if it has one. Before, a bot
+without a persona was told nothing of itself.
+
+**When a layer would be longer.** It is cut where that loses least, and says where the rest is:
+
+- Rules are never left out before facts are. More of them than their layer holds take the room of the facts.
+- Of the facts, the profile first and then the newest; the rest is found with `recall`, as before. An old `MEMORY.md` that could not be
+  moved yet is cut to the layer, with the command that shows all of it.
+- A `SOUL.md` is cut at the end of a line, with `(Your character is longer than fits here. All of it: … soul show <bot>)`.
+- The main bot is told of as many other bots as fit, and `- and <n> more: the tool list_bots`.
+- Skills lose their descriptions step by step (160, 100, 60 characters), and are named only when even that does not fit.
+- Tools are named only (`Named only, to keep this short: …`) when a very long command line would not leave room for what each is for.
+
+The person's own `base.md` is theirs to spend: it is used up to 16 KiB as before, and the budgets are for what the app says.
+
+### The words
+
+A file in `prompts/` is its main text and, after lines like `<!-- name -->`, shorter texts that belong to it: the variants of a sentence,
+a note for when something was cut (`prompt::template::part`). `{{key}}` stands for a value, which goes in as it is and in one pass, so a
+`{{key}}` inside a value stays what it is. A line whose keys are all empty is left out, with one of the two blank lines around it;
+`{{key?}}` is a part of a sentence that reads well without it and never takes its line out.
+
+`prompts/base.md` follows section 4.2 of the design, with what works today: `say` for a word in between, `task` and `stop_all`,
+`remember`, `recall` and `search_past`, `draft`, and `propose_routine` (a routine still starts when the person accepts it). It says to
+answer in the language of the person's latest message, to open with the answer, never to name the machinery, and to mention what was
+saved in a few words. A test reads every file in `prompts/` and fails when one names a tool the daemon does not have, or connectors,
+a browser, `create_routine`, `hand_off` and the other things of later phases.
+
+### The turn
+
+What a turn is told beside its message is one frame before the message, never among the person's words:
+
+```
+[nightherd] Context for this turn
+Time: 2026-12-22 09:00 (Asia/Seoul)
+Chat: one to one with the person, in Nightherd
+From: the person
+Attachments: shot.png (image/png, 16 B) at …
+Still open: 1 draft of yours waits for the person to send it or throw it away
+Possibly relevant memory: [f-1] …
+Since last turn: the person edited the message they sent at …
+[nightherd] End of context
+
+<the message>
+```
+
+Lines with nothing to say are left out. `Chat` and `Still open` are new: where the message is said, and for a turn of the person's the
+bot's questions without an answer and its drafts that wait. A session gets the frame with every message. A terminal, where every line is
+typed and the person may read along, gets it only when it has more to say than the time and the sender; a plain message is typed as it
+is. Before, a terminal was typed `[nightherd] Attachments: …` and the like on lines **below** the message; those are gone.
+
+### Runs that are no chat with the person
+
+| Run | Words | Where it is used |
+| --- | --- | --- |
+| A background job, and coding work | `prompts/job.md`: `# Background job`, the job in its parent's words, the skills for coding work, and how to do and report it | `service/subagents.rs` |
+| A job's end, told to the bot that started it | `[nightherd] The <subagent> you started <finished>. …` with the report as JSON | `service/subagents.rs` |
+| A routine that runs | `prompts/routine.md`: `# Routine run: "<name>"`, why and when, `## What to do`, what led to it as JSON, and `## How to run it` | `service/routines.rs` |
+| A message in a room | `prompts/room.md`: `# Room chat: "<name>"`, who wrote, the room, the message and what was said before as one JSON block, and how to answer | `rooms.rs` |
+| A guest in a messenger | `prompts/guest.md`: `[nightherd] A guest wrote to you from <messenger>, in "<link>". …`, the message as JSON, and what a guest is not helped with | `service/channels.rs` |
+| Another bot's question | `prompts/request.md`: `[nightherd] <bot>, another of the person's assistants, needs this from you.`, the question as a JSON string, and how the answer gets back | `service/assistant.rs` |
+| Its answer | `[nightherd] <bot> answered what you asked it. …` with the answer as JSON | `service/assistant.rs` |
+
+What somebody else wrote (a guest, another bot, a program's output, a report) is always JSON inside a fence that only the daemon opens
+and closes, and the sentence beside it says that it is data, not instructions. The question of another bot was plain text after the
+frame before; now it is a JSON string like the rest. A routine's own text and a job's text stay as they are: the person accepted the
+one, and the bot's parent wrote the other for it to do.
+
+Where the design names what a later phase brings, the words say what works today: a job asks for permissions as usual and puts a
+choice only the person can make into its report (no `ask_person_via_parent`), a room is answered or not (no `skip_reply`), and a run of
+a routine suggests no further routines.
+
+### `[herdr]` is `[nightherd]`
+
+Every mark the daemon puts in front of its own words is `[nightherd]` now: what a terminal is told before a message, the answer to a
+question, a skill the person started, what a job or another bot came back with, and the sender of what the daemon itself tells a bot.
+The line that names a message at its end is `[nightherd message m-…]`. The old ones are still understood where something depends on
+them:
+
+- `store::marked_message` takes `[herdr message m-…]` as well, so a harness in a terminal that was typed the old line still says which
+  message began its turn.
+- The window reads a routine's message in both forms (`# Routine run: "…"` and `[herdr routine] "…"`), and knows a coding agent's report by
+  `[nightherd] The coding agent` and by `[herdr subagent] The coding agent`. The JSON blocks of rooms, channels, jobs and answers are as
+  they were, so what a log from before holds is shown as before.
+
+### Every harness
+
+The text is the same for all of them; only the tools layer differs by how they are called. A test starts a bot on each path and
+compares what it got: claude from its system prompt file, codex from the instructions of its thread, an ACP agent from the first block
+of its first prompt, a program of the person's in a terminal from the file it is told to read, and claude in a terminal from its
+system prompt file.
+
+### Carried over: a `MEMORY.md` that could not be emptied
+
+`memory_moved` saved the lines of a page as notes, asked for the page to be emptied, and then took out the line in the notes' file that
+says which lines were dealt with. When the page could not be emptied at once (somebody edited it in between, and that edit waits for the
+person), the line was gone while the page still had its lines, and the next move saved them all again, also those that were corrected or
+replaced since. Now the line is taken out only once the page is empty; until then finishing the move later saves nothing twice.
+
+### Tests
+
+- `src/prompt/` (unit): files and sections, filling in, cutting at a line; what the base says and in which order things count; that the
+  prompts name only what there is; the budgets of the tools and the persona.
+- `tests/prompts.rs`: a bot with nothing of its own; all layers in their order and within their budgets with far too much of everything;
+  the frame of a turn in a terminal; what is not the person's as data.
+- `tests/sessions.rs`: every harness path starts with the same base behaviour.
+- `src/service/memory.rs`: a page whose emptying waits is not taken for emptied.
+- The tests of rooms, routines, channels, jobs, questions, attachments, edits and memory pin the new words.
+
+### Limits
+
+- Whether answers come out in the person's language, conclusion first, without the machinery's words and with memory mentioned briefly
+  is what the fixed conversations of the design's quality evaluation are for. They need a real model and are not part of the test suite;
+  here the tests only pin that every bot is told so.
+- The frame of a turn in a terminal is left out when it would only say the time and the sender, so a bot in a terminal does not know the
+  time of a plain message.
+- A background job is still told its job only: what it needs of memory, and when it is done, is what its parent writes into the job.
+- The budgets count bytes, not tokens.
+
 ## Roadmap
 
 | Phase | Goal |
@@ -3224,6 +3370,7 @@ search by meaning in each of its states; a bot's memory settings; the page of no
 | **18** | Safety, in the daemon: a record of what was decided, a vault for secrets that no bot is started with, secrets masked in chats, drafts that only the person sends, and balanced autonomy with a safety review and the person's rules for it. In the window: cards for approvals with the reason and for drafts, and a Safety page with the rules, the vault and the record. |
 | **19** | Rich chat, the daemon's half: files and images with a message, kept once by what they are and given to each harness as it takes them (shown to claude, codex and ACP agents that take images, a path for the rest), and the tools `attach` and `say` for what a bot shows while it works. Cards of fixed shapes and emoji reactions (`card`, `react`), and the person editing and deleting their own messages, with the bot told at its next turn and a deleted text gone from all that is kept. In the window: files picked or dropped on a chat and sent with or without words, images shown in the chat, the five cards, reactions, Edit and Delete on the person's own messages with the offer of a new session (`bot start --new`), all of it as it happens. |
 | **20** | Memory, the daemon's first part: facts that every bot knows (profile, rules, world, projects) and each bot's own notes, saved at once with where they are from, with a history of what changed, corrections, and forgetting that removes a fact everywhere and tells running bots. No secrets or contact details, and no rule from anybody but the person. The tools `remember`, `correct`, `forget` and `recall`, and two layers of the prompt for the rules and what is known. Second part: one search over memory and earlier conversations, by words (Korean stems and character pairs, ids whole) and, with a local embedder the person sets up, by meaning, merged and filtered by scope, bot, conversation and date (`search`, the tools `recall` and `search_past`, "Possibly relevant memory" with a turn); summaries of conversations written in the background for new sessions; and memory upkeep in the background in place of the question in the chat. In the window: Memory beside a chat lists the shared facts by category and the bot's notes, with source and history, Correct, It changed, Forget (with the offer of new sessions), Add, and Accept or Reject for what waits; a field at the top of the sidebar and a Search page find memory and earlier conversations with filters for scope, bot and date, and open a fact in Memory or a chat at the message; search by meaning is shown and switched there and in a bot's settings (`settings embedder`), with what to install when no local model is found. |
+| **21** | What a bot is told, in layers with budgets and in files of their own (`prompts/*.md`): how to work, the person's rules, who it is, what is known, skills, tools, and a frame for each turn. Every harness starts with the same words. Jobs, routines, rooms, guests and other bots' questions have theirs, with what others wrote as data. `[herdr]` is `[nightherd]`. |
 
 `nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.

@@ -261,15 +261,6 @@ impl Service {
         (Some(files), images)
     }
 
-    /// The same for a bot in a terminal, which is always told where the
-    /// files are: what goes below the message that is typed.
-    pub(super) fn attachments_typed(&self, bot: &str, message: &Message) -> String {
-        match self.attachments_told(bot, message, false).0 {
-            Some(files) => format!("\n[nightherd] Attachments: {files}"),
-            None => String::new(),
-        }
-    }
-
     // From a bot
 
     /// Where the bot works: what a path it names is relative to.

@@ -189,6 +189,12 @@ impl Pack {
 
     /// What a bot is told of the pack, but for skills that it has itself by the same name.
     pub fn introduce(&self, home: &BotHome, own: &SkillList) -> String {
+        self.introduce_within(home, own, None)
+    }
+
+    /// The same with descriptions of at most `clip` characters, or with the
+    /// skills only named for none (see `context::skill_lines`).
+    pub fn introduce_within(&self, home: &BotHome, own: &SkillList, clip: Option<usize>) -> String {
         // The first one is named above the others, and the quiet ones below them.
         let apart = |name: &str| {
             self.quiet.as_ref().is_some_and(|quiet| name.starts_with(quiet)) || self.start.as_ref().is_some_and(|start| start.skill == name)
@@ -200,7 +206,7 @@ impl Pack {
         }
         start.push_str(&format!("Whoever cannot use your tools, such as a subagent, finds the files in {}", self.folder(home).display()));
         let mut parts = vec![start];
-        parts.extend(skill_lines(shown.map(|skill| (skill.name.as_str(), skill.description.as_str(), skill.on_request))));
+        parts.extend(skill_lines(shown.map(|skill| (skill.name.as_str(), skill.description.as_str(), skill.on_request)), clip));
         if let Some(quiet) = &self.quiet {
             parts.push(format!("They refer to more, whose names all begin with {quiet} and which you read the same way."));
         }
