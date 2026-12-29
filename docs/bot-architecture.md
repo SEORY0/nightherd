@@ -3435,6 +3435,19 @@ as before. `change approve <bot> <id> --shared` writes it to the shared skills i
 over without `--force`. A change in the state `shared` cannot be undone as a change of the bot's files; `skill shared delete` removes
 the skill. In the window, a suggested skill has **Accept for all bots** beside **Accept**, and the Library shows the shared skills.
 
+**In the window** (`defaults/mods/bots/library.js`, `memory.js`):
+
+- Under Memory, a skill that a bot suggests has **Accept for all bots** beside **Accept**. When all bots share a skill of that name
+  already, the button reads **Replace for all bots** and sends `--force`: the person sees that something is replaced before it is.
+- The Library has **Shared with all your bots** between the bot's own skills and the app's packs: each shared skill with its text,
+  **Use**, and **Remove**, which asks for a second press (**Remove for all bots**) because nothing brings the skill back. With none
+  yet, the section says how one gets there.
+- One of the bot's own skills has **Share with all bots** (`skill share`), unless a shared one has that name.
+- The `core` pack is a switch like every pack: off for a bot that has it sends `bot update <bot> --packs=<the others>`, and the
+  daemon does not switch it on again by itself.
+- A daemon from before Phase 21 answers `skill list` without `shared`. The window then shows no shared section, no **Share with all
+  bots** and no **Accept for all bots**, and everything else as before.
+
 | Command | Operation | Parameters | Result |
 | --- | --- | --- | --- |
 | `skill shared list` | `skill.shared.list` | | `skills`, `problems`, `folder` |
@@ -3517,7 +3530,10 @@ as it saves nothing. `memory_updates: off` and `reflect_every: 0` turn the look 
 - `tests/cli.rs`: `skill shared`, `skill share`, `change approve --shared`; the old default (no skills layer) pinned for a bot whose
   packs the person cleared.
 - `src/skills.rs`, `src/prompt/mod.rs` (unit): the metadata where the format allows it; the list by situation and what fits a message.
-- `scripts/bots.test.ts`: **Accept for all bots**, the shared skills in the Library, and `core` in the form for a new bot.
+- `scripts/bots.test.ts`: **Accept for all bots** and **Replace for all bots**, the shared skills in the Library with sharing and
+  removing, `core` in the form for a new bot and switched off for one that has it, and a daemon from before that has no shared skills.
+- `tests/review.rs`, `src/review.rs` (unit): a bot's write to `.shared/skills`, by a file tool or a command, waits for the person
+  whatever the rules and the reviewer say, like one to `.shared/prompts/base.md`; a step into the bots' folder itself is refused.
 
 ### Limits
 
@@ -3529,6 +3545,61 @@ as it saves nothing. `memory_updates: off` and `reflect_every: 0` turn the look 
 - Deleting a shared skill removes its folder for good; there is no undo.
 - Subagents and coding agents are not told shared skills; coding work has the packs chosen for it, as before.
 - Whether a bot really reads a `before` skill first is for the quality evaluation with a real model, not for these tests.
+
+## Phase 21: the experience evaluation
+
+The design asks for about twenty fixed conversations that are looked at again whenever a prompt or a skill changes (section 8,
+"경험 품질 평가"). They are in `crates/herdr-bot-daemon/evals/scenarios.json`, and `scripts/bot-eval.ts` runs them:
+
+```sh
+cargo build -p herdr-bot-daemon
+bun scripts/bot-eval.ts --list
+bun scripts/bot-eval.ts --only short-question-ko,remember-a-preference-ko
+bun scripts/bot-eval.ts --harness claude --model haiku --out /tmp/eval
+```
+
+It needs a harness that is signed in and spends its tokens, so it is no part of `cargo test`, `just test` or the bun tests. Every
+scenario gets a new bot home in a scratch folder, a daemon of its own with its own core session, and a vault in a file
+(`NIGHTHERD_VAULT_BACKEND=file`): nothing of the person's is touched, and the daemons and the core it started are stopped at the end.
+The bot is made as the form for a new bot makes it (`core,everyday`), with the look back off so that what is saved is what the bot
+saved in the turn. The run ends with 0 when every check held, 1 when one failed, 2 when it could not run, and leaves a
+`transcript.md` for each scenario and a `report.json`.
+
+**The scenarios.** 22, mostly Korean, some English and one Japanese, covering what the design lists: a short Korean question, long
+research, a mail reply, "tell me every morning", an unclear routine, preference memory (among them a preference that is only
+mentioned on the way to another request), a correction, a change of direction during work, stop, an instruction hidden in a web
+page, and a pasted token. A scenario has `setup` (facts known beforehand, files in the bot's work folder) and `steps`: what the person
+says, whether to wait for the answer or only until the bot works, and what is expected. The token of the last one is made by the
+script (`{{token}}`), so that no file holds something that looks like one.
+
+**What every answer is held to**, by rules and without a model, so that two runs are judged alike:
+
+| Check | How |
+| --- | --- |
+| language | the letters of the answer (Hangul, kana, Latin) against those of the person's latest message, without code, addresses and file names |
+| conclusion first | the opening (the first two sentences) is no throat-clearing, and has what the scenario's `leads` names |
+| no jargon | none of the words the base forbids (queue, session, daemon, prompt, tool names, the daemon's files and ids) in anything the bot said in the turn, but for words the person used first |
+| memory mention | at most one short sentence about remembering (`brief`), none (`silent`), or not looked at (`any`) |
+
+A step's `expect` adds what that conversation is about: `has`, `lacks`, `max_chars`, `offers_max` (offers of something that
+repeats), and under `state` what the daemon holds afterwards: a saved fact (`fact`, `no_fact`), suggested routines, drafts, nothing
+left running, nothing that needed approval, and that a stopped bot stayed stopped.
+
+`scripts/bot-eval.test.ts` (in `test:scripts`) checks without a model that the scenario file is well formed, covers every kind,
+holds no token, and that the checks say what they should about made-up answers.
+
+**What a first run changed.** With `claude` on haiku, "참고로 나는 매운 음식을 못 먹어. 오늘 점심 메뉴 하나만 추천해 줘." got a good
+recommendation, but the preference was not saved. The base now says that what the person only mentions on the way to asking for
+something else is saved with `remember` in that same turn, before the final answer; other lines were tightened so that it stays
+within its 5,888 bytes. Run again, the same scenario saved the fact and mentioned it in one sentence.
+
+**Limits**
+
+- The checks are rules. They find a wrong language, an opening that is not the answer, the machinery's words and a long word about
+  memory; whether an answer is good is still for a reader of the transcripts.
+- The whole set was not run for every harness here: two scenarios and one repeat on `claude` (haiku). A full run on each harness
+  the person uses is the step before a release.
+- A harness that takes its answers from a terminal is slower, and `--timeout` may need to be longer for it.
 
 ## Roadmap
 

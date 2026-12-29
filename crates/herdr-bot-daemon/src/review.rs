@@ -2903,6 +2903,62 @@ mod tests {
     }
 
     #[test]
+    fn no_rule_lets_a_bot_write_the_skills_that_all_bots_share() {
+        let mut home = home();
+        let all = [
+            rule(RuleAction::Allow, Some("*"), None, None),
+            rule(RuleAction::Allow, None, Some("*"), None),
+        ];
+        let root = home.places.root.clone();
+        let skill = root.join(".shared/skills/greet/SKILL.md");
+        let asks = |home: &Home, tool: &str, args: Value| {
+            let said = verdict(home, tool, args.clone(), &all);
+            assert_eq!(
+                (said.outcome, said.by),
+                (Outcome::Ask, By::Fixed),
+                "{tool} {args}"
+            );
+        };
+        // By its whole path, from the folder where the bot works.
+        asks(&home, "Write", json!({ "file_path": skill }));
+        asks(&home, "Edit", json!({ "file_path": skill }));
+        asks(
+            &home,
+            "Write",
+            json!({ "file_path": root.join(".shared/skills/greet/more/names.md") }),
+        );
+        for command in [
+            format!("mkdir -p {}", skill.parent().unwrap().display()),
+            format!("echo x > {}", skill.display()),
+            format!("cp -r skills/greet {}", root.join(".shared/skills").display()),
+            format!("rm -rf {}", root.join(".shared/skills/greet").display()),
+            format!("ln -s /tmp/x {}", root.join(".shared/skills").display()),
+        ] {
+            asks(&home, "Bash", json!({ "command": command }));
+        }
+        // And from its own folder, by the way out of it.
+        home.work = home.places.own.clone();
+        asks(
+            &home,
+            "Write",
+            json!({ "file_path": "../.shared/skills/greet/SKILL.md" }),
+        );
+        asks(
+            &home,
+            "Bash",
+            json!({ "command": "cp -r skills/greet ../.shared/skills/" }),
+        );
+        // A step into the bots' folder itself, where the vault is, is refused outright.
+        let said = verdict(
+            &home,
+            "Bash",
+            json!({ "command": "cd .. && echo x > .shared/skills/greet/SKILL.md" }),
+            &all,
+        );
+        assert_eq!((said.outcome, said.by), (Outcome::Deny, By::Fixed));
+    }
+
+    #[test]
     fn a_bot_in_its_own_folder_changes_only_what_is_its_work() {
         let mut home = home();
         home.work = home.places.own.clone();

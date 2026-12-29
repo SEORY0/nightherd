@@ -1232,7 +1232,8 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   (`nightherd-botd skill shared list|show|write|delete`, `skill share <bot> <name>` to make a bot's own skill a shared one).
   By one name a bot's own skill comes first, then a shared one, then a pack's. A skill that a bot suggests waits for the
   person: `change approve <bot> <id>` keeps it for that bot, `change approve <bot> <id> --shared` for all of them. Only the
-  person writes shared skills. In a `SKILL.md`, `metadata:` may say `nightherd-when: before` (read it before every such job)
+  person writes shared skills; in the window they are in a bot's Library (Share with all bots, Remove) and, for a
+  suggested skill, under Memory (Accept for all bots). In a `SKILL.md`, `metadata:` may say `nightherd-when: before` (read it before every such job)
   and `nightherd-tags: <words>` (the situations it is for: a bot with more than 40 skills is told them by these).
   `nightherd-botd harness list` has the agent programs the bots' daemon knows and how far each was tried.
   The person can add one as `.shared/harnesses/<id>.json` in the bots' home, such as

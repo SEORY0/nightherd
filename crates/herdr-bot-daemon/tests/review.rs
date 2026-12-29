@@ -672,6 +672,69 @@ fn no_bot_changes_the_rules_or_answers_in_the_persons_place() {
 }
 
 #[test]
+fn a_bots_write_to_the_shared_skills_waits_for_the_person_like_one_to_the_base() {
+    let fakes = Fakes::new();
+    // Neither a reviewer that lets everything through nor a rule of the
+    // person's that does opens what all bots read.
+    fakes.reviewer.allows.store(true, Ordering::Relaxed);
+    fakes.ok("review.add", json!({"action": "allow", "tool": "*"}));
+    fakes.ok("review.add", json!({"action": "allow", "command": "*"}));
+    fakes.ok("bot.create", json!({"id": "a"}));
+    let ours = "---\nname: greet\ndescription: Greet a guest\n---\nSay hello.\n";
+    fakes.ok("skill.shared.write", json!({"name": "greet", "text": ours}));
+    let skills = fakes.home().shared_skills_dir();
+    let base = fakes.home().shared_dir().join("prompts").join("base.md");
+    let greet = skills.join("greet").join("SKILL.md");
+    let asked = [
+        // The base that every bot starts with, as before.
+        write(&base),
+        // A new shared skill, one that is there, and a file beside it.
+        write(&skills.join("mine").join("SKILL.md")),
+        (
+            "Edit",
+            json!({"file_path": greet, "old_string": "hello", "new_string": "nothing"}),
+        ),
+        write(&skills.join("greet").join("more").join("names.md")),
+        // The same by a command.
+        bash(&format!("mkdir -p {}", skills.join("mine").display())),
+        bash(&format!("tee -a {}", greet.display())),
+        bash("cp -r skills/mine ../.shared/skills/"),
+    ];
+    for (n, asked) in asked.iter().enumerate() {
+        fakes.uses("a", std::slice::from_ref(asked));
+        let card = fakes.card("a");
+        assert_eq!(
+            (&card["tool"], &card["args"], &card["review"]["by"]),
+            (&json!(asked.0), &asked.1, &json!("fixed")),
+            "{card}"
+        );
+        assert!(!card["review"]["reason"].as_str().unwrap().is_empty());
+        // Whatever the person says, it was theirs to say.
+        let allow = n == 0;
+        let said = if allow { "allowed" } else { "denied" };
+        assert_eq!(fakes.decide("a", &card, allow), said);
+    }
+    assert_eq!(fakes.reviewer.seen.lock().unwrap().len(), 0);
+    let reviews = fakes.reviews("a");
+    assert_eq!(reviews.len(), asked.len(), "{reviews:?}");
+    assert!(
+        reviews.iter().all(|(outcome, _)| outcome == "asked"),
+        "{reviews:?}"
+    );
+    // The skill is as the person wrote it, and every bot is still told it.
+    assert_eq!(fakes.read(".shared/skills/greet/SKILL.md"), ours);
+    assert!(!skills.join("mine").exists());
+    let list = fakes.ok("skill.shared.list", json!({}));
+    let names: Vec<&str> = list["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|skill| skill["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["greet"]);
+}
+
+#[test]
 fn a_decision_is_for_one_request_and_no_is_no_for_the_rest_of_the_turn() {
     let fakes = Fakes::new();
     fakes.ok("bot.create", json!({"id": "a"}));

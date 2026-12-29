@@ -635,6 +635,9 @@ mod tests {
         // Memory that is saved at once, corrected and forgotten since Phase 20.
         assert!(BASE.contains("Save lasting facts as soon as you learn them, without asking, with remember."));
         assert!(BASE.contains("save that as a standing rule") && BASE.contains("with recall"));
+        // What is only mentioned on the way to something else is saved too, before the answer.
+        assert!(BASE.contains("only mentions on the way to another request"));
+        assert!(BASE.contains("Call remember in that same turn, before your final answer."));
         // And earlier conversations that can be searched, and a vault that the person keeps.
         assert!(BASE.contains("with search_past") && BASE.contains("suggest that they keep it in the Nightherd vault"));
         // Attachments since Phase 19, and cards and reactions with them.
