@@ -115,6 +115,10 @@ pub enum ChangeState {
     Applied,
     Rejected,
     Undone,
+    /// A skill that a bot suggested and the person made a shared one, for
+    /// all bots: it is in `<home>/.shared/skills`. A skill of that name
+    /// that the bot had of its own was removed by a change of its own.
+    Shared,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -450,6 +454,58 @@ impl Changes {
         }
         change.before = current;
         self.apply(home, bot, change, now)
+    }
+
+    /// The person accepts a skill that a bot suggested, for all of their bots:
+    /// it is written to the shared skills, with the files the bot has beside
+    /// it. A skill of that name that the bot has of its own is then removed,
+    /// as an applied change of the person's: by one name its own comes first,
+    /// so it would go on reading the old one. One of that name that is shared
+    /// already and says something else, or the bot's own having changed since
+    /// the suggestion, needs `force`.
+    pub fn share(&mut self, home: &BotHome, bot: &str, id: &str, force: bool, now: u64) -> io::Result<Change> {
+        let subject = self.waiting(bot, id)?.subject.clone();
+        let Subject::Skill(name) = &subject else {
+            return Err(invalid(format!("{subject} is the bot's own; only a skill can be shared with all bots")));
+        };
+        let current = self.read(home, bot, &subject, now)?;
+        // Read again: that may have taken in another edit.
+        let mut change = self.waiting(bot, id)?.clone();
+        if change.from == BY_FILE {
+            return Err(invalid("that is an edit of the bot's own files; accept or reject it there"));
+        }
+        let Some(text) = change.after.as_deref() else {
+            return Err(invalid("that removes a skill; there is nothing to share"));
+        };
+        let own = home.bot(bot)?.skills.join(name);
+        if current.is_some() {
+            // Its own is about to be removed: only as the person last saw it.
+            if self.held(bot, &subject).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::StaleNetworkFileHandle,
+                    format!("{subject} was edited around the daemon; accept or reject that first"),
+                ));
+            }
+            if fs::symlink_metadata(&own).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(invalid(format!("{} is a link; change what it points to there", own.display())));
+            }
+            if current != change.before && !force {
+                return Err(changed_since(&subject));
+            }
+        }
+        skills::shared_write(home, name, text, force)?;
+        // Not through a link: that is not the bot's folder.
+        if fs::symlink_metadata(&own).is_ok_and(|m| m.is_dir()) {
+            skills::copy_beside(&own, &home.shared_skills_dir().join(name))?;
+        }
+        change.approved = true;
+        change.state = ChangeState::Shared;
+        let change = self.record(bot, change, now)?;
+        if current.is_some() {
+            let summary = Some("made a shared skill of all bots".to_owned());
+            self.propose(home, bot, subject, Edit::Remove, BY_USER, summary, false, now)?;
+        }
+        Ok(change)
     }
 
     /// The person turns a proposal down. An edit made around the daemon is taken back.

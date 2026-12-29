@@ -430,14 +430,6 @@ impl Service {
         hide_secrets(&mut line);
         line.as_str().map(str::to_owned)
     }
-
-    /// The same for a bot in a terminal: a line below the message that is typed.
-    pub(super) fn relevant_typed(&self, bot: &str, message: &str) -> String {
-        match self.relevant_memory(bot, message) {
-            Some(facts) => format!("\n[nightherd] Possibly relevant memory: {facts}"),
-            None => String::new(),
-        }
-    }
 }
 
 #[cfg(test)]

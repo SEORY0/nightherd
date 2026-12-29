@@ -1,6 +1,8 @@
 ---
 name: decide
 description: "Help the person make a decision: what it hangs on, what the ways are, what speaks for each, and what you would do. Use for /decide, for \"should I\", \"which one\" and \"help me choose\"."
+metadata:
+  nightherd-tags: thinking
 ---
 
 # Decide

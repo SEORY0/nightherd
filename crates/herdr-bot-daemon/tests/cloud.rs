@@ -123,7 +123,7 @@ fn a_job_goes_to_the_cloud_and_its_report_comes_back_from_github() {
     let done = rig.task(id);
     assert_eq!((&done["report"], &done["cloud"]["branch"]), (&json!("Fixed the login\n\n12 tests pass."), &json!("claude/fix-login-x1")));
     let read = rig.deliver("a", &a);
-    assert!(read.starts_with("[herdr subagent] The coding agent in the cloud you started finished."), "{read}");
+    assert!(read.starts_with("[nightherd] The coding agent in the cloud you started finished."), "{read}");
     assert!(read.contains("\"branch\": \"claude/fix-login-x1\"") && read.contains("\"without_uncommitted_changes\": true"), "{read}");
     // Nothing here changed but what git knows of GitHub.
     assert_eq!(std::fs::read_to_string(places.app.join("a.txt")).unwrap(), "two\n");

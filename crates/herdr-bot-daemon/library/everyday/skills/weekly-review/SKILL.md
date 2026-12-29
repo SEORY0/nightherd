@@ -1,6 +1,8 @@
 ---
 name: weekly-review
 description: "Look back over a week: what got done, what did not and why, what was decided, and what matters next. Use for /weekly-review, for \"what did I get done this week\", and as the job of a routine at the end of the week."
+metadata:
+  nightherd-tags: routines
 ---
 
 # Weekly review

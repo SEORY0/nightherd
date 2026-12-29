@@ -489,6 +489,11 @@ mod tests {
     fn the_harness_says_what_began_a_turn() {
         let claude = |prompt: &str| parse(CLAUDE, &json!({"hook_event_name": "UserPromptSubmit", "prompt": prompt}).to_string()).unwrap();
         assert_eq!(claude("Sum up\n\n[herdr message m-1]\n"), Some(Report::Prompt(Some("m-1".into()))));
+        // That is the mark from before the name changed, which a terminal from then still has. Today's:
+        assert_eq!(claude("Sum up\n\n[nightherd message m-2]\n"), Some(Report::Prompt(Some("m-2".into()))));
+        // The last one counts, whichever it is.
+        assert_eq!(claude("[herdr message m-1] and\n\n[nightherd message m-2]"), Some(Report::Prompt(Some("m-2".into()))));
+        assert_eq!(claude("[nightherd message m-2] and\n\n[herdr message m-1]"), Some(Report::Prompt(Some("m-1".into()))));
         // As claude 2.1.355 has it, from a longer text on.
         assert_eq!(claude("<pasted_content id=\"8f89\">\nLook\n\n[herdr message m-1]\n</pasted_content id=\"8f89\">\n"), Some(Report::Prompt(Some("m-1".into()))));
         // Quoted in something else it says nothing.

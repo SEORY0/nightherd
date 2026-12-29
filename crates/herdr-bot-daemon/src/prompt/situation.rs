@@ -1,0 +1,200 @@
+//! What a bot reads when a run is not its conversation with the person: a
+//! background job, a routine that is due, a message in a room, a guest from
+//! a messenger, a request of another bot. The words are in `prompts/`.
+//!
+//! What somebody outside wrote, or another bot, or a program, goes in as
+//! JSON: a line of it can neither end its block nor pass for the frame
+//! around it. The callers make that JSON, since they know what has to fit.
+
+use serde_json::Value;
+
+use super::template::{fill, part};
+
+/// A value as the JSON block that stands for it.
+pub fn block(value: &Value) -> String {
+    format!("{value:#}")
+}
+
+/// How a job's report gets back.
+pub enum Report<'a> {
+    /// With the last message of the turn.
+    Last,
+    /// With a command, `command task report <id>`.
+    Command { command: &'a str, id: &'a str },
+}
+
+impl Report<'_> {
+    pub fn told(&self) -> String {
+        match self {
+            Report::Last => part("job", "last").to_owned(),
+            Report::Command { command, id } => {
+                fill(part("job", "command"), &[("command", command), ("id", id)])
+            }
+        }
+    }
+}
+
+/// What a background job reads: the job, which is its parent's to word, and
+/// how to do and report it. `skills` is what it is told of those it should use.
+pub fn job(parent: &str, job: &str, skills: &str, report: &Report) -> String {
+    let values = [
+        ("parent", parent),
+        ("job", job),
+        ("skills", skills),
+        ("report", &report.told()),
+    ];
+    fill(part("job", ""), &values)
+}
+
+/// What the bot that started a job reads when it is over. `block` is the
+/// report and what else is known of it, as JSON.
+pub fn job_outcome(who: &str, how: &str, more: &str, cut: &str, block: &str) -> String {
+    let values = [
+        ("who", who),
+        ("how", how),
+        ("more", more),
+        ("cut", cut),
+        ("block", block),
+    ];
+    fill(part("job", "outcome"), &values)
+}
+
+/// Why a routine runs.
+pub enum Cause<'a> {
+    Due { when: &'a str },
+    Event { when: &'a str },
+    Person,
+}
+
+/// What a bot reads when a routine runs. `name` is the routine's name as
+/// JSON, `facts` what led to the run as JSON, if anything, and `nothing_new`
+/// the word to answer with when there is nothing to tell, for a quiet one.
+pub fn routine(
+    name: &str,
+    cause: &Cause,
+    time: &str,
+    prompt: &str,
+    facts: Option<&str>,
+    nothing_new: Option<&str>,
+) -> String {
+    let why = match cause {
+        Cause::Due { when } => fill(part("routine", "due"), &[("when", when)]),
+        Cause::Event { when } => fill(part("routine", "event"), &[("when", when)]),
+        Cause::Person => part("routine", "person").to_owned(),
+    };
+    let data = facts
+        .map(|facts| fill(part("routine", "data"), &[("facts", facts)]))
+        .unwrap_or_default();
+    let quiet = nothing_new
+        .map(|word| fill(part("routine", "quiet"), &[("word", word)]))
+        .unwrap_or_default();
+    let values = [
+        ("name", name),
+        ("why", &why),
+        ("time", time),
+        ("prompt", prompt),
+        ("data", &data),
+        ("quiet", &quiet),
+    ];
+    fill(part("routine", ""), &values)
+}
+
+/// Who wrote a room's message.
+pub enum Sender<'a> {
+    Person,
+    Bot(&'a str),
+    /// Somebody outside, through this messenger.
+    Guest(&'a str),
+}
+
+/// What a member of a room reads of a message there.
+pub struct Room<'a> {
+    /// The room's name, as JSON.
+    pub name: &'a str,
+    pub bot: &'a str,
+    pub sender: Sender<'a>,
+    /// The room, the message and what was said before it, as JSON.
+    pub context: &'a str,
+    /// The messenger that the turn is also posted to, if it is.
+    pub seen_through: Option<&'a str>,
+    /// The command that answers.
+    pub reply: &'a str,
+    /// No further bot is reached from here.
+    pub last_hop: bool,
+}
+
+pub fn room(room: &Room) -> String {
+    let sender = match room.sender {
+        Sender::Person => part("room", "person").to_owned(),
+        Sender::Bot(from) => fill(part("room", "bot"), &[("from", from)]),
+        Sender::Guest(messenger) => fill(part("room", "guest"), &[("messenger", messenger)]),
+    };
+    let seen = room
+        .seen_through
+        .map(|messenger| fill(part("room", "seen"), &[("messenger", messenger)]));
+    let last = if room.last_hop {
+        part("room", "last")
+    } else {
+        ""
+    };
+    let values = [
+        ("name", room.name),
+        ("bot", room.bot),
+        ("sender", sender.as_str()),
+        ("context", room.context),
+        ("seen", seen.as_deref().unwrap_or_default()),
+        ("reply", room.reply),
+        ("last", last),
+    ];
+    fill(part("room", ""), &values)
+}
+
+/// What a bot reads of a message from a messenger: `message` is who wrote
+/// it, where, and what, as JSON.
+pub fn guest(messenger: &str, link: &str, message: &str) -> String {
+    fill(
+        part("guest", ""),
+        &[
+            ("messenger", messenger),
+            ("link", link),
+            ("message", message),
+        ],
+    )
+}
+
+/// How an answer to another bot gets back.
+pub enum Back<'a> {
+    /// With the last message of the turn.
+    Last,
+    /// With a command, `command reply <bot> '<answer>' --answers <id>`.
+    Command {
+        command: &'a str,
+        bot: &'a str,
+        id: &'a str,
+    },
+}
+
+/// What a bot reads when another one asks it something: `request` is the
+/// question as a JSON string.
+pub fn request(from: &str, request: &str, back: &Back) -> String {
+    let back = match back {
+        Back::Last => fill(part("request", "last"), &[("from", from)]),
+        Back::Command { command, bot, id } => fill(
+            part("request", "command"),
+            &[("command", command), ("bot", bot), ("id", id)],
+        ),
+    };
+    fill(
+        part("request", ""),
+        &[("from", from), ("request", request), ("back", &back)],
+    )
+}
+
+/// What the bot that asked reads: `block` is what was asked and what came
+/// of it, as JSON.
+pub fn answered(bot: &str, how: &str, cut: &str, block: &str) -> String {
+    fill(
+        part("request", "answered"),
+        &[("bot", bot), ("how", how), ("cut", cut), ("block", block)],
+    )
+}

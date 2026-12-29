@@ -53,7 +53,7 @@ const STACK = "center", HOME = "home", WORK = "work", VIEWS = "work-view", MAIN 
 const FACES = { top: SideTop, side: SideList, foot: SideFoot, head: Head, tabs: PanelTabs, crew: Crew, work: WorkHead, over: WorkOver };
 const START = { kind: "page", id: "home", t: 0 };
 // `autonomy`: null until the person chooses, which is what the daemon gives a new bot by itself.
-const BLANK = { harness: "claude", members: [], host: null, folder: null, autonomy: null, main: false, packs: ["everyday"], shape: null, color: null };
+const BLANK = { harness: "claude", members: [], host: null, folder: null, autonomy: null, main: false, packs: ["core", "everyday"], shape: null, color: null };
 const PAGES = { home: ["Overview", "mods/bots/home.svg"], automations: ["Automations", "mods/workspace-chrome/clock.svg"], safety: ["Safety", "mods/workspace-chrome/circle-check.svg"], search: ["Search", "mods/workspace-chrome/search.svg"] };
 const keyOf = (at) => `${at.kind}:${at.id}`;
 const SLACK = 16; // the padding under the last line, which showing it leaves out

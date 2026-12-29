@@ -817,7 +817,7 @@ fn a_forgotten_fact_is_gone_everywhere_and_running_bots_are_told() {
 
     // The running bot hears of it with its next turn, once, by the id it knew it by.
     let next = rig.say("b", &b, "And now?");
-    assert!(next.contains("[nightherd] Since last turn: the fact f-2 was taken out of memory at the person's wish: do not use or repeat what it said"), "{next}");
+    assert!(next.contains("\nSince last turn: the fact f-2 was taken out of memory at the person's wish: do not use or repeat what it said"), "{next}");
     assert!(!next.contains("Quillfeather"), "{next}");
     assert!(!rig.say("b", &b, "Again?").contains("taken out of memory"));
     // The one that forgot it knows, and one that does not run has nothing to unlearn.
@@ -1083,14 +1083,14 @@ fn the_tools_are_the_bots_own_and_need_no_question() {
 }
 
 #[test]
-fn the_prompt_has_the_rules_first_and_about_six_kilobytes_of_memory() {
+fn the_prompt_has_the_rules_first_and_memory_within_its_budget() {
     let rig = Rig::new();
     rig.bot("a", json!({}));
     rig.ok("soul.write", json!({"bot": "a", "text": "You are Ada."}));
     // Nothing known: nothing said of it.
     let bare = told(&rig, "a");
     assert!(
-        !bare.contains("standing preferences") && !bare.contains("What you know about the person"),
+        !bare.contains("# The person's standing preferences") && !bare.contains("What you know about the person"),
         "{bare}"
     );
     // The base prompt says how to remember, and the guide names the tools.
@@ -1102,7 +1102,7 @@ fn the_prompt_has_the_rules_first_and_about_six_kilobytes_of_memory() {
         "{bare}"
     );
 
-    let long = "가".repeat(60);
+    let long = "가".repeat(40);
     for n in 0..25 {
         rig.advance(1_000);
         rig.ok(
@@ -1140,10 +1140,10 @@ fn the_prompt_has_the_rules_first_and_about_six_kilobytes_of_memory() {
         "{text}"
     );
     let memory = at("# Who you are") - at("# The person's standing preferences")
-        + at("# Tools in Nightherd")
+        + at("# Skills")
         - at("# What you know about the person");
     assert!(
-        (5_000..=memory::told::MAX_TOLD_BYTES + 700).contains(&memory),
+        (2_500..=herdr_bot_daemon::prompt::budget::RULES + herdr_bot_daemon::prompt::budget::MEMORY).contains(&memory),
         "{memory}"
     );
     // All rules and the profile, the newest of the rest, and a word that there is more.

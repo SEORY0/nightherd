@@ -46,6 +46,10 @@ const PROTOCOL: [&str; 13] = [
     "--strict-mcp-config",
 ];
 
+/// Whether claude finds the tools of MCP servers by a search of its own
+/// before it can call them (`true`, `auto`, `false`).
+const TOOL_SEARCH: &str = "ENABLE_TOOL_SEARCH";
+
 /// What a claude that runs this daemon leaves in the environment. With these the
 /// new one would take itself for a part of it.
 pub(crate) const NOT_INHERITED: [&str; 9] = [
@@ -95,6 +99,14 @@ impl HarnessAdapter for ClaudeAdapter {
         command.current_dir(&spec.cwd);
         for name in NOT_INHERITED {
             command.env_remove(name);
+        }
+        // claude may hold back what the tools of an MCP server take until it
+        // has searched for them. The daemon's are few and named in the bot's
+        // prompt, so a bot calls one straight away, and that first call
+        // fails. They are declared in full, unless whoever started the daemon
+        // or the bot's own environment says otherwise.
+        if std::env::var_os(TOOL_SEARCH).is_none() {
+            command.env(TOOL_SEARCH, "false");
         }
         command.envs(&spec.env);
 

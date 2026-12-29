@@ -79,7 +79,7 @@ fn a_question_waits_for_the_person_and_their_answer_is_a_message() {
     assert_eq!(rig.notices(), Vec::<Value>::new());
 
     let read = rig.deliver("ada", &t);
-    assert_eq!(read, "[herdr] The person answered your question \"What would you like to call me? You can change it later.\": C. Night Owl");
+    assert_eq!(read, "[nightherd] The person answered your question \"What would you like to call me? You can change it later.\": C. Night Owl");
     // The history has all that a card needs, with the answer alone, too.
     let entries = rig.entries("ada");
     let of = |event: &str, kind: &str| entries.iter().find(|e| e["event"] == event && e["message"]["kind"] == kind).unwrap()["message"].clone();
@@ -118,10 +118,10 @@ fn a_question_that_is_passed_over_allows_nothing() {
     assert_eq!((&skipped["message"]["text"], skipped["message"]["choice"].get("picked")), (&json!("Skipped"), None));
     assert_eq!(rig.ok("choice.skip", json!({"id": first}))["duplicate"], true);
     let read = rig.deliver("ada", &t);
-    assert!(read.starts_with("[herdr] The person passed over your question \"Send it now?\". That is no answer, and allows nothing"), "{read}");
+    assert!(read.starts_with("[nightherd] The person passed over your question \"Send it now?\". That is no answer, and allows nothing"), "{read}");
     assert!(read.ends_with("(1 more of your questions still wait for them.)"), "{read}");
     rig.picks(&second, &[1]).unwrap();
-    assert_eq!(rig.deliver("ada", &t), "[herdr] The person answered your question \"To whom?\": B. Mira");
+    assert_eq!(rig.deliver("ada", &t), "[nightherd] The person answered your question \"To whom?\": B. Mira");
 }
 
 #[test]
@@ -134,7 +134,7 @@ fn other_things_go_on_while_a_question_waits() {
     // That was no answer of the person's.
     assert_eq!((rig.open().len(), &rig.open()[0]["id"]), (1, &json!(id)));
     rig.picks(&id, &[0]).unwrap();
-    assert_eq!(rig.deliver("ada", &ada), "[herdr] The person answered your question \"Which name?\": A. Noa");
+    assert_eq!(rig.deliver("ada", &ada), "[nightherd] The person answered your question \"Which name?\": A. Noa");
 }
 
 #[test]
@@ -244,7 +244,7 @@ fn what_somebody_outside_began_stays_so_with_the_answer() {
     let reads = || {
         rig.advance(1_000);
         let read = rig.deliver("ada", &t);
-        let id = read.rsplit_once("[herdr message ").and_then(|(_, id)| id.strip_suffix(']'));
+        let id = read.rsplit_once("[nightherd message ").and_then(|(_, id)| id.strip_suffix(']'));
         rig.ok("bot.prompt", json!({"bot": "ada", "message_id": id}));
         read
     };

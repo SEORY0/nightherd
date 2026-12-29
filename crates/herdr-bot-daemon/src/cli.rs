@@ -81,13 +81,16 @@ Bots
       --about <text>        what it is for, in a line: for lists and the main bot
       --color <color>       teal, or #rrggbb: what it is shown in
       --shape <shape>       circle, drop, star...: what it looks like in the app
-      --packs <pack,...>    skills of the app that it has beside its own: see library
+      --packs <pack,...>    skills of the app that it has beside its own: see
+                            library. Default: core, which every bot begins with.
+                            What you name here is all it has, so name core too
+                            to keep it
       --reply-tools         a bot in a terminal whose program has no tools of the
                             daemon may call the harmless ones from blocks in its
                             answers. Off unless you say so; --no-reply-tools ends it
   bot update <id> [the same options]
                             an empty --model, --cwd, --about, --color, --shape or
-                            --packs clears it,
+                            --packs clears it (--packs= also switches core off),
                             --label key= removes one,
                             --no-command goes back to the harness's own program
   bot list
@@ -97,7 +100,8 @@ Bots
                             unknown, and whether its program reported that, the
                             daemon followed it (tracked), or took it from a still
                             screen (inferred)
-  bot context <id>          what it is told of its part, persona, memory and skills
+  bot context <id>          what it is told before anything else: how to work, the
+                            person's rules, who it is, what is known, skills, tools
   bot start <id>            open its session or start its terminal if it has none
       [--restart]           end the running one first
       [--new]               end the running one, and begin a new conversation in
@@ -155,7 +159,7 @@ Messages
                             every message, delivery step and answer, oldest first
   reply <bot> <text>        record what a bot answered (text - reads standard input);
                             claude and codex do it by themselves. --answers <id>:
-                            to the message with [herdr message <id>] at its end
+                            to the message with [nightherd message <id>] at its end
   reply <text>              run by a bot itself: the answer of its present turn.
                             In a session it takes the place of its last words
       [--bot <id>]          for you, in place of that bot

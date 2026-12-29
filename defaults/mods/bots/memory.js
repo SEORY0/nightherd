@@ -16,7 +16,7 @@ const HINTS = {
   memory: "What it should know in every conversation. It can suggest additions.",
 };
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
-const DONE = { applied: "Applied", undone: "Undone", rejected: "Rejected" };
+const DONE = { applied: "Applied", undone: "Undone", rejected: "Rejected", shared: "Shared with all bots" };
 const RULES = {
   ignore_instructions: "tells it to ignore instructions", new_identity: "gives it another identity", hide_from_person: "tells it to hide something from you",
   fake_role: "poses as a system message", send_secrets: "sends secrets somewhere", run_download: "runs something it downloads",
@@ -126,6 +126,8 @@ export class MemoryPage {
       if (asked !== this.asked) return;
       this.data = {
         soul, memory, skills: skills.skills ?? [], held: skills.held ?? [], problems: skills.problems ?? [],
+        // The names of the skills that all bots share. Null from a daemon that has none to share.
+        shared: Array.isArray(skills.shared) ? [...skills.shared, ...(skills.shared_problems ?? []).map((one) => ({ name: one.id }))].map((one) => one.name) : null,
         pending, past: changes.filter((c) => c.state !== "pending"), facts,
       };
       this.error = null;
@@ -409,14 +411,23 @@ export class MemoryPage {
     const outside = change.from === "[file]", busy = this.host.doing.has(`change:${change.id}`), wrong = warnings(change);
     const act = (verb) => (_e, cx) => this.act(cx, `change:${change.id}`, "change", verb, this.id, change.id);
     const what = change.after === null ? "removes" : change.subject.startsWith("skill:") && change.before === null ? "adds" : "changes";
+    // A skill that a bot suggests can be every bot's instead of its own: that is the person's choice.
+    // Not with a daemon from before, which would not know what is asked of it.
+    const shareable = !outside && change.subject.startsWith("skill:") && change.after !== null && Boolean(this.data.shared);
+    // A shared one of that name is replaced only when the person says so.
+    const replaces = shareable && this.data.shared.includes(change.subject.slice("skill:".length));
+    const share = (_e, cx) => this.act(cx, `change:${change.id}`, "change", "approve", this.id, change.id, "--shared", ...(replaces ? ["--force"] : []));
     const title = outside ? `An edit outside Nightherd ${what} ${subjectName(change.subject)}` : `${bot.name} suggests this: it ${what} ${subjectName(change.subject)}`;
     return plate(this.ui, t).id(`bots-change-${change.id}`).p(13).gap(9).when(wrong.length > 0, (el) => el.border_color(t.blocked))
       .child(div().text_size(13).line_height("19px").font_medium().text_color(t.foreground).child(title))
       .when(Boolean(change.summary), (el) => el.child(div().text_size(12).line_height("18px").text_color(t.muted).child(change.summary)))
       .children(wrong.map((line) => div().text_size(12).text_color(t.blocked).child(line)))
       .child(this.changed(t, change))
-      .child(h_flex().gap(8)
+      // Three buttons are wider than a narrow panel.
+      .child(h_flex().flex_wrap().gap(8)
         .child(this.host.button(t, `bots-approve-${change.id}`, "Accept", act("approve"), { primary: true, off: busy }))
+        .when(shareable, (el) => el.child(this.host.button(t, `bots-share-${change.id}`, replaces ? "Replace for all bots" : "Accept for all bots", share, { off: busy })
+          .tooltip(replaces ? "All your bots share a skill of this name already. This one takes its place" : "Keep it as a shared skill that every bot has")))
         .child(this.host.button(t, `bots-reject-${change.id}`, outside ? "Take it back" : "Reject", act("reject"), { off: busy })));
   }
 

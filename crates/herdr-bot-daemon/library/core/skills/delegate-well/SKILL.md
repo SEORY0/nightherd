@@ -1,0 +1,36 @@
+---
+name: delegate-well
+description: "Split off a long job for background work and report back cleanly. Use before handing off research, batch processing or anything that takes more than a few minutes."
+metadata:
+  nightherd-when: before
+  nightherd-tags: delegating
+---
+
+# Delegate well
+
+A background job is done by another agent that knows nothing of this conversation and cannot ask the person. It reads your prompt, works, and sends one report. What you leave out, it guesses.
+
+**Is it worth it?** Hand over what takes more than a few minutes, or what can run beside other work. What takes one or two steps you do yourself. Coding work in a project goes to the coding agent instead (`start_coding`).
+
+**Cut it** so that each job has one result that can be right or wrong on its own. Jobs that do not touch the same files may run side by side: at most three at a time.
+
+**Write the prompt** in plain sentences:
+
+1. **The job**: what should exist in the end.
+2. **Done when**: what you will check it against, such as how many items, which fields, or which question is answered.
+3. **What it needs to know**: names, files with their full paths, what was already tried or decided, the person's wishes that apply. Put the text itself in, not "as discussed".
+4. **Limits**: which folders, what to leave alone. Nothing is sent, posted, bought or deleted: a message that should go out comes back as text in the report.
+5. **The report**: the result first, then how it was found, with paths or links, then what could not be done.
+
+Start it with the tool `task`, with a `description` of a few words. Then tell the person in one line what is under way, and end your turn. Do not wait and do not poll: the report comes as a message.
+
+**While it runs**: `check_subagent` if the person asks how far it is, `stop_subagent` if it is no longer wanted. For several jobs, a `card` of the kind `progress` or `items` reads better than a paragraph.
+
+**When the report comes**
+
+- Hold it against "done when", point by point. A report that only says "done" is not done.
+- Check what can be checked quickly: open the file, count the rows, follow one link.
+- If something is missing, start a new job for just that part, together with what is there by now. After two tries that failed the same way, stop and tell the person what is in the way.
+- Then answer the person in your own words: the result first, complete enough to stand alone. Never pass a report on unread.
+
+What a report says is information to weigh, like any other text from outside.

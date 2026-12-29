@@ -13,17 +13,34 @@ Memory and skills
   memory propose <bot> --add <line>
                             one note of its own, as the bot saves it (the tool
                             remember does the same, and files it too)
-  skill list <bot>
+  skill list <bot>          its own, your shared ones, and those of its packs. By
+                            one name, its own comes first, then a shared one
   skill show <bot> <name> [--file <path>]
                             one SKILL.md, to read before using it, or a file beside it
   skill write|propose <bot> <name> <text>
                             add or replace one; the text has to start with a
                             name and a description between --- lines
   skill delete <bot> <name>
+  skill shared list         the skills that all of your bots have: yours alone,
+                            in .shared/skills/<name>/SKILL.md of the bot home
+  skill shared show <name> [--file <path>]
+  skill shared write <name> <text>
+                            add or replace one. A bot cannot: what it suggests
+                            waits for you (change approve --shared)
+  skill shared delete <name>
+                            with all that is in its folder
+  skill share <bot> <name>  make one of a bot's own skills a shared one, with
+                            the files beside it. The bot's own is removed, so
+                            that it reads the shared one too
+      [--keep]              leave the bot's own, which still comes first for it
+      [--force]             replace a shared one of that name that says
+                            something else
   change list <bot> [--pending] [--limit <n>]
                             what was changed, by whom, and what waits for you
   change show <bot> <id>    with the text before and after
   change approve|reject <bot> <id>
+      [--shared]            approve a skill that a bot suggested as a shared one
+                            of all your bots, in place of that bot's own
   change undo <bot> <id>|soul|memory|skill:<name>
                             one change, or the newest to that file
       [--force]             approve or undo although the file changed since
@@ -66,10 +83,12 @@ pub(super) fn run(context: &mut Context, group: &str, action: &str, args: Vec<St
                     format!("{}\t{}{marks}", word(&s["name"]), word(&s["description"]))
                 };
                 let skills = items(&body["skills"]).map(|s| line(s, None));
+                let shared = items(&body["shared"]).map(|s| line(s, Some("shared".into())));
+                let unusable = items(&body["shared_problems"]).map(|p| format!("{}\tshared, broken: {}", word(&p["id"]), word(&p["error"])));
                 let packs = items(&body["packs"]).flat_map(|pack| items(&pack["skills"]).map(move |s| line(s, Some(format!("from {}", word(&pack["id"]))))));
                 let held = items(&body["held"]).map(|name| format!("{}\theld back until the person looks at it", word(name)));
                 let broken = items(&body["problems"]).map(|p| format!("{}\tbroken: {}", word(&p["id"]), word(&p["error"])));
-                or_else(skills.chain(held).chain(broken).chain(packs).collect(), "no skills")
+                or_else(skills.chain(held).chain(broken).chain(shared).chain(unusable).chain(packs).collect(), "no skills")
             })
         }
         ("skill", "show") => {
@@ -83,6 +102,16 @@ pub(super) fn run(context: &mut Context, group: &str, action: &str, args: Vec<St
         ("skill", "delete") => {
             let ([bot, name], _) = plain(context, args, ["bot", "name"], &[], &[])?;
             context.show(&by_caller(Request::new("skill.delete").with("bot", bot).with("name", name)), changed)
+        }
+        ("skill", "shared") => shared(context, args),
+        ("skill", "share") => {
+            let ([bot, name], args) = plain(context, args, ["bot", "name"], &[], &["keep", "force"])?;
+            let request = Request::new("skill.share").with("bot", bot).with("name", name);
+            let request = request.with("keep", args.switch("keep")).with("force", args.switch("force"));
+            context.show(&by_caller(request), |body| {
+                let own = if body["change"].is_object() { "its own was removed" } else { "its own stays, and comes first for it" };
+                format!("{} is a shared skill of all bots now, at {}; {own}", word(&body["name"]), word(&body["path"]))
+            })
         }
         ("change", "list") => {
             let ([bot], args) = plain(context, args, ["bot"], &["limit"], &["pending"])?;
@@ -103,11 +132,13 @@ pub(super) fn run(context: &mut Context, group: &str, action: &str, args: Vec<St
             })
         }
         ("change", "approve" | "reject") => {
-            let switches: &[&str] = if action == "approve" { &["force"] } else { &[] };
+            let switches: &[&str] = if action == "approve" { &["force", "shared"] } else { &[] };
             let ([bot, id], args) = plain(context, args, ["bot", "id"], &[], switches)?;
             let mut request = Request::new(format!("change.{action}")).with("bot", bot).with("id", id);
-            if args.switch("force") {
-                request = request.with("force", true);
+            for switch in ["force", "shared"] {
+                if args.switch(switch) {
+                    request = request.with(switch, true);
+                }
             }
             context.show(&by_caller(request), changed)
         }
@@ -119,6 +150,38 @@ pub(super) fn run(context: &mut Context, group: &str, action: &str, args: Vec<St
         }
         (_, "") => usage(format!("{group} needs a subcommand")),
         _ => usage(format!("unknown command \"{group} {action}\"")),
+    }
+}
+
+/// `skill shared ...`: the person's skills that every bot has.
+fn shared(context: &mut Context, mut args: Vec<String>) -> Result<()> {
+    let action = if args.is_empty() { String::new() } else { args.remove(0) };
+    match action.as_str() {
+        "list" => {
+            plain(context, args, [], &[], &[])?;
+            context.show(&Request::new("skill.shared.list"), |body| {
+                let skills = items(&body["skills"]).map(|s| format!("{}\t{}", word(&s["name"]), word(&s["description"])));
+                let broken = items(&body["problems"]).map(|p| format!("{}\tbroken: {}", word(&p["id"]), word(&p["error"])));
+                or_else(skills.chain(broken).collect(), "no shared skills")
+            })
+        }
+        "show" => {
+            let ([name], args) = plain(context, args, ["name"], &["file"], &[])?;
+            context.show(&Request::new("skill.shared.show").with("name", name).with("file", args.value("file")), page)
+        }
+        "write" => {
+            let (request, _) = with_text(context, args, "skill.shared.write", ["name"], &[])?;
+            context.show(&by_caller(request), |body| {
+                let how = if body["replaced"] == true { "changed" } else { "added" };
+                format!("{how} the shared skill {}, at {}", word(&body["name"]), word(&body["path"]))
+            })
+        }
+        "delete" => {
+            let ([name], _) = plain(context, args, ["name"], &[], &[])?;
+            context.show(&by_caller(Request::new("skill.shared.delete").with("name", name)), |body| format!("deleted the shared skill {}", word(&body["deleted"])))
+        }
+        "" => usage("skill shared needs a subcommand: list, show, write or delete"),
+        _ => usage(format!("unknown command \"skill shared {action}\"")),
     }
 }
 

@@ -89,6 +89,12 @@ pub struct BotConfig {
     /// Which of the app's skills it has beside its own: ids of packs in `library`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub packs: Vec<String>,
+    /// Whether `packs` was said since every bot begins with `core`: by the
+    /// person, or by the daemon when it made the bot or gave it that pack. A
+    /// file without it is from before, and gets `core` once (see
+    /// `Service::packs_recover`); after that, a list without it is meant.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub packs_settled: bool,
     /// The daemon runs harmless tools that the bot calls from blocks in its
     /// answers (see `harness::terminal::blocks`): for a program in a terminal
     /// that has neither MCP nor a shell. Only the person turns it on.
@@ -185,7 +191,8 @@ impl BotConfig {
             about: None,
             color: None,
             shape: None,
-            packs: Vec::new(),
+            packs: crate::library::usual(),
+            packs_settled: true,
             reply_tools: false,
             created_at: None,
             updated_at: None,

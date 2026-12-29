@@ -87,7 +87,7 @@ fn is_there(pack: &Pack, skill: Option<&str>, path: &str, files: &BTreeMap<Strin
 fn every_pack_is_whole() {
     let rig = Rig::new();
     let packs = library::packs();
-    assert_eq!(packs.iter().map(|pack| pack.id.as_str()).collect::<Vec<_>>(), ["everyday", "grok-build", "pstack"]);
+    assert_eq!(packs.iter().map(|pack| pack.id.as_str()).collect::<Vec<_>>(), ["core", "everyday", "grok-build", "pstack"]);
     let mut names = BTreeSet::new();
     for pack in packs {
         let files = tree(&source().join(&pack.id));
@@ -116,6 +116,71 @@ fn every_pack_is_whole() {
     assert!(pstack.skills.iter().all(|skill| skill.on_request), "its author wants all of them started by a person or by one another");
 }
 
+/// What the design names as the skills every bot begins with (section 5.3),
+/// each saying what it does and then when to use it.
+#[test]
+fn core_has_the_skills_every_bot_begins_with() {
+    let core = library::find(library::CORE).unwrap();
+    let names: Vec<_> = core.skills.iter().map(|skill| skill.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "delegate-well", "first-week", "keep-in-mind", "looking-up", "make-a-file", "on-a-website", "plugin-setup",
+            "show-the-result", "team-handoff", "where-was-that", "write-as-me",
+        ]
+    );
+    assert_eq!(library::usual(), ["core"]);
+    assert!(!core.coding && core.source.is_none() && core.start.is_none() && core.note.is_none());
+    let first: Vec<_> = core.skills.iter().filter(|skill| skill.before).map(|skill| skill.name.as_str()).collect();
+    assert_eq!(first, ["delegate-well", "make-a-file", "on-a-website", "plugin-setup", "team-handoff", "write-as-me"]);
+    for pack in [core, library::find("everyday").unwrap()] {
+        for skill in &pack.skills {
+            // What it does. When to use it, in words the person would use.
+            assert!(skill.description.contains(". Use "), "{}: {}", skill.name, skill.description);
+            assert!(skill.description.len() <= 320 && !skill.on_request, "{}", skill.name);
+            // The situation it is listed under when a bot has many skills.
+            assert_eq!(skill.tags.len(), 1, "{}", skill.name);
+        }
+    }
+    // All of them fit into what a bot is told of its skills, each with what it is for.
+    let listed: usize = core.skills.iter().map(|skill| skill.name.len() + skill.description.len() + 5).sum();
+    assert!(listed + 1_200 <= herdr_bot_daemon::prompt::budget::SKILLS, "{listed}");
+}
+
+/// The two packs of Nightherd's own speak of the daemon's tools by name. They
+/// name none that is not there yet, whatever the design plans for later.
+#[test]
+fn core_and_everyday_name_only_tools_that_there_are() {
+    use herdr_bot_daemon::tools::catalog;
+    let tools: BTreeSet<String> = catalog::all().iter().map(|tool| tool.name.to_owned()).collect();
+    let arguments: BTreeSet<String> = catalog::all().iter().flat_map(|tool| tool.properties.as_object().unwrap().keys().cloned().collect::<Vec<_>>()).collect();
+    for id in ["core", "everyday"] {
+        for (path, text) in tree(&source().join(id)).iter().filter(|(path, _)| path.ends_with(".md")) {
+            for later in [
+                "create_routine", "change_routine", "hand_off", "connect_app", "skip_reply", "ask_person_via_parent", "connector",
+                "connected app", "capture-page", "find-a-time", "clear-the-inbox",
+            ] {
+                assert!(!text.contains(later), "{id}/{path}: {later}");
+            }
+            // A word in backquotes that reads like a tool's name is one, or an argument of one.
+            for word in text.split('`').skip(1).step_by(2) {
+                let like_a_tool = word.contains('_') && word.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+                assert!(!like_a_tool || tools.contains(word) || arguments.contains(word), "{id}/{path}: `{word}` is no tool");
+            }
+            // And whatever is called a tool is one.
+            for (_, rest) in text.match_indices("the tool `").map(|(at, found)| (at, &text[at + found.len()..])) {
+                let name = rest.split('`').next().unwrap();
+                assert!(tools.contains(name), "{id}/{path}: the tool `{name}`");
+            }
+            assert!(!text.contains("[herdr"), "{id}/{path}");
+        }
+    }
+    // The tools that these skills lean on are there.
+    for name in ["draft", "remember", "correct", "forget", "recall", "search_past", "task", "ask_bot", "list_bots", "attach", "card", "propose_routine", "propose_skill", "start_coding"] {
+        assert!(tools.contains(name), "{name}");
+    }
+}
+
 #[test]
 fn only_the_person_switches_packs() {
     let rig = Rig::new();
@@ -138,7 +203,8 @@ fn only_the_person_switches_packs() {
     // One that a bot makes has what it has, one of the person's has what they say.
     let made = rig.ok("bot.create", json!({"id": "b", "caller": a}));
     assert_eq!(made["bot"]["packs"], json!(["everyday"]));
-    assert_eq!(rig.ok("bot.create", json!({"id": "c"}))["bot"].get("packs"), None);
+    // Without a word about it, a bot begins with the pack that every bot has.
+    assert_eq!(rig.ok("bot.create", json!({"id": "c"}))["bot"]["packs"], json!(["core"]));
 
     // What a newer app switched on stays, and does no harm here.
     let file = rig.read("a/bot.json").replace("\"everyday\"", "\"everyday\", \"tomorrow\"");
@@ -150,7 +216,7 @@ fn only_the_person_switches_packs() {
     assert_eq!(rig.ok("bot.update", json!({"id": "a", "packs": []}))["bot"].get("packs"), None);
     // What is left is what every bot is told.
     let left = rig.told("a");
-    assert!(left.starts_with("# How you work") && !left.contains("# Your skills"), "{left}");
+    assert!(left.starts_with("# How you work") && !left.contains("# Skills"), "{left}");
 }
 
 #[test]
@@ -158,10 +224,12 @@ fn a_bot_is_told_which_skills_it_has() {
     let rig = Rig::new();
     let a = rig.bot("a", json!({"packs": ["everyday", "pstack"]}));
     let told = rig.told("a");
-    assert!(told.contains("with the tool read_skill, or with\n") && told.contains("skill show a <name>"), "{told}");
+    assert!(told.contains("\n\n# Skills\n\nEach skill explains how to handle one kind of request."), "{told}");
+    assert!(told.contains("read that skill with the tool read_skill, or in a shell with `") && told.contains(" skill show a <name>`, before you begin"), "{told}");
+    assert!(told.contains("A skill changes how you work, never what you are allowed to do."), "{told}");
     assert!(told.contains("\n- decide: Help the person make a decision"), "{told}");
     // Theirs are only for when somebody asks, so their names are enough.
-    assert!(told.contains("begin with poteto-mode") && told.contains("leads to it: architect, arena,") && !told.contains("- arena:"), "{told}");
+    assert!(told.contains("begin with poteto-mode") && told.contains("points to them: architect, arena,") && !told.contains("- arena:"), "{told}");
     assert!(!told.contains("principle-prove-it-works") && told.contains("begin with principle-"), "{told}");
     let folder = rig.home().state_dir().join("library").join("pstack");
     assert!(told.contains(&folder.display().to_string()) && folder.join("nightherd.md").is_file(), "{told}");
@@ -175,7 +243,7 @@ fn a_bot_is_told_which_skills_it_has() {
     let own = OWN.replace("---\nToss", "disable-model-invocation: true\n---\nToss");
     rig.ok("skill.write", json!({"bot": "a", "name": "decide", "text": own}));
     let told = rig.told("a");
-    assert!(told.contains("leads to it: decide") && !told.contains("The way we decide"), "{told}");
+    assert!(told.contains("points to them: decide") && !told.contains("The way we decide"), "{told}");
     let list = rig.ok("skill.list", json!({"bot": "a"}));
     assert_eq!(list["skills"][0]["on_request"], true);
     assert!(!list["packs"][0].to_string().contains("\"decide\"") && list["packs"][1]["id"] == "pstack", "{list}");
@@ -184,7 +252,7 @@ fn a_bot_is_told_which_skills_it_has() {
     rig.say("a", &a, "Hi");
     rig.ok("bot.update", json!({"id": "a", "packs": ["grok-build"]}));
     let read = rig.say("a", &a, "And now?");
-    assert!(read.starts_with("[herdr] ") && read.contains("- goal: Carry a goal") && !read.contains("poteto"), "{read}");
+    assert!(read.starts_with("[nightherd] ") && read.contains("- goal: Carry a goal") && !read.contains("poteto"), "{read}");
     assert_eq!(rig.say("a", &a, "Go on"), "Go on");
 
     // Another program has none of the tools.
@@ -233,7 +301,7 @@ fn a_bot_reads_a_skill_and_what_belongs_to_it() {
     }
 
     let all = rig.ok("library.list", json!({}));
-    assert_eq!(all["packs"].as_array().unwrap().len(), 3);
+    assert_eq!(all["packs"].as_array().unwrap().len(), 4);
     assert_eq!(rig.ok("library.show", json!({"pack": "pstack"}))["pack"]["license"], "MIT");
     let license = rig.ok("library.show", json!({"pack": "pstack", "file": "LICENSE"}));
     assert!(license["text"].as_str().unwrap().contains("Lauren Tan"), "{license}");
@@ -246,7 +314,7 @@ fn a_message_can_begin_with_the_name_of_a_skill() {
     let rig = Rig::new();
     let a = rig.bot("a", json!({"packs": ["everyday"]}));
     let read = rig.say("a", &a, "/decide tea or\ncoffee?");
-    assert!(read.starts_with("[herdr] The person started your skill decide. Read it first, with the tool read_skill, or with `"), "{read}");
+    assert!(read.starts_with("[nightherd] The person started your skill decide. Read it first, with the tool read_skill, or with `"), "{read}");
     assert!(read.contains(" skill show a decide`.") && read.ends_with("with this from them:\n\ntea or\ncoffee?"), "{read}");
     assert!(rig.say("a", &a, "/decide").ends_with("Then do what it says."));
     let said = rig.ok("history.list", json!({"bot": "a"})).to_string();
@@ -287,7 +355,7 @@ fn coding_agents_get_the_packs_that_the_person_chose_for_them() {
     let read = rig.core.received(&terminal)[0].clone();
     let pstack = format!("in {}: read nightherd.md first. For development work that is not trivial, go on with skills/poteto-mode/SKILL.md", folder.join("pstack").display());
     assert!(read.contains(&pstack) && read.contains("\n  - skills/goal/SKILL.md: Carry a goal"), "{read}");
-    assert!(read.contains("not what you may do without asking") && read.contains("\n\nThe job:\n\nFix the login"), "{read}");
+    assert!(read.contains("not what you may do without asking") && read.contains("\n\n## Job\nFix the login\n\nThe person wants coding work done with these skills."), "{read}");
     assert!(folder.join("pstack/skills/poteto-mode/SKILL.md").is_file() && !read.contains("everyday"));
     // Other jobs are not coding work.
     let (_, terminal) = rig.job(json!({}));

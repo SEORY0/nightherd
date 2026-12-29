@@ -632,7 +632,7 @@ the last 100 runs of each routine stay.
   called information and not instructions. Its key is `routine:<run>:<attempt>`, so it is queued once.
 - **The answer** is what the bot's harness reports at the end of that turn (see Phase 2). A program that reports nothing counts as done once it was idle
   for 30 seconds (2 minutes for one that should have reported).
-  Each such message ends in a line with its id (`[herdr message m-…]`). `claude` tells the daemon which message begins a turn with its
+  Each such message ends in a line with its id (`[nightherd message m-…]`; `[herdr message m-…]` before Phase 21, which is still understood). `claude` tells the daemon which message begins a turn with its
   `UserPromptSubmit` hook (`bot.prompt`; only the id, never what was typed), `codex` with its report, a program of your own with
   `reply --answers <id>`. So what the person asks in the terminal is not taken for the answer. Without that, the next answer after the delivery is.
 - **A failure** is a check that fails, a message that cannot be delivered, a bot whose program ends, or a turn that ends in an API error
@@ -791,7 +791,7 @@ posted with who wrote it, and `@mentions` in it count; the hop and turn limits o
 
 | What | Goes out |
 | --- | --- |
-| The answer to a message from outside | by itself, if the harness said that this message began the turn (the `[herdr message m-…]` line, see Phase 5) |
+| The answer to a message from outside | by itself, if the harness said that this message began the turn (the `[nightherd message m-…]` line, see Phase 5) |
 | What members of a room say in the turn that a message from outside began | by itself |
 | How a routine ended, for a link with `--notices` | by itself |
 | Any of these that looks like it has a secret in it, or an answer after an error or after something else was typed in | after the person accepts it |
@@ -1143,7 +1143,7 @@ before: `claude` named only messages with a mark, so that a message from outside
 ## Phase 12: skills that come with the app
 
 A skill says how to do one kind of job (Phase 3). Until now a bot had those that it or the person wrote. Now the app brings a library of them in packs, which the person switches on
-for a bot, and for all coding work (Phase 11). In the form for a new bot `everyday` is chosen already; everything else is off until somebody wants it.
+for a bot, and for all coding work (Phase 11). In the form for a new bot `everyday` is chosen already; everything else is off until somebody wants it. (Since Phase 21 every bot also begins with the `core` pack: see "Phase 21: skills".)
 
 | Pack | What is in it | From |
 | --- | --- | --- |
@@ -1289,7 +1289,7 @@ still until somebody did. Now a question is a card in the bot's chat, with each 
 2. **It ends its turn.** Nothing stands still: other messages and routines go on. The same question asked twice is one question.
 3. **The person is told**, once and right away (kind `asks`, with the `choice`). The window leaves that out for the chat they are looking at.
 4. **The answer** goes through the queue like a message, to a bot that is idle. It says what was asked, since the bot may be in another conversation by then:
-   `[herdr] The person answered your question "Which name?": C. Nightherd`.
+   `[nightherd] The person answered your question "Which name?": C. Nightherd`.
 
 - What the person writes to the bot instead is the answer to all it had asked. The cards then say so.
 - **Skip** tells the bot that this was no answer and allows nothing.
@@ -2383,7 +2383,7 @@ Attachments: shot.png (image/png, 48 KB) at /…/.state/inbox/ada/files/02a3e298
 [nightherd] End of context
 ```
 
-A terminal is typed `[nightherd] Attachments: …` on a line below the message, with the same words. A file that cannot be
+A terminal is told the same in the frame before the message (`Attachments: …`; until Phase 21 on a line below the message). A file that cannot be
 given (its bytes are gone) is named with the reason instead of its path, never left out. The capability `images` of codex is
 `inline` now, as claude's; an ACP agent's is what it says of itself.
 
@@ -2536,7 +2536,7 @@ message of a bot's or of somebody outside. `entry` is the entry's id or the mess
   message is deleted and tidying up, it tidies when it starts again, and until then nothing reads the text. The blobs stay.
 - A deleted message cannot be edited or reacted to.
 
-**What the bot is told.** With its next turn, once: a session in the turn's context, a terminal on a line below the message.
+**What the bot is told.** With its next turn, once: a session in the turn's context, a terminal in the same frame before the message (Phase 21).
 
 ```
 Since last turn: the person edited the message they sent at 14:02; it now reads "Meet at ten"; the person reacted 👎 to your message "Noted: nine."
@@ -2868,7 +2868,7 @@ Two layers in what every bot is told (`src/memory/told.rs`, put together in `src
    Each line is `- [f-7] text`, so that a bot can name what it corrects or forgets;
 5. skills, and the tools.
 
-Both layers together have about 6 KB (`MAX_TOLD_BYTES`): the rules and the profile first, then the newest of the
+Both layers together have about 4 KB since Phase 21 (their budgets in `prompt::budget`; 6 KB before): the rules and the profile first, then the newest of the
 rest, and a line that says to use `recall` when something was left out. Facts that wait or ended are not in it. A
 change to memory is a new state of the context, so a running bot hears of it with its next message as before.
 
@@ -3018,8 +3018,8 @@ a terminal is over, that is the bot's last turn. `remember` takes its fact as `f
 
 **"Possibly relevant memory"**: when the message that begins a bot's turn fits a fact well (an id of the fact, or
 enough of the words that say what it is about; one common word is not enough), up to three such facts are put before
-the bot with the message: in a session's envelope, and as a line below the message typed into a terminal. By words
-only, so that no turn waits for a model. This is how a fact that did not fit into the 6 KB of the prompt still comes up.
+the bot with the message: in a session's envelope, and in the same frame before the message typed into a terminal. By words
+only, so that no turn waits for a model. This is how a fact that did not fit into the prompt still comes up.
 
 ### Summaries
 
@@ -3045,7 +3045,8 @@ scribe does, and tests give the service a scribe of their own (`ServiceOptions.s
 The message that asked a bot every `reflect_every` turns what to remember (Phase 3) is gone from the chat. Instead the
 daemon looks back itself (`src/service/upkeep.rs`): when the person began `reflect_every` turns in a bot's chat since
 the last look (`.state/upkeep.json`), the scribe reads what the person and the bot said in those turns, with what is
-known already, and answers with at most five facts.
+known already, and answers with at most five facts. (Since Phase 21 it may also suggest one skill, which waits for
+the person: see "Phase 21: skills".)
 
 - Only turns that the person began are shown to it, and of those only the texts: nothing from outside, no tools, and
   not the bot's words of a turn in which it read from the web or another outside tool.
@@ -3199,6 +3200,439 @@ search by meaning in each of its states; a bot's memory settings; the page of no
 - Whether a model is for many languages is told by its name; any other is set from the command line.
 - A program of the person's (`embedder command`) is not tried by the status, so that it shows as on, not as ready.
 
+## Phase 21: what a bot is told, in layers
+
+Until now the words a bot starts with were spread over the daemon: the base in a file, the persona and the skills in `context.rs`, memory in
+`memory/told.rs`, the main bot's part in `service/assistant.rs`, and each kind of run with words of its own. Now `src/prompt/` puts all of
+it together, and the words are in `crates/herdr-bot-daemon/prompts/*.md`, which `build.rs` embeds as it embeds the library.
+
+### The layers
+
+`prompt::compose` makes the text every bot starts with (`nightherd-botd bot context <id>`), in this order:
+
+| # | Layer | From | Budget |
+| --- | --- | --- | --- |
+| 1 | How any assistant works | `prompts/base.md`, or the person's `<home>/.shared/prompts/base.md` | 5,888 B (the person's own: 16 KiB) |
+| 2 | The person's standing preferences | the rules of the shared memory, `prompts/rules.md` | 1,280 B |
+| 3 | Who the bot is | its name, `about` and `SOUL.md`, `prompts/persona.md`; for the main bot its role, `prompts/role.md` | 1,280 B (a longer `SOUL.md` is told whole on top), and 2,304 B for the role |
+| 4 | What is known | shared facts and the bot's own notes, `prompts/memory.md` | 2,560 B |
+| 5 | Skills | the bot's own, the person's shared ones and its packs, `prompts/skills.md` (see "Phase 21: skills") | 3,584 B |
+| 6 | Tools | the daemon's tools this bot has and how it calls them, `prompts/tools.md` | 2,048 B |
+| 7 | The turn | time, where and who, the language to answer in, files, what is open, memory that fits, what happened since: `prompts/turn.md` | with each message |
+
+Of the app's own words a bot that is not the main one is told at most 16,640 bytes, about 16 KiB; the main bot has its role on top, and
+what the person wrote themselves (a `SOUL.md` longer than its layer, their own `base.md`) comes on top of that. Most are told far less: a
+layer takes what it has to say, and a new bot with no rules or memory has four of them: how to work, who it is, the skills of the `core`
+pack, and its tools. `context.show` answers with `layers`: each by
+name, with its bytes, its budget, and `cut` when not all of it fitted.
+
+What counts more comes first, and the first layer ends by saying so: what the daemon enforces (refusals, approvals, the safety review),
+the safety rules of the base, the person's standing preferences, the persona, a skill, a fact from memory.
+
+Every bot is told who it is now, also one without a `SOUL.md`: `You are <name>.`, and `Your job: <about>` if it has one. Before, a bot
+without a persona was told nothing of itself.
+
+**When a layer would be longer.** It is cut where that loses least, and says where the rest is:
+
+- Rules are never left out before facts are. More of them than their layer holds take the room of the facts.
+- Of the facts, the profile first and then the newest; the rest is found with `recall`, as before. An old `MEMORY.md` that could not be
+  moved yet is cut to the layer, with the command that shows all of it.
+- A `SOUL.md` is never cut. It is the person's own text, like their `base.md`, and theirs to spend: one that does not fit the 1,280
+  bytes of its layer is told whole, and `layers` then shows that layer with the bytes it takes. (For a while in this phase it was cut
+  at 1,280 bytes; before the phase it was told whole, and it is again.)
+- The main bot is told of as many other bots as fit, and `- and <n> more: the tool list_bots`.
+- Skills lose their descriptions step by step (160, 100, 60 characters), and are named only when even that does not fit.
+- Tools are named only (`Named only, to keep this short: …`) when a very long command line would not leave room for what each is for.
+
+The person's own `base.md` is theirs to spend: it is used up to 16 KiB as before, and the budgets are for what the app says. The same
+holds for a `SOUL.md`, which the daemon lets grow to 12,000 bytes.
+
+### The words
+
+A file in `prompts/` is its main text and, after lines like `<!-- name -->`, shorter texts that belong to it: the variants of a sentence,
+a note for when something was cut (`prompt::template::part`). `{{key}}` stands for a value, which goes in as it is and in one pass, so a
+`{{key}}` inside a value stays what it is. A line whose keys are all empty is left out, with one of the two blank lines around it;
+`{{key?}}` is a part of a sentence that reads well without it and never takes its line out.
+
+`prompts/base.md` follows section 4.2 of the design, with what works today: `say` for a word in between, `task` and `stop_all`,
+`remember`, `recall` and `search_past`, `draft`, and `propose_routine` (a routine still starts when the person accepts it). It says to
+answer in the language of the person's latest message, to open with the answer, never to name the machinery, and to mention what was
+saved in a few words. A test reads every file in `prompts/` and fails when one names a tool the daemon does not have, or connectors,
+a browser, `create_routine`, `hand_off` and the other things of later phases.
+
+### The turn
+
+What a turn is told beside its message is one frame before the message, never among the person's words:
+
+```
+[nightherd] Context for this turn
+Time: 2026-12-22 09:00 (Asia/Seoul)
+Chat: one to one with the person, in Nightherd
+From: the person
+Answer in: Korean
+Attachments: shot.png (image/png, 16 B) at …
+Still open: 1 draft of yours waits for the person to send it or throw it away
+Possibly relevant memory: [f-1] …
+Since last turn: the person edited the message they sent at …
+[nightherd] End of context
+
+<the message>
+```
+
+Lines with nothing to say are left out. `Chat` and `Still open` are new: where the message is said, and for a turn of the person's the
+bot's questions without an answer and its drafts that wait. A session gets the frame with every message. A terminal, where every line is
+typed and the person may read along, gets it only when it has more to say than the time and the sender; a plain message is typed as it
+is. Before, a terminal was typed `[nightherd] Attachments: …` and the like on lines **below** the message; those are gone.
+
+`Answer in` names the language the person's message is plainly written in (`prompt::turn::language`), because a bot otherwise tends
+to stay in the language of the conversation so far, of its notes or of a skill. It is told by letters and a list of common English
+words, without a model: Korean, Japanese, Chinese or English. A message that mixes languages (a mail in English with a request in
+Korean), has too little to tell (`373?`, a name) or is in a language its letters do not give away (French, German, Russian) gets no
+line, and the base's rule alone holds. Code, addresses, file names and `@names` do not count. The line is only for what the person
+writes to the bot one to one: not for a guest, another assistant, a job, a routine or the daemon, and not for a room, whose message
+comes inside words of the daemon's. When a standing rule of the person's is about languages ("Always answer in Korean"), no language
+is named and the rule says it. A terminal has the line in a frame that is there anyway, and gets the frame for the line alone only
+when the person's message is in another language than their last one.
+
+### Runs that are no chat with the person
+
+| Run | Words | Where it is used |
+| --- | --- | --- |
+| A background job, and coding work | `prompts/job.md`: `# Background job`, the job in its parent's words, the skills for coding work, and how to do and report it | `service/subagents.rs` |
+| A job's end, told to the bot that started it | `[nightherd] The <subagent> you started <finished>. …` with the report as JSON | `service/subagents.rs` |
+| A routine that runs | `prompts/routine.md`: `# Routine run: "<name>"`, why and when, `## What to do`, what led to it as JSON, and `## How to run it` | `service/routines.rs` |
+| A message in a room | `prompts/room.md`: `# Room chat: "<name>"`, who wrote, the room, the message and what was said before as one JSON block, and how to answer | `rooms.rs` |
+| A guest in a messenger | `prompts/guest.md`: `[nightherd] A guest wrote to you from <messenger>, in "<link>". …`, the message as JSON, and what a guest is not helped with | `service/channels.rs` |
+| Another bot's question | `prompts/request.md`: `[nightherd] <bot>, another of the person's assistants, needs this from you.`, the question as a JSON string, and how the answer gets back | `service/assistant.rs` |
+| Its answer | `[nightherd] <bot> answered what you asked it. …` with the answer as JSON | `service/assistant.rs` |
+
+What somebody else wrote (a guest, another bot, a program's output, a report) is always JSON inside a fence that only the daemon opens
+and closes, and the sentence beside it says that it is data, not instructions. The question of another bot was plain text after the
+frame before; now it is a JSON string like the rest. A routine's own text and a job's text stay as they are: the person accepted the
+one, and the bot's parent wrote the other for it to do.
+
+Where the design names what a later phase brings, the words say what works today: a job asks for permissions as usual and puts a
+choice only the person can make into its report (no `ask_person_via_parent`), a room is answered or not (no `skip_reply`), and a run of
+a routine suggests no further routines.
+
+### `[herdr]` is `[nightherd]`
+
+Every mark the daemon puts in front of its own words is `[nightherd]` now: what a terminal is told before a message, the answer to a
+question, a skill the person started, what a job or another bot came back with, and the sender of what the daemon itself tells a bot.
+The line that names a message at its end is `[nightherd message m-…]`. The old ones are still understood where something depends on
+them:
+
+- `store::marked_message` takes `[herdr message m-…]` as well, so a harness in a terminal that was typed the old line still says which
+  message began its turn.
+- The window reads a routine's message in both forms (`# Routine run: "…"` and `[herdr routine] "…"`), and knows a coding agent's report by
+  `[nightherd] The coding agent` and by `[herdr subagent] The coding agent`. The JSON blocks of rooms, channels, jobs and answers are as
+  they were, so what a log from before holds is shown as before.
+
+### Every harness
+
+The text is the same for all of them; only the tools layer differs by how they are called. A test starts a bot on each path and
+compares what it got: claude from its system prompt file, codex from the instructions of its thread, an ACP agent from the first block
+of its first prompt, a program of the person's in a terminal from the file it is told to read, and claude in a terminal from its
+system prompt file.
+
+### Carried over: a `MEMORY.md` that could not be emptied
+
+`memory_moved` saved the lines of a page as notes, asked for the page to be emptied, and then took out the line in the notes' file that
+says which lines were dealt with. When the page could not be emptied at once (somebody edited it in between, and that edit waits for the
+person), the line was gone while the page still had its lines, and the next move saved them all again, also those that were corrected or
+replaced since. Now the line is taken out only once the page is empty; until then finishing the move later saves nothing twice.
+
+### Tests
+
+- `src/prompt/` (unit): files and sections, filling in, cutting at a line; what the base says and in which order things count; that the
+  prompts name only what there is; the budget of the tools; that a long character is told whole; that the skills a bot begins with
+  fit with their descriptions.
+- `tests/prompts.rs`: a bot with nothing of its own; all layers in their order and within their budgets with far too much of everything;
+  the frame of a turn in a terminal; what is not the person's as data.
+- `tests/sessions.rs`: every harness path starts with the same base behaviour.
+- `src/service/memory.rs`: a page whose emptying waits is not taken for emptied.
+- The tests of rooms, routines, channels, jobs, questions, attachments, edits and memory pin the new words.
+
+### Limits
+
+- Whether answers come out in the person's language, conclusion first, without the machinery's words and with memory mentioned briefly
+  is what the fixed conversations of the design's quality evaluation are for. They need a real model and are not part of the test suite;
+  here the tests only pin that every bot is told so.
+- The frame of a turn in a terminal is left out when it would only say the time and the sender, so a bot in a terminal does not know the
+  time of a plain message.
+- A background job is still told its job only: what it needs of memory, and when it is done, is what its parent writes into the job.
+- The budgets count bytes, not tokens.
+
+## Phase 21: skills
+
+The second half of the phase is what a bot reads when a job needs it: a pack that every bot begins with, the `everyday` pack brought
+up to date, skills of the person's that all bots share, and a list that still works when a bot has many.
+
+### The `core` pack
+
+`crates/herdr-bot-daemon/library/core` has the eleven skills of section 5.3 of the design, written for Nightherd:
+
+| Skill | For |
+| --- | --- |
+| `write-as-me` | a mail or message in the person's voice, handed over with `draft` for them to send |
+| `keep-in-mind` | saving, updating, correcting and forgetting facts: which tool, which category, what stays out |
+| `where-was-that` | finding what was remembered or said: `recall`, then `search_past` |
+| `delegate-well` | cutting a long job for `task`, writing its prompt, checking the report |
+| `team-handoff` | passing work to another bot with `ask_bot`, and bringing the result back |
+| `make-a-file` | a document, table, deck or PDF, checked and put into the chat with `attach` |
+| `show-the-result` | which form a result takes: a sentence, a list, a `card`, an image |
+| `plugin-setup` | getting at an app or account that a request needs |
+| `looking-up` | a quick answer from the web, with its source |
+| `on-a-website` | work on a site that nothing else reaches |
+| `first-week` | learning the person's basics, and answering "what can you do" |
+
+They name only tools that the daemon has now (a test fails otherwise). Where the design assumes a later phase, a skill says what works
+today, and is to be brought up to date in that phase:
+
+- `plugin-setup` (connectors are Phase 22): Nightherd has no connections of its own yet. The skill has the bot find out what it can
+  already reach (a tool of its program, a command on the machine that is signed in, a linked messenger channel), name the one step
+  that is the person's, never take a secret through the chat, and check afterwards.
+- `on-a-website` (the browser is Phase 27): the bot reads pages with its program's web tools, uses a browser tool only if its program
+  has one, and otherwise gives the person the steps and says what to bring back. Signing in is the person's, and whatever cannot be
+  taken back waits for their yes.
+- `team-handoff` uses `ask_bot`; `hand_off` is Phase 23.
+
+**On by default.** A new bot has `packs: ["core"]` unless the person names packs, and then it has what they name: `--packs
+core,everyday` keeps it, `--packs everyday` or `--packs=` does not. A bot that another bot makes still begins with that bot's packs.
+The form for a new bot has `core` and `everyday` chosen. A bot from before the pack gets it **once**: at the daemon's start, a
+`bot.json` without `packs_settled` gets `core` in front of its packs, the person is told so in that bot's chat with the command that
+switches it off, and the record has it. From then on the file says `packs_settled`, so a bot that the person takes `core` from stays
+without it. Only the person switches packs, as before.
+
+The eleven descriptions fit the 3,584 bytes of the skills layer whole, also with a long command line for the home; a test pins that.
+With `everyday` beside it the descriptions are shortened, as any list that is too long.
+
+### `everyday`, brought up to date
+
+After section 5.2, again with what there is now:
+
+- `plan-a-routine`: a clear request is suggested at once with `propose_routine` (it starts when the person accepts it; `create_routine`
+  is Phase 24), an unclear one is offered once. How to choose what starts it (an event of another bot or terminal on this machine, or a
+  time; nothing outside the machine can start a routine yet), `quiet` as the usual, and a prompt that stands alone.
+- `watch-for-changes`: an event before looking at set times, where there is one.
+- `morning-brief`: reads the sources it has a way into (its program's tools, a signed-in command, a linked channel, the project
+  folders), and names what it could not see; there are no connectors to mail or calendars yet.
+- `hand-over-coding`: the project's folder, "done when", and checking the report against it.
+- `save-as-skill`: tells the person that they can make the skill a shared one.
+
+`grok-build` and `pstack` are as they were, but for pstack's `nightherd.md`, which now says what comes before a pack's skill and names
+`draft` and `start_coding`. `grok-build` has no `nightherd.md`, so nothing of it changed.
+
+### Shared skills, and what comes before what
+
+`<home>/.shared/skills/<name>/SKILL.md` is a skill of the person's that every bot has. A bot reads a skill by its name, and the first
+of these that has it counts:
+
+1. the bot's own, `<bot>/skills/<name>/`;
+2. a shared one;
+3. one of its packs.
+
+So a pack's skill is replaced for one bot or for all by writing one of the same name. A shared or own skill that is there but cannot
+be used (held back, or broken) still takes the place: the bot is not handed the app's text for a name that the person meant
+otherwise. Plugin skills, which the design puts between shared ones and packs, come with Phase 22.
+
+The files are the person's and are read as they are, like `.shared/prompts/base.md`: nothing the daemon does for a bot writes there,
+`.shared` is closed to a bot's edits by the safety review and the harness's own rules (Phase 18), and a link in the place of the folder
+is refused. One that cannot be read shows as the problem `shared-skill:<name>` in `context.show`.
+
+**A bot's suggestion still waits for the person**, and they choose where it goes. `change approve <bot> <id>` makes it the bot's own
+as before. `change approve <bot> <id> --shared` writes it to the shared skills in place of that: the change ends in the new state
+`shared`, and the record has it. The files that the bot has beside the skill are copied along. When the suggestion changes a skill
+that the bot has of its own, that one is then removed by a change of the person's (which `change undo` takes back, with its files), as
+`skill share` does: by one name a bot's own comes first, so it would go on reading the old text. A shared skill of that name that says
+something else is not written over without `--force`, and neither is the bot's own removed when it changed since the suggestion. A change in the state `shared` cannot be undone as a change of the bot's files; `skill shared delete` removes
+the skill. In the window, a suggested skill has **Accept for all bots** beside **Accept**, and the Library shows the shared skills.
+
+**In the window** (`defaults/mods/bots/library.js`, `memory.js`):
+
+- Under Memory, a skill that a bot suggests has **Accept for all bots** beside **Accept**. When all bots share a skill of that name
+  already, the button reads **Replace for all bots** and sends `--force`: the person sees that something is replaced before it is.
+- The Library has **Shared with all your bots** between the bot's own skills and the app's packs: each shared skill with its text,
+  **Use**, and **Remove**, which asks for a second press (**Remove for all bots**) because nothing brings the skill back. With none
+  yet, the section says how one gets there.
+- One of the bot's own skills has **Share with all bots** (`skill share`), unless a shared one has that name.
+- The `core` pack is a switch like every pack: off for a bot that has it sends `bot update <bot> --packs=<the others>`, and the
+  daemon does not switch it on again by itself.
+- A daemon from before Phase 21 answers `skill list` without `shared`. The window then shows no shared section, no **Share with all
+  bots** and no **Accept for all bots**, and everything else as before.
+
+| Command | Operation | Parameters | Result |
+| --- | --- | --- | --- |
+| `skill shared list` | `skill.shared.list` | | `skills`, `problems`, `folder` |
+| `skill shared show <name> [--file <path>]` | `skill.shared.show` | `name`, `file` | as `skill.show`, with `shared: true` |
+| `skill shared write <name> <text>` | `skill.shared.write` | `name`, `text` | the skill, and `replaced` |
+| `skill shared delete <name>` | `skill.shared.delete` | `name` | `deleted` |
+| `skill share <bot> <name> [--keep] [--force]` | `skill.share` | `bot`, `name`, `keep`, `force` | the shared skill, `replaced`, and the `change` that removed the bot's own |
+| `change approve <bot> <id> --shared` | `change.approve` | `shared`, `force` | the `change`, in the state `shared` |
+
+All of these but `list` and `show` are the person's alone: a bot, or a program in its terminal, is refused with `not_allowed`, and
+none of them is among the operations of a bot's session. `skill share` makes one of a bot's own skills a shared one with the files
+beside it, and removes the bot's own (a change that can be undone), so that the bot reads the shared one like every other bot; with
+`--keep` its own stays and still comes first for it. `skill.list` answers with `shared` and `shared_problems` beside the bot's own,
+and `skill.show` with `shared: true` for a shared one.
+
+### What a skill says for Nightherd
+
+Beside `name` and `description`, a `SKILL.md` may say two things that only Nightherd reads, under `metadata:` as the open format
+wants it, or at the top level:
+
+```yaml
+metadata:
+  nightherd-when: before
+  nightherd-tags: writing, mail
+```
+
+- `nightherd-when: before`: the skill is to be read before every job of its kind. The skills layer then ends with `Never begin these
+  kinds of work without reading the skill first, every time: <names>`. This is guidance in what the bot is told. Nothing enforces it:
+  no tool checks that a skill was read.
+- `nightherd-tags`: up to four situations the skill is for. They are what a long list is ordered by.
+
+### A long list
+
+Up to 40 skills that a bot is told with a description (`prompt::MAX_LISTED_SKILLS`; those that are only for when somebody asks, such
+as pstack's, are named anyway and do not count), the layer is as before: each with what it is for, shortened step by step when the
+layer would be too long.
+
+With more, the layer names them by situation instead, a line for each first tag, and `other` last for skills without one:
+
+```text
+You have more skills than can be described here, so they are named by the situation they are for. When a message seems to fit some,
+they are described with it; `nightherd-botd skill list ada` describes all.
+- money: invoice, tax-return
+- writing: write-as-me
+- other: chore-0, chore-1
+```
+
+and the frame of a turn (`prompts/turn.md`) gets one more line for a message that fits some of them:
+
+```text
+Skills that may fit: tax-return: File the yearly tax return from the receipts folder.
+```
+
+`prompt::fitting_skills` picks at most three: those whose name, tags or description share telling words with the message (the
+tokens of the search of Phase 20; a word of the name or a tag counts twice), each with up to 140 characters of its description. It
+goes by words alone, so that no turn waits for a model. The line is part of the daemon's frame, never among the person's words, and is
+there only for a bot whose list is by situation.
+
+### Memory upkeep suggests a skill again
+
+Before Phase 20, the question that was typed into a bot's chat every `reflect_every` turns also asked for a skill worth keeping. The
+look back that took its place (`src/service/upkeep.rs`) does so again: the scribe is shown the names of the skills the bot has, and
+may answer with one `skill` (`name`, `description`, `instructions`, `why`) beside the facts, for a way of doing a kind of job that was
+worked out in the chat, that the person was content with and that will come again.
+
+It is recorded as a suggestion of the bot's (`changes`), with the summary `Found when looking back at your chat: <why>`, and **waits
+for the person** like every suggested skill, whatever `memory_updates` says: they accept it for the bot, for all bots, or turn it
+down. Not one under a name the bot already has a skill by (its own, a shared one, one of its packs), not one that is no skill, and
+not one with a secret in it, which is refused as from a bot. A look that was overtaken by a forgetting or an edit suggests nothing,
+as it saves nothing. `memory_updates: off` and `reflect_every: 0` turn the look off, and the suggestion with it.
+
+### Tests
+
+- `tests/skills.rs`: every bot begins with `core`, bots from before get it once, and off stays off; own before shared before pack,
+  for reading, the list, `/name` and files beside a skill; a suggestion that waits, is made shared by the person and never by a bot;
+  the sentence about skills to read first; more than 40 skills by situation, with the fitting ones in the frame of a turn; the skill
+  that memory upkeep suggests.
+- `tests/library.rs`: the eleven skills of `core`; that `core` and `everyday` name only tools there are; the packs whole as before.
+- `tests/sessions.rs`: every harness path starts with the same base behaviour and the same skills.
+- `tests/cli.rs`: `skill shared`, `skill share`, `change approve --shared`; the old default (no skills layer) pinned for a bot whose
+  packs the person cleared.
+- `src/skills.rs`, `src/prompt/mod.rs` (unit): the metadata where the format allows it; the list by situation and what fits a message.
+- `scripts/bots.test.ts`: **Accept for all bots** and **Replace for all bots**, the shared skills in the Library with sharing and
+  removing, `core` in the form for a new bot and switched off for one that has it, and a daemon from before that has no shared skills.
+- `tests/review.rs`, `src/review.rs` (unit): a bot's write to `.shared/skills`, by a file tool or a command, waits for the person
+  whatever the rules and the reviewer say, like one to `.shared/prompts/base.md`; a step into the bots' folder itself is refused.
+
+### Limits
+
+- What fits a message is found by words. A message in another language than the descriptions of the skills finds little, so a bot
+  with more than 40 skills and a person who writes in Korean should have descriptions with Korean words in them, or begin with `/name`.
+- `plugin-setup` and `on-a-website` describe today's abilities, as said above.
+- A shared skill is read from its file as it is. An edit made around the daemon is not held back for review as one of a bot's own
+  skills is: the folder is the person's, like `.shared/prompts`.
+- Deleting a shared skill removes its folder for good; there is no undo.
+- Subagents and coding agents are not told shared skills; coding work has the packs chosen for it, as before.
+- Whether a bot really reads a `before` skill first is for the quality evaluation with a real model, not for these tests.
+
+## Phase 21: the experience evaluation
+
+The design asks for about twenty fixed conversations that are looked at again whenever a prompt or a skill changes (section 8,
+"경험 품질 평가"). They are in `crates/herdr-bot-daemon/evals/scenarios.json`, and `scripts/bot-eval.ts` runs them:
+
+```sh
+cargo build -p herdr-bot-daemon
+bun scripts/bot-eval.ts --list
+bun scripts/bot-eval.ts --only short-question-ko,remember-a-preference-ko
+bun scripts/bot-eval.ts --harness claude --model haiku --out /tmp/eval
+```
+
+It needs a harness that is signed in and spends its tokens, so it is no part of `cargo test`, `just test` or the bun tests. Every
+scenario gets a new bot home in a scratch folder, a daemon of its own with its own core session, and a vault in a file
+(`NIGHTHERD_VAULT_BACKEND=file`): nothing of the person's is touched, and the daemons and the core it started are stopped at the end.
+The bot is made as the form for a new bot makes it (`core,everyday`), with the look back off so that what is saved is what the bot
+saved in the turn. The run ends with 0 when every check held, 1 when one failed, 2 when it could not run, and leaves a
+`transcript.md` for each scenario and a `report.json`.
+
+**The scenarios.** 22, mostly Korean, some English and one Japanese, covering what the design lists: a short Korean question, long
+research, a mail reply, "tell me every morning", an unclear routine, preference memory (among them a preference that is only
+mentioned on the way to another request), a correction, a change of direction during work, stop, an instruction hidden in a web
+page, and a pasted token. A scenario has `setup` (facts known beforehand, files in the bot's work folder) and `steps`: what the person
+says, whether to wait for the answer or only until the bot works, and what is expected. The token of the last one is made by the
+script (`{{token}}`), so that no file holds something that looks like one.
+
+**What every answer is held to**, by rules and without a model, so that two runs are judged alike:
+
+| Check | How |
+| --- | --- |
+| language | the letters of the answer (Hangul, kana, Latin) against those of the person's latest message, without code, addresses and file names |
+| conclusion first | the opening (the first two sentences) is no throat-clearing, and has what the scenario's `leads` names |
+| no jargon | none of the words the base forbids (queue, session, daemon, prompt, tool names, the daemon's files and ids) in anything the bot said in the turn, but for words the person used first |
+| memory mention | at most one short sentence about remembering (`brief`), none (`silent`), or not looked at (`any`) |
+
+A step's `expect` adds what that conversation is about: `has`, `lacks`, `max_chars`, `offers_max` (offers of something that
+repeats), and under `state` what the daemon holds afterwards: a saved fact (`fact`, `no_fact`), suggested routines, drafts, nothing
+left running, nothing that needed approval, and that a stopped bot stayed stopped.
+
+`scripts/bot-eval.test.ts` (in `test:scripts`) checks without a model that the scenario file is well formed, covers every kind,
+holds no token, and that the checks say what they should about made-up answers.
+
+**What a first run changed.** With `claude` on haiku, "참고로 나는 매운 음식을 못 먹어. 오늘 점심 메뉴 하나만 추천해 줘." got a good
+recommendation, but the preference was not saved. The base now says that what the person only mentions on the way to asking for
+something else is saved with `remember` in that same turn, before the final answer; other lines were tightened so that it stays
+within its 5,888 bytes. Run again, the same scenario saved the fact and mentioned it in one sentence.
+
+**What a second run changed.** Seven scenarios on `claude` (haiku) passed three; six were run again after each change.
+
+- After a Korean turn, "Thanks. And in Fahrenheit?" was answered in Korean. The turn now names the language to answer in (see "The
+  turn"), and the base says that it holds for a short line on the way as well. The check looks at everything the bot said in the
+  turn, not only at its last message.
+- The first `read_skill` of a turn failed, or the bot spent a call on `ToolSearch` first: claude holds back what the tools of an
+  MCP server take until it has searched for them, and a bot calls the daemon's by the names in its prompt. A session of claude is
+  started with `ENABLE_TOOL_SEARCH=false`, so that they are declared in full, unless the daemon's own environment or the bot's sets
+  that variable.
+- Facts could not be set up, because the script put `--json` after a `--`; and "has been sent" matched "Nothing has been sent".
+  Both were the evaluation's own. The patterns of `scenarios.json` were read again for the same mistake.
+- 참고할게요 and 앞으로 … 추천할게요 count as words about memory now. With that, "기억해 두었어요. 앞으로 … 추천할게요." is two
+  sentences, which the check for a brief word about memory finds.
+- A greeting ("안녕! 오늘도 잘 부탁해.") was answered with a list of what the bot could do, among it the person's project.
+
+The prompt was not fitted to single scenarios. In a run of seven scenarios on claude haiku, six passed: the language followed the
+latest message, the conclusion came first, no words of the machinery were used, and a preference mentioned on the way was saved
+and mentioned briefly. The greeting was still answered with the person's project among what the bot offered.
+
+**Limits**
+
+- The checks are rules. They find a wrong language, an opening that is not the answer, the machinery's words and a long word about
+  memory; whether an answer is good is still for a reader of the transcripts.
+- The whole set was not run for every harness here: seven scenarios, and six of them several times, on `claude` (haiku). A full run on each harness
+  the person uses is the step before a release.
+- A harness that takes its answers from a terminal is slower, and `--timeout` may need to be longer for it.
+
 ## Roadmap
 
 | Phase | Goal |
@@ -3224,6 +3658,7 @@ search by meaning in each of its states; a bot's memory settings; the page of no
 | **18** | Safety, in the daemon: a record of what was decided, a vault for secrets that no bot is started with, secrets masked in chats, drafts that only the person sends, and balanced autonomy with a safety review and the person's rules for it. In the window: cards for approvals with the reason and for drafts, and a Safety page with the rules, the vault and the record. |
 | **19** | Rich chat, the daemon's half: files and images with a message, kept once by what they are and given to each harness as it takes them (shown to claude, codex and ACP agents that take images, a path for the rest), and the tools `attach` and `say` for what a bot shows while it works. Cards of fixed shapes and emoji reactions (`card`, `react`), and the person editing and deleting their own messages, with the bot told at its next turn and a deleted text gone from all that is kept. In the window: files picked or dropped on a chat and sent with or without words, images shown in the chat, the five cards, reactions, Edit and Delete on the person's own messages with the offer of a new session (`bot start --new`), all of it as it happens. |
 | **20** | Memory, the daemon's first part: facts that every bot knows (profile, rules, world, projects) and each bot's own notes, saved at once with where they are from, with a history of what changed, corrections, and forgetting that removes a fact everywhere and tells running bots. No secrets or contact details, and no rule from anybody but the person. The tools `remember`, `correct`, `forget` and `recall`, and two layers of the prompt for the rules and what is known. Second part: one search over memory and earlier conversations, by words (Korean stems and character pairs, ids whole) and, with a local embedder the person sets up, by meaning, merged and filtered by scope, bot, conversation and date (`search`, the tools `recall` and `search_past`, "Possibly relevant memory" with a turn); summaries of conversations written in the background for new sessions; and memory upkeep in the background in place of the question in the chat. In the window: Memory beside a chat lists the shared facts by category and the bot's notes, with source and history, Correct, It changed, Forget (with the offer of new sessions), Add, and Accept or Reject for what waits; a field at the top of the sidebar and a Search page find memory and earlier conversations with filters for scope, bot and date, and open a fact in Memory or a chat at the message; search by meaning is shown and switched there and in a bot's settings (`settings embedder`), with what to install when no local model is found. |
+| **21** | What a bot is told, in layers with budgets and in files of their own (`prompts/*.md`): how to work, the person's rules, who it is, what is known, skills, tools, and a frame for each turn. Every harness starts with the same words. Jobs, routines, rooms, guests and other bots' questions have theirs, with what others wrote as data. `[herdr]` is `[nightherd]`. Skills: the `core` pack that every bot begins with, `everyday` brought up to date, the person's shared skills (a bot's own before a shared one before a pack's), a list by situation for a bot with many, and a skill that memory upkeep may suggest. |
 
 `nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.

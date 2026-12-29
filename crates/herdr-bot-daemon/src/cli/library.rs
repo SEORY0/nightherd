@@ -6,7 +6,10 @@ pub(super) const HELP: &str = "\
 Library
   library list              packs of skills that come with the app. Switch one on
                             with `bot update <id> --packs <pack>,...`, or for all
-                            coding work with `settings set coding-packs <pack>...`
+                            coding work with `settings set coding-packs <pack>...`.
+                            core is on for every bot unless you leave it out. A
+                            bot's own skill, or a shared one of yours (see skill
+                            shared), comes before a pack's of the same name
   library show <pack> [<skill>] [--file <path>]
                             what is in one, one of its skills, or another file
 ";
