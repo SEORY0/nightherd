@@ -258,6 +258,8 @@ impl Loaded {
                 return;
             };
             match line.event {
+                // What the person took back stays gone, whatever a later line says.
+                Event::Edited if message.deleted => {}
                 Event::Edited => {
                     message.text = line.text.unwrap_or_default();
                     message.edited = true;
@@ -592,8 +594,14 @@ impl Rooms {
     /// The person changed the text of a message of theirs. Who it went to
     /// stays as it was: nothing is routed anew.
     pub fn edit_message(&mut self, id: &str, message_id: &str, text: String, now: u64) -> io::Result<RoomMessage> {
+        let known = self.message(id, message_id)?;
+        // Checked here, where the store's lock is held: an edit that comes
+        // after the deletion would put the words back.
+        if known.deleted {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("the message {message_id:?} was deleted")));
+        }
         // Refused now rather than recorded and then too long for a bot to be told.
-        let edited = RoomMessage { text: text.clone(), ..self.message(id, message_id)? };
+        let edited = RoomMessage { text: text.clone(), ..known };
         for target in edited.targets.iter().filter(|t| t.blocked.is_none()) {
             let empty = prompt(&self.loaded(id)?.room, &edited, &[], edited.via.as_ref(), &target.bot, "");
             if empty.len() + 2048 > MAX_TEXT_BYTES {
@@ -610,6 +618,11 @@ impl Rooms {
     /// The person took a message of theirs back. What it said is taken out
     /// of the transcript, also out of the lines before.
     pub fn delete_message(&mut self, id: &str, message_id: &str, now: u64) -> io::Result<RoomMessage> {
+        // Twice is once.
+        let known = self.message(id, message_id)?;
+        if known.deleted {
+            return Ok(known);
+        }
         self.append(id, now, Event::Deleted, |line| line.message_id = Some(message_id.to_owned()))?;
         self.scrub(id, message_id)?;
         self.message(id, message_id)

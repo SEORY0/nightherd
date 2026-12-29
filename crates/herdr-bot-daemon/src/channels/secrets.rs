@@ -66,13 +66,19 @@ impl Secrets {
         Self::new(messenger, tokens)
     }
 
-    pub fn forget(vault: &Vault, id: &str) -> io::Result<()> {
+    /// Takes the tokens of a connection out of the vault: those that its
+    /// messenger has, by their names. Whatever else the person keeps there
+    /// under a name that begins alike is theirs, and stays.
+    pub fn forget(vault: &Vault, id: &str, messenger: Messenger) -> io::Result<Vec<String>> {
         validate_bot_id(id)?;
-        let prefix = name(id, "");
-        for known in vault.names()?.iter().filter(|known| known.starts_with(&prefix)) {
-            vault.delete(known)?;
+        let tokens: Vec<String> = messenger.tokens().iter().map(|token| name(id, token.name)).collect();
+        let known = vault.names()?;
+        let mut gone = Vec::new();
+        for token in tokens.into_iter().filter(|token| known.contains(token)) {
+            vault.delete(&token)?;
+            gone.push(token);
         }
-        Ok(())
+        Ok(gone)
     }
 
     /// The names they have in the vault, for a record of what was used.
@@ -155,14 +161,34 @@ mod tests {
         assert_eq!(back.hide(&format!("bad {BOT}!")), "bad [token]!");
         assert_eq!(back.names("work"), ["channel.work.app", "channel.work.bot"]);
         assert_eq!(vault.names().unwrap().len(), 4);
-        Secrets::forget(&vault, "work").unwrap();
-        Secrets::forget(&vault, "work").unwrap();
+        let gone = Secrets::forget(&vault, "work", Messenger::Slack).unwrap();
+        assert_eq!(gone, ["channel.work.app", "channel.work.bot"]);
+        assert!(Secrets::forget(&vault, "work", Messenger::Slack).unwrap().is_empty());
         assert_eq!(Secrets::load(&vault, "work", Messenger::Slack).unwrap_err().kind(), io::ErrorKind::NotFound);
         // Those of another connection stay.
         assert_eq!(vault.names().unwrap(), ["channel.other.app", "channel.other.bot"]);
         assert!(made_up().save(&vault, "../out").is_err());
         // No file of its own any more.
         assert!(!home.state_dir().join("secrets").exists());
+    }
+
+    #[test]
+    fn forgetting_a_connection_leaves_what_else_the_person_keeps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = BotHome::at(tmp.path()).unwrap();
+        let vault = vault(&home);
+        made_up().save(&vault, "work").unwrap();
+        // The person's own, under names that begin as the connection's do.
+        for mine in ["channel.work.github", "channel.work", "channel.work.app.backup", "channel.workshop.bot"] {
+            vault.set(mine, "kept-by-the-person").unwrap();
+        }
+        let gone = Secrets::forget(&vault, "work", Messenger::Slack).unwrap();
+        assert_eq!(gone, ["channel.work.app", "channel.work.bot"]);
+        assert_eq!(
+            vault.names().unwrap(),
+            ["channel.work", "channel.work.app.backup", "channel.work.github", "channel.workshop.bot"]
+        );
+        assert_eq!(vault.get("channel.work.github").unwrap().as_deref(), Some("kept-by-the-person"));
     }
 
     #[test]

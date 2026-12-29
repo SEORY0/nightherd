@@ -113,11 +113,19 @@ impl Service {
         params.only(&["id", "caller"])?;
         self.person_only(&params)?;
         let id = params.text("id")?;
-        self.store().channels.delete(&id)?;
+        let messenger = {
+            let mut store = self.store();
+            let messenger = store.channels.connection(&id)?.messenger;
+            store.channels.delete(&id)?;
+            messenger
+        };
         self.hang_up(&id);
         self.turned.0.lock().unwrap().remove(&id);
-        Secrets::forget(&self.vault, &id)?;
-        self.audited(audit::PERSON, None, "secret", format!("channel.{id}.* of the connection {id}"), "deleted");
+        // Its own tokens and nothing else: other secrets of the person's may have names that begin alike.
+        let gone = Secrets::forget(&self.vault, &id, messenger)?;
+        if !gone.is_empty() {
+            self.audited(audit::PERSON, None, "secret", format!("{} of the connection {id}", gone.join(", ")), "deleted");
+        }
         Ok(json!({ "deleted": id }))
     }
 

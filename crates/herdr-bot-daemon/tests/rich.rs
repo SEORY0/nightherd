@@ -1216,6 +1216,266 @@ fn a_room_follows_edits_and_deletions_and_shows_what_its_turn_shows() {
     );
 }
 
+/// Adds a line to a log of the daemon's, numbered after its last one: what
+/// a change that came in late would have written.
+fn late_line(path: &Path, fill: impl FnOnce(&mut Value)) {
+    let log = fs::read_to_string(path).unwrap();
+    let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    let mut line = json!({"seq": last["seq"].as_u64().unwrap() + 1, "at": last["at"]});
+    fill(&mut line);
+    fs::write(path, format!("{log}{line}\n")).unwrap();
+}
+
+#[test]
+fn an_edit_that_comes_after_the_deletion_puts_nothing_back() {
+    let mut rig = Rig::new();
+    let a = rig.bot("a", json!({}));
+    rig.ok(
+        "room.create",
+        json!({"id": "r", "name": "Lab", "members": ["a"]}),
+    );
+    let sent = rig.ok(
+        "message.send",
+        json!({"bot": "a", "text": "The code is wombat-7741"}),
+    );
+    let id = sent["message"]["message_id"].as_str().unwrap().to_owned();
+    rig.deliver("a", &a);
+    rig.ok("bot.reply", json!({"bot": "a", "text": "Got it."}));
+    let posted = rig.ok(
+        "room.send",
+        json!({"room": "r", "text": "@a the door is wombat-7741"}),
+    );
+    let room_id = posted["message"]["message_id"].as_str().unwrap().to_owned();
+    rig.ok(
+        "message.delete",
+        json!({"conv": "bot:a", "entry": format!("m-{id}")}),
+    );
+    rig.ok(
+        "message.delete",
+        json!({"conv": "room:r", "entry": format!("m-{room_id}")}),
+    );
+
+    // Asked for after the deletion, it is refused, and deleting twice is once.
+    for (conv, entry) in [("bot:a", &id), ("room:r", &room_id)] {
+        let edit = json!({"conv": conv, "entry": format!("m-{entry}"), "text": "wombat-7742"});
+        assert_eq!(rig.ask("message.edit", edit).unwrap_err(), "not_found");
+        let again = json!({"conv": conv, "entry": format!("m-{entry}")});
+        assert_eq!(rig.ask("message.delete", again).unwrap_err(), "not_found");
+    }
+    // The store itself refuses, whoever asks: the look at the message and
+    // the change are one step, with nothing in between.
+    {
+        use herdr_bot_daemon::store::Store;
+        drop(rig.service.take());
+        let mut store = Store::try_open(&rig.home(), 1).unwrap().unwrap();
+        let edited = store.edit("a", &id, "wombat-7742".into(), 2);
+        assert_eq!(edited.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        let edited = store
+            .rooms
+            .edit_message("r", &room_id, "wombat-7742".into(), 2);
+        assert_eq!(edited.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert!(store.delete("a", &id, 2).unwrap().deleted);
+        assert!(
+            store
+                .rooms
+                .delete_message("r", &room_id, 2)
+                .unwrap()
+                .deleted
+        );
+    }
+    let state = rig.tmp.path().join(".state");
+    let before = (kept(&state.join("messages")), kept(&state.join("rooms")));
+
+    // A log that such an edit was written into before this was so: reading
+    // it again leaves the message deleted.
+    late_line(&state.join("messages/a.jsonl"), |line| {
+        line["event"] = json!("edited");
+        line["message"] = sent["message"].clone();
+        line["message"]["text"] = json!("The code is wombat-7742");
+        line["message"]["edited"] = json!(true);
+        line["message"]["deleted"] = json!(true);
+    });
+    late_line(&state.join("rooms/r.jsonl"), |line| {
+        line["event"] = json!("edited");
+        line["message_id"] = json!(room_id);
+        line["text"] = json!("@a the door is wombat-7742");
+    });
+    assert_ne!(before.0, kept(&state.join("messages")));
+    rig.restart();
+    let gone = |what: &str, text: String| {
+        assert!(!text.contains("wombat"), "{what}: {text}");
+    };
+    let history = rig.ok("history.list", json!({"bot": "a", "limit": 200}));
+    gone("the history", history.to_string());
+    gone(
+        "the queue",
+        rig.ok("queue.list", json!({"bot": "a", "all": true}))
+            .to_string(),
+    );
+    gone("the chat", json!(timeline(&rig, "bot:a")).to_string());
+    gone("the overview", rig.ok("overview", json!({})).to_string());
+    let room = rig.ok("room.history", json!({"room": "r"}));
+    gone("the room's history", room.to_string());
+    assert_eq!(room["messages"][0]["deleted"], true);
+    gone("the room", json!(timeline(&rig, "room:r")).to_string());
+    // And a bot that begins anew is told nothing of it.
+    let read = rig.say("a", &a, "Hello again.");
+    gone("what a reads", read);
+}
+
+#[test]
+fn a_deleted_message_of_a_room_is_not_delivered_later() {
+    let mut rig = Rig::new();
+    let a = rig.bot("a", json!({}));
+    let b = rig.bot("b", json!({}));
+    rig.ok(
+        "room.create",
+        json!({"id": "r", "name": "Lab", "members": ["a", "b"]}),
+    );
+    let sent = rig.ok(
+        "room.send",
+        json!({"room": "r", "text": "@a @b the door is wombat-7741"}),
+    );
+    let id = sent["message"]["message_id"].as_str().unwrap().to_owned();
+    rig.ok(
+        "message.delete",
+        json!({"conv": "room:r", "entry": format!("m-{id}")}),
+    );
+    let queued = |rig: &Rig, bot: &str| {
+        let all = rig.ok("queue.list", json!({"bot": bot, "all": true}));
+        all["messages"].as_array().unwrap().len()
+    };
+    assert_eq!((queued(&rig, "a"), queued(&rig, "b")), (1, 1));
+
+    // A delivery that was recorded and never queued (the daemon stopped in
+    // between) is queued when it starts. Not one of a message that is gone.
+    let transcript = rig.tmp.path().join(".state/rooms/r.jsonl");
+    late_line(&transcript, |line| {
+        line["event"] = json!("routed");
+        line["message_id"] = json!(id);
+        line["target"] = json!({"bot": "b"});
+    });
+    rig.restart();
+    assert_eq!((queued(&rig, "a"), queued(&rig, "b")), (1, 1));
+    let history = rig.ok("room.history", json!({"room": "r"}));
+    let targets = history["messages"][0]["targets"].to_string();
+    assert!(
+        targets.contains("the person deleted the message"),
+        "{targets}"
+    );
+    for (bot, address) in [("a", &a), ("b", &b)] {
+        let read = rig.say(bot, address, "Anything?");
+        assert!(
+            !read.contains("wombat") && !read.contains("[herdr room r]"),
+            "{read}"
+        );
+    }
+}
+
+#[test]
+fn a_turn_stays_the_rooms_when_its_message_is_deleted() {
+    let rig = Rig::new();
+    let a = rig.bot("a", json!({}));
+    rig.ok(
+        "room.create",
+        json!({"id": "r", "name": "Lab", "members": ["a"]}),
+    );
+    let sent = rig.ok(
+        "room.send",
+        json!({"room": "r", "text": "@a the door is wombat-7741"}),
+    );
+    let mine = format!("m-{}", sent["message"]["message_id"].as_str().unwrap());
+    rig.deliver("a", &a);
+    let own = timeline(&rig, "bot:a").len();
+    // The person takes it back while the bot is still at it.
+    let deleted = rig.ok("message.delete", json!({"conv": "room:r", "entry": mine}));
+    assert_eq!(deleted["told"], json!(["a"]));
+    let turn = timeline(&rig, "room:r")[0]["turn"].clone();
+
+    // What the bot still shows goes to the room, never into its chat with the person.
+    let work = rig.tmp.path().join("a");
+    fs::write(work.join("plan.png"), PNG).unwrap();
+    let said = rig.ok("chat.say", json!({"bot": "a", "text": "Still looking."}));
+    let attached = rig.ok("chat.attach", json!({"bot": "a", "path": "plan.png"}));
+    let card = json!({"kind": "handoff", "to": "a", "what": "The door"});
+    let shown = rig.ok("chat.card", json!({"bot": "a", "card": card}));
+    for showed in [&said, &attached, &shown] {
+        assert_eq!(showed["conv"], "room:r", "{showed}");
+    }
+    let reacted = rig.ok(
+        "chat.react",
+        json!({"bot": "a", "emoji": "👍", "message": said["entry"]}),
+    );
+    assert_eq!(reacted["conv"], "room:r");
+    // The message itself is no longer there to react to.
+    let asked = rig.ask("chat.react", json!({"bot": "a", "emoji": "👍"}));
+    assert_eq!(asked.unwrap_err(), "invalid");
+    let room = timeline(&rig, "room:r");
+    assert_eq!(room.len(), 4);
+    assert!(room.iter().all(|entry| entry["turn"] == turn), "{room:?}");
+    assert_eq!(room[0]["body"].get("reactions"), None);
+    assert_eq!(timeline(&rig, "bot:a").len(), own);
+}
+
+/// A bot's chat shows what was said in a room, and never what the room
+/// quoted around it for the bot: there is nothing of a deleted message to
+/// take out of it later.
+#[test]
+fn a_chat_never_has_what_a_room_quoted_for_its_bot() {
+    let rig = Rig::new();
+    let a = rig.bot("a", json!({}));
+    rig.ok(
+        "room.create",
+        json!({"id": "r", "name": "Lab", "members": ["a"]}),
+    );
+    let first = rig.ok(
+        "room.send",
+        json!({"room": "r", "text": "@a the door is wombat-7741"}),
+    );
+    let mine = format!("m-{}", first["message"]["message_id"].as_str().unwrap());
+    rig.deliver("a", &a);
+    rig.ok(
+        "room.send",
+        json!({"room": "r", "from": "a", "text": "Noted."}),
+    );
+    rig.ok("bot.reply", json!({"bot": "a", "text": "Done."}));
+    // The next one quotes the first for the bot.
+    rig.ok(
+        "room.send",
+        json!({"room": "r", "text": "@a and the alarm?"}),
+    );
+    let read = rig.deliver("a", &a);
+    assert!(
+        read.contains("recent_messages") && read.contains("wombat-7741"),
+        "{read}"
+    );
+    let chat = timeline(&rig, "bot:a");
+    let later = chat
+        .iter()
+        .find(|entry| entry["body"]["text"] == "@a and the alarm?");
+    assert_eq!(later.expect("the later message")["body"]["room"], "r");
+    // The quote is in the log of what the bot was told, and only there.
+    let state = rig.tmp.path().join(".state");
+    let own = fs::read_to_string(state.join("timeline/bot-a.jsonl")).unwrap();
+    assert_eq!(own.matches("wombat-7741").count(), 1, "{own}");
+    assert!(!own.contains("recent_messages"), "{own}");
+
+    rig.ok("message.delete", json!({"conv": "room:r", "entry": mine}));
+    for folder in ["timeline", "messages", "rooms"] {
+        let left = kept(&state.join(folder));
+        assert!(!left.contains("wombat"), "{folder}: {left}");
+    }
+    let chat = json!(timeline(&rig, "bot:a")).to_string();
+    assert!(
+        !chat.contains("wombat") && chat.contains("and the alarm?"),
+        "{chat}"
+    );
+    let told = rig
+        .ok("events.since", json!({"cursor": null, "wait_ms": 0}))
+        .to_string();
+    assert!(!told.contains("wombat"), "{told}");
+}
+
 #[test]
 fn a_bot_gets_a_copy_of_a_file_and_never_the_kept_bytes() {
     let rig = Rig::new();

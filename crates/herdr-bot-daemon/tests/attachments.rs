@@ -818,6 +818,68 @@ fn a_file_outside_its_folder_goes_through_the_review() {
     );
 }
 
+/// A link is judged by where it leads, and what is copied is what was judged.
+#[cfg(unix)]
+#[test]
+fn a_link_in_its_folder_is_the_file_it_leads_to() {
+    use std::os::unix::fs::symlink;
+    let rig = Rig::new();
+    // Both work in their own folders, as bots do unless they are told otherwise.
+    rig.bot("a", json!({}));
+    rig.bot("b", json!({}));
+    let own = rig.tmp.path().join("a");
+    fs::write(rig.tmp.path().join("b/MEMORY.md"), "b's own: wombat-7741").unwrap();
+    fs::create_dir_all(rig.tmp.path().join(".shared")).unwrap();
+    fs::write(
+        rig.tmp.path().join(".shared/notes.md"),
+        "shared: wombat-7741",
+    )
+    .unwrap();
+    symlink(rig.tmp.path().join("b/MEMORY.md"), own.join("notes.md")).unwrap();
+    symlink(rig.tmp.path().join(".shared/notes.md"), own.join("more.md")).unwrap();
+    symlink(rig.tmp.path().join("b"), own.join("folder")).unwrap();
+    symlink(rig.tmp.path().join(".state"), own.join("records")).unwrap();
+    for path in [
+        "notes.md",
+        "more.md",
+        "folder/MEMORY.md",
+        "records/messages/a.jsonl",
+    ] {
+        let asked = rig.ask("chat.attach", json!({"bot": "a", "path": path}));
+        assert_eq!(asked.unwrap_err(), "not_allowed", "{path}");
+    }
+    let kept = fs::read_dir(rig.tmp.path().join(".state/blobs"));
+    assert!(kept.map_or(true, |mut kept| kept.next().is_none()));
+    assert!(timeline(&rig, "a").is_empty());
+
+    // One that asks before it reads elsewhere gets nothing out by a link either.
+    let work = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    fs::write(elsewhere.path().join("data.csv"), "a,b\n").unwrap();
+    rig.bot(
+        "c",
+        json!({"working_directory": work.path(), "autonomy": "ask"}),
+    );
+    symlink(
+        elsewhere.path().join("data.csv"),
+        work.path().join("data.csv"),
+    )
+    .unwrap();
+    let asked = rig.ask("chat.attach", json!({"bot": "c", "path": "data.csv"}));
+    assert_eq!(asked.unwrap_err(), "not_allowed");
+
+    // A link that stays in its folder is a file of its folder, under the name it was called by.
+    fs::write(work.path().join("report-v2.md"), "# Report\n").unwrap();
+    symlink(
+        work.path().join("report-v2.md"),
+        work.path().join("latest.md"),
+    )
+    .unwrap();
+    let attached = rig.ok("chat.attach", json!({"bot": "c", "path": "latest.md"}));
+    assert_eq!(attached["attachment"]["name"], "latest.md");
+    assert_eq!(attached["attachment"]["bytes"], 9);
+}
+
 #[test]
 fn a_bot_says_something_while_it_works() {
     let fakes = Fakes::new("claude");

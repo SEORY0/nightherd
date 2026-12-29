@@ -153,6 +153,18 @@ impl Blobs {
     /// called. Only a regular file of at most [`MAX_BLOB_BYTES`]. The same
     /// bytes twice are kept once.
     pub fn add(&self, path: &Path, name: Option<&str>) -> io::Result<Attachment> {
+        self.add_from(path, name, false)
+    }
+
+    /// The same for a file that a bot names, after `path` was looked at:
+    /// `path` is where the file really is, without links. Only the file
+    /// that is there by exactly this name is copied. If a link was put on
+    /// the way since, nothing is.
+    pub fn add_unlinked(&self, path: &Path, name: Option<&str>) -> io::Result<Attachment> {
+        self.add_from(path, name, true)
+    }
+
+    fn add_from(&self, path: &Path, name: Option<&str>, unlinked: bool) -> io::Result<Attachment> {
         let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
         // Before it is opened: opening a pipe would wait for its other end.
         let found = fs::metadata(path).map_err(named)?;
@@ -162,11 +174,30 @@ impl Blobs {
                 path.display()
             )));
         }
-        let mut file = File::open(path).map_err(named)?;
+        let mut file = match unlinked {
+            true => open_unlinked(path),
+            false => File::open(path),
+        }
+        .map_err(named)?;
         // What was opened, in case the name leads elsewhere by now.
         let opened = file.metadata().map_err(named)?;
         if !opened.is_file() {
             return Err(invalid(format!("{} is not a file", path.display())));
+        }
+        if unlinked {
+            // Still the file that the name leads to, and the name still
+            // without a link on its way.
+            let there = fs::symlink_metadata(path).map_err(named)?;
+            let whole = fs::canonicalize(path).map_err(named)?;
+            if !there.is_file() || !same_file(&opened, &there) || whole != path {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{} leads somewhere else than when it was looked at: it is not attached",
+                        path.display()
+                    ),
+                ));
+            }
         }
         if opened.len() > MAX_BLOB_BYTES {
             return Err(too_big(path, opened.len()));
@@ -444,16 +475,93 @@ fn on_disk(name: &str) -> String {
 /// Makes the folder, unless it is there. A link in its place, wherever it
 /// leads, is taken away first: what is written below is written here.
 fn real_dir(dir: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(dir) {
-        Ok(found) if found.is_dir() => return Ok(()),
-        Ok(_) => fs::remove_file(dir)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    real_dir_made(dir, |dir| fs::create_dir(dir))
+}
+
+/// [`real_dir`], with how the folder is made. Something that appears in its
+/// place while it is made is looked at like anything that was there before:
+/// it is never taken for the folder unseen.
+fn real_dir_made(dir: &Path, make: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+    // More than once only while something keeps putting things there.
+    for _ in 0..8 {
+        match fs::symlink_metadata(dir) {
+            Ok(found) if found.is_dir() => return Ok(()),
+            Ok(_) => fs::remove_file(dir)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        match make(dir) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
     }
-    match fs::create_dir(dir) {
-        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
-        _ => Ok(()),
+    let error = format!(
+        "{} keeps being replaced by something that is no folder",
+        dir.display()
+    );
+    Err(io::Error::new(io::ErrorKind::PermissionDenied, error))
+}
+
+/// Whether both are the same file on the disk.
+#[cfg(unix)]
+fn same_file(one: &fs::Metadata, other: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    one.dev() == other.dev() && one.ino() == other.ino()
+}
+
+/// As far as Windows says without more than the standard library asks of
+/// it: the same size, made and changed at the same time.
+#[cfg(not(unix))]
+fn same_file(one: &fs::Metadata, other: &fs::Metadata) -> bool {
+    one.len() == other.len()
+        && one.modified().ok() == other.modified().ok()
+        && one.created().ok() == other.created().ok()
+}
+
+/// Opens a file for reading by exactly this name: where the system can say
+/// so, never through a link that is in its place.
+#[cfg(unix)]
+fn open_unlinked(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // A pipe in its place would otherwise wait for its other end.
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_unlinked(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
+/// The bytes of an image that `bot` was given at `path` (see [`Blobs::give`]),
+/// to go into a message. The copy is the bot's own, so by now anything may
+/// be there. Only a file of its own is read, no link and nothing larger than
+/// an image in a message is, and only bytes that are the ones that were
+/// kept (`sha256`) are returned: nothing else that the daemon can read ever
+/// goes out this way.
+pub fn read_given(path: &Path, sha256: &str) -> io::Result<Vec<u8>> {
+    let changed = || invalid("it is no longer the file that was given");
+    let found = fs::symlink_metadata(path)?;
+    if !found.is_file() || found.len() > MAX_INLINE_IMAGE_BYTES {
+        return Err(changed());
     }
+    let file = open_unlinked(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(changed());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_INLINE_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    let hash = ring::digest::digest(&SHA256, &bytes);
+    let hash: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    if bytes.len() as u64 > MAX_INLINE_IMAGE_BYTES || hash != sha256 {
+        return Err(changed());
+    }
+    Ok(bytes)
 }
 
 /// Whether the file at `place` is a file of its own with exactly these bytes.
@@ -885,6 +993,118 @@ mod tests {
         assert_eq!(fs::read(&place).unwrap(), PNG);
         assert_eq!(blobs.give("ada", &first).unwrap(), place);
         assert!(blobs.give("ada", &second).unwrap().ends_with("two.png"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_appears_while_a_folder_is_made_is_not_taken_for_it() {
+        use std::cell::Cell;
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        let dir = tmp.path().join("files");
+        // Somebody is quicker, once: a link is there when the folder is made.
+        let raced = Cell::new(0);
+        real_dir_made(&dir, |dir| {
+            raced.set(raced.get() + 1);
+            if raced.get() == 1 {
+                symlink(&elsewhere, dir).unwrap();
+            }
+            fs::create_dir(dir)
+        })
+        .unwrap();
+        assert_eq!(raced.get(), 2);
+        let made = fs::symlink_metadata(&dir).unwrap();
+        assert!(made.is_dir() && !made.file_type().is_symlink());
+        // And never, however often it is put there again.
+        let other = tmp.path().join("other");
+        let again = real_dir_made(&other, |dir| {
+            symlink(&elsewhere, dir).unwrap();
+            fs::create_dir(dir)
+        });
+        assert_eq!(again.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(fs::read_dir(&elsewhere).unwrap().next().is_none());
+        // A folder that somebody else made in that moment is the folder.
+        let third = tmp.path().join("third");
+        real_dir_made(&third, |dir| {
+            fs::create_dir(dir).unwrap();
+            fs::create_dir(dir)
+        })
+        .unwrap();
+        assert!(third.is_dir());
+    }
+
+    #[test]
+    fn an_image_goes_into_a_message_only_as_the_bytes_that_were_given() {
+        let (tmp, blobs) = blobs();
+        let from = tmp.path().join("shot.png");
+        fs::write(&from, b"\x89PNG\r\n\x1a\nthe picture").unwrap();
+        let kept = blobs.add(&from, None).unwrap();
+        let given = blobs.give("ada", &kept).unwrap();
+        assert_eq!(
+            read_given(&given, &kept.sha256).unwrap(),
+            b"\x89PNG\r\n\x1a\nthe picture"
+        );
+        // Another file in its place, as a file or as a link to one.
+        let secret = tmp.path().join("secret.txt");
+        fs::write(&secret, "hunter2").unwrap();
+        fs::write(&given, "something else").unwrap();
+        assert!(read_given(&given, &kept.sha256).is_err());
+        #[cfg(unix)]
+        {
+            fs::remove_file(&given).unwrap();
+            std::os::unix::fs::symlink(&secret, &given).unwrap();
+            let error = read_given(&given, &kept.sha256).unwrap_err().to_string();
+            assert!(!error.contains("hunter2"), "{error}");
+            // Not even to the kept bytes themselves, or through a folder that is a link.
+            fs::remove_file(&given).unwrap();
+            std::os::unix::fs::symlink(&kept.path, &given).unwrap();
+            assert!(read_given(&given, &kept.sha256).is_err());
+            let folder = given.parent().unwrap();
+            fs::remove_dir_all(folder).unwrap();
+            let planted = tmp.path().join("planted");
+            fs::create_dir(&planted).unwrap();
+            fs::write(planted.join(given.file_name().unwrap()), "hunter2").unwrap();
+            std::os::unix::fs::symlink(&planted, folder).unwrap();
+            assert!(read_given(&given, &kept.sha256).is_err());
+        }
+        // Given again, it is the picture again.
+        let given = blobs.give("ada", &kept).unwrap();
+        assert!(read_given(&given, &kept.sha256).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_a_bot_names_is_copied_only_by_a_name_without_links() {
+        use std::os::unix::fs::symlink;
+        let (tmp, blobs) = blobs();
+        let tmp = tmp.path().canonicalize().unwrap();
+        let work = tmp.join("work");
+        fs::create_dir(&work).unwrap();
+        fs::write(work.join("mine.txt"), "mine").unwrap();
+        let secret = tmp.join("secret.txt");
+        fs::write(&secret, "hunter2").unwrap();
+        assert_eq!(
+            blobs
+                .add_unlinked(&work.join("mine.txt"), None)
+                .unwrap()
+                .bytes,
+            4
+        );
+        // A link where the file was, or on the way to it.
+        symlink(&secret, work.join("link.txt")).unwrap();
+        assert!(blobs.add_unlinked(&work.join("link.txt"), None).is_err());
+        let aside = tmp.join("aside");
+        fs::create_dir(&aside).unwrap();
+        fs::write(aside.join("mine.txt"), "hunter2").unwrap();
+        symlink(&aside, work.join("sub")).unwrap();
+        let error = blobs
+            .add_unlinked(&work.join("sub/mine.txt"), None)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        // The person's own way of adding a file follows a link, as before.
+        assert_eq!(blobs.add(&work.join("link.txt"), None).unwrap().bytes, 7);
     }
 
     #[test]

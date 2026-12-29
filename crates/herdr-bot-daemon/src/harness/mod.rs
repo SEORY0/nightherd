@@ -156,15 +156,20 @@ pub struct McpServer {
 /// [`ImageInput::Inline`]. Its file has a name that ends as its kind does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
+    /// The bot's own copy (see `blobs`), which the bot can reach.
     pub path: PathBuf,
     /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
     pub mime: String,
+    /// What the bytes that were given hash to.
+    pub sha256: String,
 }
 
 impl Image {
-    /// The image itself as base64, for a protocol that takes it in the message.
+    /// The image itself as base64, for a protocol that takes it in the
+    /// message. Only the bytes that were given: a link or another file that
+    /// was put in the copy's place since is not read into a message.
     fn encoded(&self) -> Result<String, HarnessError> {
-        let bytes = std::fs::read(&self.path).map_err(|e| {
+        let bytes = crate::blobs::read_given(&self.path, &self.sha256).map_err(|e| {
             HarnessError::Invalid(format!("cannot read the image {}: {e}", self.path.display()))
         })?;
         Ok(crate::blobs::base64(&bytes))

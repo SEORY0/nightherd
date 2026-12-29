@@ -1026,6 +1026,11 @@ impl Store {
     /// read as it is now; one that was read keeps its place and its state.
     pub fn edit(&mut self, bot: &str, message_id: &str, text: String, now: u64) -> io::Result<Message> {
         let mut message = self.get(bot, message_id).cloned().ok_or_else(|| no_message(bot, message_id))?;
+        // Checked here, where the lock is held: an edit that comes after the
+        // deletion would put the words back.
+        if message.deleted {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("the message {message_id:?} was deleted")));
+        }
         message.text = text;
         message.edited = true;
         // Not `updated_at`: the last message typed in is found by it.
@@ -1037,6 +1042,10 @@ impl Store {
     /// What it said is taken out of the log, also out of the lines before.
     pub fn delete(&mut self, bot: &str, message_id: &str, now: u64) -> io::Result<Message> {
         let mut message = self.get(bot, message_id).cloned().ok_or_else(|| no_message(bot, message_id))?;
+        // Twice is once.
+        if message.deleted {
+            return Ok(message);
+        }
         message.text = String::new();
         message.attachments = Vec::new();
         message.choice = None;
@@ -1342,7 +1351,13 @@ impl Log {
                 if message.text.is_empty() && !matches!(entry.event, Event::Edited | Event::Deleted) {
                     message.text = std::mem::take(&mut known.text);
                 }
-                if entry.event != Event::Deleted {
+                if known.deleted {
+                    // What the person took back stays gone, whatever a later line says.
+                    message.deleted = true;
+                    message.text = String::new();
+                    message.choice = None;
+                    message.attachments = Vec::new();
+                } else if entry.event != Event::Deleted {
                     if message.choice.is_none() {
                         message.choice = known.choice.take();
                     }

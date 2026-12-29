@@ -20,7 +20,7 @@ use crate::registry;
 use crate::rooms::{self, RoomMessage};
 use crate::since::{self, Note};
 use crate::store::{
-    Kind as MessageKind, MAX_SESSION_TEXT_BYTES, MAX_TEXT_BYTES, Message, State, preview,
+    Kind as MessageKind, MAX_SESSION_TEXT_BYTES, MAX_TEXT_BYTES, Message, State, Store, preview,
     validate_attached,
 };
 use crate::time;
@@ -339,9 +339,9 @@ impl Service {
     // Editing and deleting
 
     /// The person's own message to `bot` that an entry is: the entry's id
-    /// (`m-<message id>`), or the message's.
-    fn own_message(&self, bot: &str, entry: &str) -> Result<Message, ServiceError> {
-        let store = self.store();
+    /// (`m-<message id>`), or the message's. Read from the store that the
+    /// caller holds and goes on to change, so that nothing comes in between.
+    fn own_message(store: &Store, bot: &str, entry: &str) -> Result<Message, ServiceError> {
         let by_entry = entry.strip_prefix("m-").and_then(|id| store.get(bot, id));
         let Some(message) = by_entry.or_else(|| store.get(bot, entry)) else {
             let error = format!("no message {entry:?} in the chat with {bot}");
@@ -363,8 +363,11 @@ impl Service {
 
     /// The same in a room. What somebody outside wrote there through a
     /// messenger is not the person's own.
-    fn own_room_message(&self, room: &str, entry: &str) -> Result<RoomMessage, ServiceError> {
-        let store = self.store();
+    fn own_room_message(
+        store: &Store,
+        room: &str,
+        entry: &str,
+    ) -> Result<RoomMessage, ServiceError> {
         let messages = store.rooms.messages(room)?;
         let find = |id: &str| messages.iter().rfind(|m| m.message_id == id);
         let by_entry = entry.strip_prefix("m-").and_then(find);
@@ -432,13 +435,15 @@ impl Service {
         let text = params.optional::<String>("text")?.unwrap_or_default();
         let now = self.now();
         if let Some(room) = conv.strip_prefix("room:") {
-            let message = self.own_room_message(room, &entry)?;
+            // Held from the look at the message to the last change: who it
+            // went to, and what each of them has of it, is as it is now.
+            let mut store = self.store();
+            let message = Self::own_room_message(&store, room, &entry)?;
             let id = message.message_id.clone();
             validate_attached(&text, message.attachments.len(), MAX_TEXT_BYTES)?;
             if text == message.text {
                 return Ok(json!({ "conv": conv, "entry": message_entry(&id), "changed": false }));
             }
-            let mut store = self.store();
             let message = store.rooms.edit_message(room, &id, text.clone(), now)?;
             let mut told = Vec::new();
             for target in &message.targets {
@@ -469,20 +474,16 @@ impl Service {
             );
         }
         let bot = conv.strip_prefix("bot:").unwrap_or_default();
-        let message = self.own_message(bot, &entry)?;
+        let mut store = self.store();
+        let message = Self::own_message(&store, bot, &entry)?;
         let id = message.message_id.clone();
         validate_attached(&text, message.attachments.len(), MAX_SESSION_TEXT_BYTES)?;
         if text == message.text {
             return Ok(json!({ "conv": conv, "entry": message_entry(&id), "changed": false }));
         }
-        let edited = {
-            let mut store = self.store();
-            // As it stands now: it may have been taken to the bot meanwhile.
-            let state = store.get(bot, &id).map(|m| m.state);
-            let edited = store.edit(bot, &id, text, now)?;
-            (edited, state.is_some_and(was_read))
-        };
-        let (edited, read) = edited;
+        let read = was_read(message.state);
+        let edited = store.edit(bot, &id, text, now)?;
+        drop(store);
         if read {
             let at = &edited.created_at;
             self.noted(bot, since::What::Edited, &conv, &message_entry(&id), at);
@@ -505,9 +506,11 @@ impl Service {
         let entry = params.text("entry")?;
         let now = self.now();
         if let Some(room) = conv.strip_prefix("room:") {
-            let message = self.own_room_message(room, &entry)?;
-            let id = message.message_id.clone();
+            // Held from the look at the message to the last change, so that
+            // every delivery of it is found, also one that was just queued.
             let mut store = self.store();
+            let message = Self::own_room_message(&store, room, &entry)?;
+            let id = message.message_id.clone();
             store.rooms.delete_message(room, &id, now)?;
             let (mut told, mut cancelled) = (Vec::new(), Vec::new());
             for target in &message.targets {
@@ -538,14 +541,14 @@ impl Service {
             }));
         }
         let bot = conv.strip_prefix("bot:").unwrap_or_default();
-        let message = self.own_message(bot, &entry)?;
-        let id = message.message_id.clone();
-        let read = {
+        let (message, read) = {
             let mut store = self.store();
-            let state = store.get(bot, &id).map(|m| m.state);
-            store.delete(bot, &id, now)?;
-            state
+            let message = Self::own_message(&store, bot, &entry)?;
+            store.delete(bot, &message.message_id, now)?;
+            let state = message.state;
+            (message, Some(state))
         };
+        let id = message.message_id.clone();
         let entry = message_entry(&id);
         let told = read.is_some_and(was_read);
         match told {

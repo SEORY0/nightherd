@@ -245,6 +245,7 @@ impl Service {
                         images.push(Image {
                             path: path.clone(),
                             mime: file.mime.clone(),
+                            sha256: file.sha256.clone(),
                         });
                     }
                     let shown = if shown {
@@ -291,12 +292,16 @@ impl Service {
             .and_then(|message| message.client_id.as_ref());
         let room = key
             .and_then(|key| store.rooms.delivery_of(key, bot))
-            .filter(|(room, message)| room.has(bot) && !message.deleted);
+            .filter(|(room, _)| room.has(bot));
         if let Some((room, message)) = room {
+            // The turn stays the room's when the person took its message
+            // back: what the bot still shows is never moved into another
+            // conversation. Only the message itself is no longer there.
+            let began = (!message.deleted).then(|| message_entry(&message.message_id));
             return Place {
                 conv: room_conv(&room.id),
                 turn: Some(message.turn_id.clone()),
-                began: Some(message_entry(&message.message_id)),
+                began,
             };
         }
         drop(store);
@@ -339,7 +344,8 @@ impl Service {
         count.shown[what as usize] += 1;
     }
 
-    /// Whether the bot may put the file at `path` into its chat. Never the
+    /// Whether the bot may put the file at `path` into its chat: `path` is
+    /// where the file really is (see `review::resolved`). Never the
     /// daemon's own records or a place where keys are kept. What is in its
     /// folder it may; anything else is looked at as if it were about to read
     /// it (see `review`), and what that would ask the person about is not
@@ -407,11 +413,18 @@ impl Service {
             return Err(ServiceError::new("invalid", error));
         }
         let cwd = self.works_in(&config)?;
-        let path = review::named(named.trim(), &cwd);
+        let named = review::named(named.trim(), &cwd);
+        // Where it really is, found once: that is what is looked at, and
+        // that very file is what is copied. A link is never followed after
+        // the look.
+        let path = review::resolved(&named);
         self.may_attach(&config, &cwd, &path)?;
         let place = self.may_show(&bot, What::Attached)?;
+        // Called what the bot called it, wherever that led.
         let name = params.optional::<String>("name")?;
-        let attachment = self.blobs().add(&path, name.as_deref())?;
+        let called = named.file_name().map(|name| name.to_string_lossy());
+        let name = name.or(called.map(|name| name.into_owned()));
+        let attachment = self.blobs().add_unlinked(&path, name.as_deref())?;
         let mut body = json!({ "attachments": [to_json(&attachment)?] });
         if !caption.is_empty() {
             body["text"] = json!(caption);

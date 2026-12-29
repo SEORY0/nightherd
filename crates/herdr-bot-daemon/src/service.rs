@@ -1686,7 +1686,10 @@ impl Service {
             return Ok(());
         };
         let definition = store.rooms.get(room)?.clone();
-        let outcome = if !definition.has(bot) {
+        let outcome = if message.deleted {
+            // Taken back before it could be queued: there is nothing to read.
+            Err("the person deleted the message".into())
+        } else if !definition.has(bot) {
             // Since the message was recorded.
             Err("the bot left the room".into())
         } else if let Err(e) = registry::load(&self.home, bot).map_err(ServiceError::from).and_then(|to| self.may_tell(store, &message.from, &to)) {

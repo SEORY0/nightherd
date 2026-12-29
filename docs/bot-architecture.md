@@ -762,6 +762,8 @@ the ids to link.
 Tokens are in the vault (Phase 18) under `channel.<connection>.app` and `channel.<connection>.bot`; token files of earlier versions
 (`.state/secrets/<connection>.json`) are moved there when the home is opened, and removed. They are in no request, answer, log or error, and
 not in the environment a bot is started with. To replace tokens, connect again; to revoke them, use Slack's page.
+`channel disconnect` takes exactly these two out of the vault: another secret of the person's whose name begins alike
+(`channel.work.github`) stays.
 
 ### In
 
@@ -2176,7 +2178,11 @@ taken back waits for the person at a card.
 
 In this order; the first that fits decides.
 
-1. **Never.** Reading the vault (`.state/vault`, `.state/secrets`), with a file tool or in a command, is refused.
+1. **Never.** Reading the vault (`.state/vault`, `.state/secrets`), with a file tool or in a command, is refused. Not only when
+   it is named: also a command or a search that runs in the vault, a command that runs in the bots' home or its `.state` (where
+   `cat vault/key` or `grep -r . .` needs no name), a word of a command that leads there from where the command is by then
+   (after `cd`, through `*` and `?`, in `sh -c`, between backticks or in `$(…)`), and `grep` or `search` over a folder that
+   holds the vault.
 2. **The person's rules that hold back**: a `deny` rule refuses, then an `ask` rule asks. After them, the daemon's own tools that
    need no question anywhere (Phase 4) are allowed, so a rule of the person's can hold one of those back too. If the rules cannot
    be read, those tools are still allowed and everything else asks.
@@ -2186,7 +2192,8 @@ In this order; the first that fits decides.
      `.aws`, `.gnupg`, `.env` and the like). So no rule lets a bot answer its own approvals or change the rules.
    - What cannot be taken back or leaves the machine: deleting (`rm`, `git clean`, `git reset --hard`, `DROP TABLE`…), sending and
      publishing (`git push`, `curl` with data, `ssh`, `scp`, `npm publish`, `gh pr create`, mail…), buying and paying, sharing and
-     giving access, and a wider permission that the harness asks for itself. For tools of MCP servers and the like, the words in the tool's name decide
+     giving access, and a wider permission that the harness asks for itself. What a command runs between backticks or in
+     `$(…)`, `<(…)`, `>(…)` counts like the command itself. For tools of MCP servers and the like, the words in the tool's name decide
      (`send`, `delete`, `purchase`, `share`…; one that also says `get`, `list`, `search`, `draft` only looks or prepares).
 4. **The person's rules that let through**: an `allow` rule. Not in a turn that began outside.
 5. **Asked about everything**: a turn that began outside, and a bot that is not `balanced` (its harness asked, so the person is asked).
@@ -2392,11 +2399,13 @@ and is an entry of its own in the bot's timeline:
  "body":{"attachments":[{"id":"b-…","name":"chart.png","mime":"image/png","bytes":20114,"path":"…","sha256":"…"}],"text":"The chart"}}
 ```
 
-Where the file is decides, by its name and by where it really is (a link is what it leads to):
+Where the file really is decides. The path is followed through its links once; that place is what is looked at, and the file
+there is the one that is copied (if a link is put on the way after the look, nothing is). So a link is what it leads to:
 
 1. **Never**: anything under `.state` of the bots' home (the vault, the daemon's records, the store of blobs itself), and the
    places where keys are usually kept (`.ssh`, `.aws`, `.gnupg`, `.env`, `*.pem`, `*.key` and the like, as in Phase 18).
-2. **Its own**: in the folder where it works, or in its own folder of the home. Attached without a question.
+2. **Its own**: in the folder where it works, or in its own folder of the home. Attached without a question. Not what else is
+   in the bots' home, also when the bot works there or a link in its folder leads there: that is "anywhere else".
 3. **Anywhere else**: as if the bot were about to read the file with its harness, by the review of Phase 18. What that allows
    is attached: a balanced bot reads elsewhere without a question, unless a rule of the person's holds it back. What it would
    ask the person about, or pass to the reviewer, is not attached, since no card can wait there: a bot that asks before it
