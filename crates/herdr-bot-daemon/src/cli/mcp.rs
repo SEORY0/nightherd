@@ -17,7 +17,9 @@ decide and the answer is one of a few: they see it in their chat with you, and n
 when something should happen again and again, or later; never wait or loop yourself.";
 
 pub(super) fn run(context: &mut Context, args: Vec<String>) -> Result<()> {
-    let ([bot], _) = plain(context, args, ["bot"], &[], &[])?;
+    let ([bot], args) = plain(context, args, ["bot"], &[], &["reply"])?;
+    // Nothing reports the answers of the harness that runs this: it hands them in.
+    let reply = args.switch("reply");
     let coding = Settings::load(&context.home).is_ok_and(|settings| settings.coding.agent.is_some());
     let stdin = std::io::stdin().lock();
     for line in stdin.lines() {
@@ -25,7 +27,7 @@ pub(super) fn run(context: &mut Context, args: Vec<String>) -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(answer) = answer(&line, |request| context.ask(request), &bot, coding) {
+        if let Some(answer) = answer(&line, |request| context.ask(request), &bot, coding, reply) {
             let mut stdout = std::io::stdout().lock();
             let sent = writeln!(stdout, "{answer}").and_then(|()| stdout.flush());
             if sent.is_err() {
@@ -36,8 +38,9 @@ pub(super) fn run(context: &mut Context, args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-/// The answer to one message; none for a notification. `coding` is whether the person said who does the coding work.
-fn answer(line: &str, ask: impl Fn(&Request) -> Result<Value>, bot: &str, coding: bool) -> Option<Value> {
+/// The answer to one message; none for a notification. `coding` is whether the person said who does the coding work,
+/// and `reply` whether the bot hands in its answers itself.
+fn answer(line: &str, ask: impl Fn(&Request) -> Result<Value>, bot: &str, coding: bool, reply: bool) -> Option<Value> {
     let error = |id: Value, code: i32, message: String| json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } });
     let Ok(message) = serde_json::from_str::<Value>(line) else {
         return Some(error(Value::Null, -32700, "not JSON".into()));
@@ -52,8 +55,8 @@ fn answer(line: &str, ask: impl Fn(&Request) -> Result<Value>, bot: &str, coding
             "instructions": INSTRUCTIONS,
         }),
         Some("ping") => json!({}),
-        // Whoever has these by MCP has its answers taken by themselves.
-        Some("tools/list") => json!({ "tools": catalog::listed(coding, false) }),
+        // Whoever has these by MCP has its answers taken by themselves, unless it says otherwise.
+        Some("tools/list") => json!({ "tools": catalog::listed(coding, reply) }),
         Some("tools/call") => {
             let name = params["name"].as_str().unwrap_or_default();
             let Some(request) = catalog::request(name, &params["arguments"], bot) else {
@@ -89,7 +92,7 @@ mod tests {
             "skill.show" => Err(Failure::Failed("not_found".into(), "no such skill".into())),
             _ => Ok(json!({ "op": request.op, "params": request.params })),
         };
-        answer(&message.to_string(), ask, "ada", false)
+        answer(&message.to_string(), ask, "ada", false, false)
     }
 
     #[test]
@@ -107,7 +110,15 @@ mod tests {
         ];
         assert_eq!(names, known);
         assert_eq!(call(json!({"id": 1, "method": "resources/list"})).unwrap()["error"]["code"], -32601);
-        assert_eq!(answer("{", |_| Ok(json!({})), "ada", false).unwrap()["error"]["code"], -32700);
+        assert_eq!(answer("{", |_| Ok(json!({})), "ada", false, false).unwrap()["error"]["code"], -32700);
+        // A harness in a terminal that nothing reports for hands in its answers with a tool.
+        let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+        let names = |reply: bool| {
+            let listed = answer(&list, |_| Ok(json!({})), "ada", false, reply).unwrap();
+            let tools = listed["result"]["tools"].as_array().unwrap().clone();
+            tools.iter().any(|tool| tool["name"] == "reply")
+        };
+        assert_eq!((names(false), names(true)), (false, true));
     }
 
     #[test]

@@ -38,6 +38,32 @@ pub fn unasked(coding: bool) -> impl Iterator<Item = &'static str> {
     HARMLESS.into_iter().chain(coding.then_some(CODING))
 }
 
+/// Whether a bot may call this tool from a block in its answer: what needs
+/// no question anywhere, and is no answer itself.
+pub fn in_blocks(tool: &str) -> bool {
+    tool != "reply" && HARMLESS.contains(&tool)
+}
+
+/// Where the daemon puts messages that are too long to type, for `bot` to read.
+pub fn inbox(home: &BotHome, bot: &str) -> io::Result<PathBuf> {
+    validate_bot_id(bot)?;
+    Ok(home.state_dir().join("inbox").join(bot))
+}
+
+/// The harness's own name for its conversation, where its hook tells it:
+/// what its `resume_args` go on with.
+pub fn conversation(harness: &str, input: &str) -> Option<String> {
+    let input: Value = serde_json::from_str(input).ok()?;
+    let id = match harness {
+        CLAUDE => input["session_id"].as_str(),
+        CODEX => input["thread-id"].as_str(),
+        _ => None,
+    };
+    // It becomes an argument of the next start.
+    let plain = |id: &&str| !id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    id.filter(plain).map(str::to_owned)
+}
+
 /// What a bot is told once a question of its is in the chat.
 pub const SHOWN: &str = "The person sees it in their chat with you and picks an answer there. That reaches you as a message, maybe much \
 later. Do not ask again, here or in words. Finish what does not depend on the answer, then end your turn with a few words at most: \
@@ -71,6 +97,8 @@ pub fn launch_args(home: &BotHome, harness: &str, bot: &str, program: &str, runs
             create_private_dir(&home.state_dir())?;
             allow.extend(may_read(&home.state_dir(), "library/**"));
             allow.extend(may_read(&home.state_dir(), &format!("context/{bot}.md")));
+            // And a message that was too long to type.
+            allow.extend(may_read(&home.state_dir(), &format!("inbox/{bot}/**")));
             // The second one runs instead when the turn ends in an API error, the third when one begins.
             let mut settings = json!({
                 "hooks": { "Stop": run, "StopFailure": run, "UserPromptSubmit": run },
@@ -406,6 +434,16 @@ mod tests {
         for own in ["Generate a title for this page", "What is this?\n\nUser prompt:\nGenerate a short title "] {
             assert!(told(own).is_some(), "{own}");
         }
+    }
+
+    #[test]
+    fn a_hook_names_the_conversation_to_go_on_with() {
+        assert_eq!(conversation(CLAUDE, r#"{"hook_event_name":"Stop","session_id":"0b1c-22"}"#), Some("0b1c-22".into()));
+        assert_eq!(conversation(CODEX, r#"{"type":"agent-turn-complete","thread-id":"th_1"}"#), Some("th_1".into()));
+        for (harness, input) in [(CLAUDE, "{}"), (CLAUDE, r#"{"session_id":"a b; rm"}"#), (CLAUDE, r#"{"session_id":""}"#), ("mine", r#"{"session_id":"x"}"#), (CODEX, "oops")] {
+            assert_eq!(conversation(harness, input), None, "{input}");
+        }
+        assert!(in_blocks("remember") && in_blocks("ask_person") && !in_blocks("reply") && !in_blocks("task") && !in_blocks("start_coding"));
     }
 
     #[test]

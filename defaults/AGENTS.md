@@ -1235,6 +1235,18 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   `bot status <id>` has the session (`idle`, `working`, `blocked`, `error`, `exited`, `none`). What such a bot's
   harness asks before it uses a tool waits in `nightherd-botd approval list`; `approval allow|deny <id>` is the
   person's alone: leave it to them.
+  A bot in a terminal can run any program, also one that reports no status: the daemon then follows its turns
+  itself, and `bot status <id>` says where the status comes from (`reported`, `tracked`, or `inferred` from a
+  screen that stood still), with the program's `title`, `msg` and `progress` if it has them. A turn that ends
+  without an answer leaves what the terminal showed, marked as taken from the screen; that is never sent to a
+  channel or another bot by itself. What the person writes reaches a bot at work at once, into its work or after
+  stopping it; a message too long to type (up to 256 KiB) arrives as a file to read. In the harness file,
+  `"terminal": {"ready": "^> ?$", "stop_keys": ["esc"], "resume_args": ["--resume", "{session}"],
+  "mcp_config_option": "--mcp-config", "steer_while_working": true, "approval_keys": {"allow": ["y"], "deny": ["n"]}}`
+  says how a program behaves there; all are optional. A bot that waits in its terminal shows in `approval list`
+  as `terminal:<bot>`. `bot update <id> --reply-tools` (the person's alone) lets a bot whose program has no MCP
+  call harmless tools from a block in its answer: a fence named `nightherd-tool` with
+  `{"tool": "list_bots", "arguments": {}}` in it.
   A bot uses the daemon's tools (`task`, `ask_bot`, `ask_person`, `remember`, `read_skill`...) through its harness, or
   from its shell: `nightherd-botd tool list`, then `nightherd-botd tool <name> --json '<arguments>'` or with
   `<argument>=<value>` words. `nightherd-botd reply <text>` hands in the answer of its turn, for a bot whose program

@@ -718,7 +718,11 @@ esac
     }
     // A terminal that was there before is told how a bot works with its first message.
     let got = std::fs::read_to_string(tmp.path().join("got")).unwrap();
-    assert!(got.starts_with("[herdr] Who you are, what you remember and which skills you have:\n\n# How you work\n"), "{got}");
+    // Not typed: it is in a file, and the terminal is told to read that.
+    let told = tmp.path().join(".state").join("context").join("ada.md");
+    let intro = format!("[herdr] Who you are, what you remember and which skills you have:\n\nRead the file {} before you go on.", told.display());
+    assert!(got.starts_with(&intro), "{got}");
+    assert!(std::fs::read_to_string(&told).unwrap().starts_with("# How you work\n"));
     assert!(got.ends_with("\n\n[herdr] The message:\n\ndo it\n"), "{got}");
 }
 

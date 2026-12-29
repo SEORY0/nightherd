@@ -48,7 +48,11 @@ fn a_running_bot_hears_of_a_change_once_with_its_next_message() {
     let history = rig.ok("history.list", json!({"bot": "a"})).to_string();
     assert!(!history.contains("Likes tea"), "{history}");
     let new = rig.start("a");
-    assert_eq!(rig.say("a", &new, "four"), "four"); // known from the start
+    // Known from the start. What a new terminal does not know is what was said in the old one.
+    let four = rig.say("a", &new, "four");
+    assert!(four.starts_with("[nightherd] This terminal is new, but your conversation with the person is not.") && four.ends_with("\n\nfour"), "{four}");
+    assert!(four.contains("\"text\": \"three\"") && !four.contains("Likes tea"), "{four}");
+    assert_eq!(rig.say("a", &new, "five"), "five");
 
     let c = rig.bot("c", custom());
     rig.ok("soul.write", json!({"bot": "c", "text": "Be brief."}));
@@ -142,12 +146,8 @@ fn a_bots_terminal_cannot_accept_its_own_proposals() {
         let mut state = rig.core.state();
         let mut launch = state.terminals[&t].launch.clone();
         launch.labels.clear();
-        let child = herdr_bot_daemon::core::memory::MemoryTerminal {
-            launch,
-            status: herdr_bot_daemon::core::Status::Idle,
-            received: Vec::new(),
-            parent: Some(t.clone()),
-        };
+        let mut child = herdr_bot_daemon::core::memory::MemoryTerminal::new(launch, herdr_bot_daemon::core::Status::Idle);
+        child.parent = Some(t.clone());
         state.terminals.insert("t9".into(), child);
         "t9"
     };

@@ -73,14 +73,22 @@ pub struct Terminal {
     /// Arguments that go on with a session, with [`SESSION`] for its handle.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resume_args: Vec<String>,
-    /// A regular expression for the screen once it takes messages.
+    /// A regular expression that matches a line of the screen once the program
+    /// takes messages, such as its prompt (`^> $`). `^` and `$` are the ends
+    /// of a line. Without it, a program that reports no status is taken for
+    /// ready when its screen stands still.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ready: Option<String>,
-    /// The option that names a file with MCP servers.
+    /// The option that names a file with MCP servers, as
+    /// `{"mcpServers": {<name>: {"command", "args"}}}`. With it the bot has
+    /// the daemon's tools by MCP in a terminal, too.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_config_option: Option<String>,
     /// It takes in what is written to it while it works.
     pub steer_while_working: bool,
+    /// Keys that answer what it asks before it uses a tool. Only named for a
+    /// harness where they were tried: the person's word in their own file,
+    /// and none of the built-in ones so far.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval_keys: Option<ApprovalKeys>,
     /// How it can be made to report its answers.

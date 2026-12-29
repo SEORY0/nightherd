@@ -42,6 +42,7 @@ const PACE: Duration = Duration::from_millis(1_100);
 /// Of who was not let in, for the person to find an id to allow.
 const SEEN: usize = 10;
 const DEFAULT_OUT: usize = 50;
+const SCREEN: &str = "the bot handed in no answer, so this was taken from the screen of its terminal";
 const UNSURE: &str = "something else was typed into the bot's terminal in between, or its program does not say what it answers";
 /// Tokens that could not be read are looked at again after that.
 const DIAL_AGAIN_MS: u64 = 30_000;
@@ -463,6 +464,9 @@ impl Service {
         };
         let reason = if answer.failed {
             Some("the turn ended in an error, and this is what it said".into())
+        } else if answer.screen {
+            // Never sent by itself: it may hold anything that the terminal showed.
+            Some(SCREEN.into())
         } else if !answer.sure {
             Some(UNSURE.into())
         } else {

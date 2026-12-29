@@ -4,7 +4,8 @@
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub mod hc;
 pub mod memory;
@@ -57,6 +58,59 @@ pub struct Terminal {
     pub status: Status,
 }
 
+/// What a program says of its work beside the status word (one OSC 7501
+/// record), and which process it is. Older cores tell less of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Report {
+    /// It reported a status at least once. One that never did is followed by
+    /// the daemon itself (see `harness::terminal`).
+    pub reported: bool,
+    /// `permission`, `question` or `auth`, when it is blocked and said which.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// 0 to 100.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub msg: Option<String>,
+    /// The terminal's first process on this machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+}
+
+/// What a terminal shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Screen {
+    pub text: String,
+    /// False when part of what was asked for may be missing.
+    pub complete: bool,
+}
+
+/// What came of pressing the stop key, as core saw it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Interrupted {
+    /// It left `working`, or a shell got its prompt back.
+    Stopped,
+    /// Its program ended.
+    Exited,
+    StillWorking,
+    /// It reports no status, so core cannot tell.
+    Unknown,
+}
+
+/// How a wait for a terminal ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Waited {
+    /// False when the time ran out: it still runs.
+    pub ended: bool,
+    /// `status`, `exit`, `output` or `timeout`.
+    pub reason: String,
+    pub status: Status,
+}
+
 /// More about one terminal: enough to tell whose it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TerminalRecord {
@@ -66,6 +120,8 @@ pub struct TerminalRecord {
     /// A plain shell waits in it with nothing running, as after a reboot: core
     /// keeps the terminal, but not the program.
     pub bare_shell: bool,
+    pub status: Status,
+    pub report: Report,
 }
 
 /// Whether this starts nothing but a shell.
@@ -138,6 +194,11 @@ impl fmt::Display for CoreError {
 
 impl std::error::Error for CoreError {}
 
+/// For what a core cannot do: an older one, or a stand-in. Nothing happened.
+fn unsupported(what: &str) -> CoreError {
+    CoreError::Failed(format!("this herdr-core cannot {what}"))
+}
+
 /// The process of a terminal on this machine, with the terminal's labels.
 pub type Process = (u32, BTreeMap<String, String>);
 
@@ -157,6 +218,27 @@ pub trait CoreClient: Send + Sync {
     /// core tells it. What runs in a terminal descends from that process.
     fn processes(&self) -> Result<Vec<Process>, CoreError> {
         Ok(Vec::new())
+    }
+    /// The screen of a terminal, and `lines` of what scrolled off above it.
+    fn read(&self, _address: &str, _lines: usize) -> Result<Screen, CoreError> {
+        Err(unsupported("read a terminal's screen"))
+    }
+    /// Presses keys by their names, such as `esc` or `ctrl+c`, also while the program works.
+    fn keys(&self, _address: &str, _keys: &[String]) -> Result<(), CoreError> {
+        Err(unsupported("press keys"))
+    }
+    /// Presses the program's stop key and watches for up to `timeout` what comes of it.
+    fn interrupt(&self, _address: &str, _timeout: Duration) -> Result<Interrupted, CoreError> {
+        Err(unsupported("interrupt a program"))
+    }
+    /// Waits until the program stops working, or prints `output`, for up to `timeout`.
+    fn wait(&self, _address: &str, _output: Option<&str>, _timeout: Duration) -> Result<Waited, CoreError> {
+        Err(unsupported("wait for a terminal"))
+    }
+    /// Puts a copy of `file` beside the terminal, and says where it is as the
+    /// terminal's machine sees it.
+    fn put(&self, _address: &str, _file: &Path) -> Result<PathBuf, CoreError> {
+        Err(unsupported("put a file beside a terminal"))
     }
     /// Passes on what happens until `each` returns `false` or core goes away.
     /// Now and then `each` gets nothing, so that it can end this.

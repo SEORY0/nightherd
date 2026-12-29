@@ -69,6 +69,9 @@ Bots
       --color <color>       teal, or #rrggbb: what it is shown in
       --shape <shape>       circle, drop, star...: what it looks like in the app
       --packs <pack,...>    skills of the app that it has beside its own: see library
+      --reply-tools         a bot in a terminal whose program has no tools of the
+                            daemon may call the harmless ones from blocks in its
+                            answers. Off unless you say so; --no-reply-tools ends it
   bot update <id> [the same options]
                             an empty --model, --cwd, --about, --color, --shape or
                             --packs clears it,
@@ -77,7 +80,10 @@ Bots
   bot list
   bot show <id>
   bot status <id>           its session: idle, working, blocked, error or none; or
-                            its terminal: working, blocked, done, idle, error or unknown
+                            its terminal: working, blocked, done, idle, error or
+                            unknown, and whether its program reported that, the
+                            daemon followed it (tracked), or took it from a still
+                            screen (inferred)
   bot context <id>          what it is told of its part, persona, memory and skills
   bot start <id>            open its session or start its terminal if it has none
       [--restart]           end the running one first
@@ -86,7 +92,9 @@ Bots
 
 Messages
   send <bot> <text>         queue a message; it is typed once the bot is idle or done.
-                            A bot with a session gets yours at once, also at work
+                            Yours goes to a bot at work at once: into its work where
+                            its harness takes that, and else its work is stopped
+                            for it. One too long to type goes to a terminal as a file
   dm <to> <text> --from <bot>
                             the same, from one bot to another
       --ask                 the answer comes back to that bot as a message
@@ -114,6 +122,8 @@ Tools: what a bot can do with the daemon, the same as by `mcp`
       [--bot <id>]          for you, in place of that bot
   mcp <bot>                 the same tools for a harness that speaks MCP, on
                             standard input and output
+      [--reply]             with `reply` among them, for a harness in a terminal
+                            that nothing reports the answers of
   hook claude|codex <bot>   what they run for that, with their own JSON
 
 Rooms
@@ -586,7 +596,7 @@ fn bot_write(context: &mut Context, args: Vec<String>, op: &str) -> Result<()> {
         "shape",
         "packs",
     ];
-    let args = Args::parse(args, &values, &["no-command"])?;
+    let args = Args::parse(args, &values, &["no-command", "reply-tools", "no-reply-tools"])?;
     context.json |= args.switch("json");
     let [id] = args.exactly(["id"])?;
     let mut request = by_caller(Request::new(op).with("id", id));
@@ -613,6 +623,12 @@ fn bot_write(context: &mut Context, args: Vec<String>, op: &str) -> Result<()> {
         request = request.with("memory_updates", updates);
     }
     request = numbers(request, &args, &[("reflect-every", "reflect_every")])?;
+    match (args.switch("reply-tools"), args.switch("no-reply-tools")) {
+        (true, true) => return usage("--reply-tools and --no-reply-tools"),
+        (true, false) => request = request.with("reply_tools", true),
+        (false, true) => request = request.with("reply_tools", false),
+        (false, false) => {}
+    }
     match (&args.rest, args.switch("no-command")) {
         (Some(_), true) => return usage("--no-command and a program after --"),
         (Some(command), false) => request = request.with("command", json!(command)),
@@ -808,11 +824,16 @@ fn hook(context: &mut Context, args: Vec<String>) -> Result<()> {
     };
     let input = input.map_or_else(|| std::io::read_to_string(std::io::stdin()), Ok);
     let input = input.map_err(|e| e.to_string());
-    let done = input.and_then(|input| replies::parse(harness, &input)).and_then(|report| {
+    let done = input.and_then(|input| Ok((replies::parse(harness, &input)?, replies::conversation(harness, &input)))).and_then(|(report, conversation)| {
+        // The harness's own name for the conversation: a later terminal goes on with it.
+        let named = |request: Request| match &conversation {
+            Some(conversation) => request.with("session", conversation.as_str()),
+            None => request,
+        };
         let request = match report {
             None => return Ok(()),
             Some(replies::Report::Ask { id, questions }) => choices::ask(bot, questions, id),
-            Some(replies::Report::Prompt(id)) => Request::new("bot.prompt").with("bot", bot.as_str()).with("message_id", id),
+            Some(replies::Report::Prompt(id)) => named(Request::new("bot.prompt").with("bot", bot.as_str()).with("message_id", id)),
             Some(replies::Report::Reply(reply)) => {
                 let mut request = Request::new("bot.reply").with("bot", bot.as_str()).with("text", reply.text).with("message_id", reply.id);
                 if reply.failed {
@@ -821,7 +842,7 @@ fn hook(context: &mut Context, args: Vec<String>) -> Result<()> {
                 if let Some(turn) = reply.turn {
                     request = request.with("answers", turn.message_id.unwrap_or_default()).with("mixed", turn.mixed);
                 }
-                request
+                named(request)
             }
         };
         let done = context.ask(&request).map_err(|e| match e {
@@ -1081,7 +1102,20 @@ fn terminal(terminal: &Value) -> String {
     if terminal.is_null() {
         return "no terminal".into();
     }
-    format!("{} {}", word(&terminal["address"]), word(&terminal["status"]))
+    let mut line = format!("{} {}", word(&terminal["address"]), word(&terminal["status"]));
+    // Where that comes from, unless its program said it itself.
+    if let Some(source) = terminal["source"].as_str().filter(|source| *source != "reported") {
+        line.push_str(&format!(" ({source})"));
+    }
+    if let Some(progress) = terminal["progress"].as_u64() {
+        line.push_str(&format!(" {progress}%"));
+    }
+    for name in ["title", "msg"] {
+        if let Some(said) = terminal[name].as_str() {
+            line.push_str(&format!(": {said}"));
+        }
+    }
+    line
 }
 
 fn line(message: &Value) -> String {

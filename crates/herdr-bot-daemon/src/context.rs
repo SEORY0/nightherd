@@ -3,8 +3,9 @@
 //!
 //! claude gets it with its system prompt when its terminal starts, codex is
 //! told to read it. Any other program, and every program after something changed,
-//! gets it in front of the next message. `<home>/.state/context/<id>.json`
-//! remembers which terminal was told what, so nothing is said twice.
+//! is told in front of its next message to read the file that has it.
+//! `<home>/.state/context/<id>.json` remembers which terminal was told what,
+//! so nothing is said twice.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -21,9 +22,9 @@ use crate::replies::{CLAUDE, CODEX, GROK, toml_string};
 use crate::skills::{self, Skill};
 use crate::store::{Store, create_private_dir};
 
-/// A longer one is left in its file, and the bot told to read that: a message
-/// may be up to `store::MAX_TEXT_BYTES`, and Windows caps the command line that
-/// takes both at 32,767 characters.
+/// Typed in only when its file cannot be written, and then only up to this
+/// size: a message may be up to `store::MAX_TEXT_BYTES`, and Windows caps the
+/// command line that takes both at 32,767 characters.
 const MAX_INLINE_BYTES: usize = 6_000;
 
 /// Put together from the bot's files as they are now.
@@ -228,7 +229,9 @@ pub fn told(home: &BotHome, bot: &str, terminal: &str, text: &str) -> io::Result
 }
 
 /// What to say before the next message: nothing if the program in `terminal`
-/// knows `text` already.
+/// knows `text` already. It is a line that names the file with the text, which
+/// costs a terminal a few words instead of some thousand. The text itself is
+/// typed only when no file can be written.
 pub fn preface(home: &BotHome, bot: &str, terminal: &str, text: &str) -> io::Result<Option<String>> {
     let known = fs::read(path(home, bot, "json")?).ok();
     let known = known.and_then(|json| serde_json::from_slice::<Told>(&json).ok()).filter(|t| t.terminal == terminal);
@@ -242,10 +245,15 @@ pub fn preface(home: &BotHome, bot: &str, terminal: &str, text: &str) -> io::Res
     };
     let body = if text.is_empty() {
         "(nothing any more)".into()
-    } else if text.len() <= MAX_INLINE_BYTES {
-        text.trim_end().to_owned()
     } else {
-        format!("Read the file {} before you go on.", write(home, bot, text)?.display())
+        match write(home, bot, text) {
+            Ok(path) => format!("Read the file {} before you go on.", path.display()),
+            Err(e) if text.len() <= MAX_INLINE_BYTES => {
+                eprintln!("nightherd-botd: cannot write what {bot} is told to a file, so it is typed: {e}");
+                text.trim_end().to_owned()
+            }
+            Err(e) => return Err(e),
+        }
     };
     Ok(Some(format!("{intro}\n\n{body}\n\n[herdr] The message:\n\n")))
 }
@@ -270,7 +278,10 @@ mod tests {
         let home = BotHome::at(tmp.path()).unwrap();
         let say = |terminal: &str, text: &str| preface(&home, "ada", terminal, text).unwrap();
         assert_eq!(say("t1", ""), None);
-        assert!(say("t1", "be kind").unwrap().contains("be kind"));
+        // By the name of its file, not by the text.
+        let first = say("t1", "be kind").unwrap();
+        assert!(first.contains("ada.md") && !first.contains("be kind") && first.len() < 400, "{first}");
+        assert_eq!(fs::read_to_string(path(&home, "ada", "md").unwrap()).unwrap(), "be kind");
         told(&home, "ada", "t1", "be kind").unwrap();
         assert_eq!(say("t1", "be kind"), None);
         assert!(say("t2", "be kind").unwrap().starts_with("[herdr] Who you are"));
@@ -282,6 +293,12 @@ mod tests {
         assert_eq!(fs::read_to_string(path(&home, "ada", "md").unwrap()).unwrap(), long);
         forget(&home, "ada");
         assert!(say("t1", "be kind").unwrap().starts_with("[herdr] Who you are"));
+        // Where no file can be written the text itself is typed, if it is short.
+        fs::remove_dir_all(home.state_dir().join("context")).unwrap();
+        fs::write(home.state_dir().join("context"), "in the way").unwrap();
+        let preface = |text: &str| super::preface(&home, "ada", "t9", text);
+        assert!(preface("be kind").unwrap().unwrap().contains("be kind"));
+        assert!(preface(&long).is_err());
     }
 
     #[test]

@@ -804,24 +804,36 @@ fn a_turn_under_way_when_the_daemon_stopped_has_an_end() {
     assert_eq!(other.replies("a").len(), 1);
 }
 
+/// The file that a terminal was told to read in place of a message too long to type.
+fn file_named(typed: &str) -> std::path::PathBuf {
+    let (_, rest) = typed.split_once("in the file ").expect(typed);
+    let (path, _) = rest.split_once(". Read").expect(typed);
+    path.into()
+}
+
 #[test]
-fn long_messages_fit_a_session_and_not_a_terminal() {
+fn long_messages_fit_a_session_and_reach_a_terminal_as_a_file() {
     let fakes = Fakes::new("claude");
     fakes.ok("bot.create", json!({"id": "a"}));
     let terminal = fakes.bot("t", json!({"driver": "terminal"}));
     let long = "x".repeat(200 * 1024);
-    assert_eq!(
-        fakes.ask("message.send", json!({"bot": "t", "text": long})),
-        Err("invalid".into())
-    );
+    // Too long to type: the terminal is told where to read it.
+    fakes.ok("message.send", json!({"bot": "t", "text": long}));
+    let flushed = json!(fakes.service().flush_bot("t", true).unwrap());
+    assert_eq!(flushed["outcome"], "delivered", "{flushed}");
+    let typed = fakes.core.received(&terminal).pop().unwrap();
+    assert!(typed.len() < 1_000 && !typed.contains("xxxx"), "{typed}");
+    assert!(std::fs::read_to_string(file_named(&typed)).unwrap().ends_with(&long));
     assert_eq!(fakes.turn("a", &long)["text"], "Hello");
     assert!(fakes.told()[0].contains(&long));
     let longer = "x".repeat(256 * 1024 + 1);
-    assert_eq!(
-        fakes.ask("message.send", json!({"bot": "a", "text": longer})),
-        Err("invalid".into())
-    );
-    // One that waits when its bot goes back to a terminal is not typed in: it fails with the reason.
+    for bot in ["a", "t"] {
+        assert_eq!(
+            fakes.ask("message.send", json!({"bot": bot, "text": longer})),
+            Err("invalid".into())
+        );
+    }
+    // One that waits when its bot goes back to a terminal goes there the same way.
     fakes.until("no work", || fakes.status("a") == "idle");
     fakes.advance(31 * MINUTE);
     fakes.service().sessions_tend();
@@ -829,12 +841,13 @@ fn long_messages_fit_a_session_and_not_a_terminal() {
     fakes.ok("bot.update", json!({"id": "a", "driver": "terminal"}));
     let a = fakes.start("a");
     let flushed = json!(fakes.service().flush_bot("a", true).unwrap());
-    assert_eq!(flushed["outcome"], "failed", "{flushed}");
+    assert_eq!(flushed["outcome"], "delivered", "{flushed}");
     assert_eq!(
         fakes.state("a", &waiting["message"]["message_id"]),
-        "failed"
+        "delivered"
     );
-    assert!(fakes.core.received(&a).is_empty() && fakes.core.received(&terminal).is_empty());
+    let typed = fakes.core.received(&a).pop().unwrap();
+    assert!(std::fs::read_to_string(file_named(&typed)).unwrap().ends_with(&long));
 }
 
 #[test]

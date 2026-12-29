@@ -89,6 +89,9 @@ pub enum Kind {
     Choice,
     /// What the daemon tells the person in the bot's chat. The bot never reads it.
     Notice,
+    /// What the tools returned that the bot called from blocks in its answer
+    /// (see `harness::terminal::blocks`).
+    Tool,
 }
 
 /// What a history line records.
@@ -179,6 +182,10 @@ pub struct Message {
     /// Why it is cancelled instead of being queued again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked: Option<String>,
+    /// An answer that the bot did not hand in: the daemon took it from the
+    /// screen of its terminal when its turn ended without one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub screen: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -204,6 +211,7 @@ impl Message {
             terminal: None,
             session: false,
             revoked: None,
+            screen: false,
             created_at: at.clone(),
             updated_at: at,
         }
@@ -323,6 +331,8 @@ pub struct NewReply {
     pub turn: Option<Turn>,
     /// A routine's session of its own found it out: no turn in the bot's terminal ended with it.
     pub by_routine: bool,
+    /// Taken from the screen of the bot's terminal, not handed in by the bot.
+    pub screen: bool,
 }
 
 /// How the turn that a message started ended.
@@ -333,6 +343,9 @@ pub struct Answer {
     pub sure: bool,
     /// It ended in an error, and the text says which.
     pub failed: bool,
+    /// Taken from the screen of the bot's terminal. It may hold anything that
+    /// was shown there, so it goes to nobody but the person by itself.
+    pub screen: bool,
 }
 
 /// Turns since the bot was last asked to reflect. A harness that reports its
@@ -536,7 +549,7 @@ impl Store {
     /// Records what `bot` answered, or the error its turn ended in. It is for
     /// reading only and never queued. `false` if that id is recorded already.
     pub fn reply(&mut self, bot: &str, new: NewReply, now: u64) -> io::Result<(String, bool)> {
-        let NewReply { id, text, failed, turn, by_routine } = new;
+        let NewReply { id, text, failed, turn, by_routine, screen } = new;
         validate_bot_id(bot)?;
         validate_length(&text, MAX_REPLY_BYTES)?;
         let id = id.unwrap_or_else(|| new_message_id(now));
@@ -549,10 +562,16 @@ impl Store {
         let message = Message {
             client_id: turn.or(told).map(|turn| turn.key()),
             state: if failed { State::Failed } else { State::Delivered },
+            screen,
             ..Message::new(id.clone(), kind, bot.to_owned(), USER.into(), text, now)
         };
         self.append(bot, Event::Replied, message, now)?;
         Ok((id, true))
+    }
+
+    /// Whether an answer of `bot` with this id is recorded already.
+    pub fn replied(&self, bot: &str, id: &str) -> bool {
+        self.logs.get(bot).is_some_and(|log| log.replies.contains(id))
     }
 
     /// Records something the daemon tells the person in the chat of `bot`.
@@ -991,7 +1010,12 @@ impl Log {
                     }
                 };
                 if let Some(asked) = asked {
-                    let answer = Answer { text: message.text.clone(), sure: how == Some("answers"), failed: message.state == State::Failed };
+                    let answer = Answer {
+                        text: message.text.clone(),
+                        sure: how == Some("answers"),
+                        failed: message.state == State::Failed,
+                        screen: message.screen,
+                    };
                     self.answers.insert(asked, answer);
                 }
             }

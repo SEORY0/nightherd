@@ -32,7 +32,12 @@ impl Service {
                 eprintln!("nightherd-botd: cannot write the skills of {}: {e}", pack.title);
             }
         }
-        prompt::compose(&self.home, store, config, &self.command(), &self.part(config), self.now())
+        // Without the registry it is told what holds for the harnesses of the app.
+        let reach = match self.harnesses() {
+            Ok(known) => prompt::Reach::among(config, &known),
+            Err(_) => prompt::Reach::of(config),
+        };
+        prompt::compose(&self.home, store, config, &self.command(), &self.part(config), self.now(), reach)
     }
 
     /// The words to put before the bot's next message, and the context they

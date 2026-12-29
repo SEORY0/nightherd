@@ -751,7 +751,8 @@ impl Service {
             State::Delivered => {}
         }
         if let Some(answer) = answer {
-            return if answer.failed { self.run_failed(routine, run, &clip(&answer.text, 300)) } else { self.run_done(routine, run, Some(answer.text), !answer.sure) };
+            // What was taken from its screen is not sure to be its answer.
+            return if answer.failed { self.run_failed(routine, run, &clip(&answer.text, 300)) } else { self.run_done(routine, run, Some(answer.text), !answer.sure || answer.screen) };
         }
         if run.state == RunState::Queued {
             self.change_open(run, |run| run.state = RunState::Running)?;

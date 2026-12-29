@@ -78,6 +78,11 @@ pub struct BotConfig {
     /// Which of the app's skills it has beside its own: ids of packs in `library`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub packs: Vec<String>,
+    /// The daemon runs harmless tools that the bot calls from blocks in its
+    /// answers (see `harness::terminal::blocks`): for a program in a terminal
+    /// that has neither MCP nor a shell. Only the person turns it on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reply_tools: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,6 +167,7 @@ impl BotConfig {
             color: None,
             shape: None,
             packs: Vec::new(),
+            reply_tools: false,
             created_at: None,
             updated_at: None,
             extra: Map::new(),
@@ -239,6 +245,11 @@ impl BotConfig {
             }
             _ => {}
         }
+        if self.reply_tools && self.driver.is_some_and(Driver::structured) {
+            return Err(invalid(
+                "tools in answers are for a program in a terminal; without one it has the tools themselves",
+            ));
+        }
         // In a terminal only some are known to take such options.
         let told = self.command.is_some()
             || self.driver.is_some_and(Driver::structured)
@@ -272,6 +283,16 @@ impl BotConfig {
         match self.driver {
             Some(driver) if driver.structured() => true,
             _ => self.command.is_none() && is_known_harness(&self.harness),
+        }
+    }
+
+    /// What is known of its program in a terminal: what the registry has for
+    /// its harness. Of a command of the person's own nothing is known.
+    pub fn terminal_among(&self, known: &[Harness]) -> harnesses::Terminal {
+        let harness = known.iter().find(|harness| harness.id == self.harness);
+        match (&self.command, harness) {
+            (None, Some(harness)) => harness.terminal.clone(),
+            _ => harnesses::Terminal::default(),
         }
     }
 

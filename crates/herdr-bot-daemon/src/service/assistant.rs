@@ -131,6 +131,8 @@ impl Service {
         let over = store.questions().filter_map(|question| {
             let end = match (store.answer(&question.bot, &question.message_id), question.state) {
                 (Some(answer), _) if answer.failed => Err(format!("its turn ended in an error: {}", answer.text)),
+                // What its screen showed is for the person to look at, not an answer to pass on.
+                (Some(answer), _) if answer.screen => Err("it ended its turn without handing in an answer; what its terminal showed is in its chat with the person".into()),
                 (Some(answer), _) => Ok(answer.text.clone()),
                 (None, State::Failed | State::Cancelled) => Err(question.last_error.clone().unwrap_or_else(|| "it could not be reached".into())),
                 // Later still the one that asked is gone, or was told nothing for another reason.

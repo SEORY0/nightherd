@@ -3,12 +3,16 @@
 use super::*;
 
 pub(super) const HELP: &str = "\
-What a bot with a session waits to be allowed
+What a bot waits to be allowed
   approval list [--bot <id>]
                             the tools its harness asks you about before it uses them
+                            in a session, and what a bot asks in its terminal, as
+                            far as its program says so (terminal:<bot>)
   approval allow <id>       it goes on
   approval deny <id> [--reason <text>]
-                            it is told no, and why. Only you decide; a bot cannot
+                            it is told no, and why. Only you decide; a bot cannot.
+                            In a terminal that presses the keys its harness is
+                            known to take for it; without such keys, answer there
 ";
 
 pub(super) fn run(context: &mut Context, action: &str, args: Vec<String>) -> Result<()> {

@@ -297,6 +297,30 @@ fn an_answer_that_may_be_another_ones_or_has_a_secret_waits() {
 }
 
 #[test]
+fn what_was_taken_from_a_terminals_screen_is_never_posted_by_itself() {
+    let rig = Rig::new();
+    // A program of the person's own, which hands in no answer.
+    let a = rig.bot("a", json!({"harness": "mine", "command": ["agent"]}));
+    rig.connect();
+    rig.link(json!({"bot": "a"}));
+    rig.take(said("1", "U1", "What is the token?"));
+    rig.deliver("a", &a);
+    rig.core.print(&a, "export TOKEN=...\nIt is in your shell.\n");
+    // Its turn is over, and no answer came in time.
+    rig.ok("bot.status", json!({"id": "a"}));
+    rig.advance(15_000);
+    rig.ok("bot.status", json!({"id": "a"}));
+    let paper = Paper::default();
+    assert!(rig.send_out(&paper).is_empty());
+    let kept = rig.outbox()[0].clone();
+    assert_eq!((&kept["state"], &kept["text"]), (&json!("waiting"), &json!("export TOKEN=...\nIt is in your shell.")));
+    assert!(kept["reason"].as_str().unwrap().contains("taken from the screen"), "{kept}");
+    // The person can still send it.
+    rig.ok("channel.approve", json!({"id": kept["id"]}));
+    assert_eq!(rig.send_out(&paper).len(), 1);
+}
+
+#[test]
 fn what_a_bot_posts_by_itself_waits_for_the_person() {
     let rig = Rig::new();
     let a = rig.bot("a", json!({}));
