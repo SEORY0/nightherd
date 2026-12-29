@@ -41,21 +41,59 @@ pub struct Context {
     pub problems: Vec<Problem>,
 }
 
-/// One bot's skills that can be used, those held back, and those that are broken.
+/// One bot's skills that can be used, those held back, and those that are
+/// broken; and the person's shared skills, which every bot has, but for
+/// those that the bot has one of its own for.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct SkillList {
     pub skills: Vec<Skill>,
     pub held: Vec<String>,
     pub problems: Vec<Problem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shared: Vec<Skill>,
+    /// Shared skills that cannot be used, by name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shared_problems: Vec<Problem>,
 }
 
 impl SkillList {
-    /// Whether the bot has one of this name, in whatever state. It then takes the place of the app's.
-    pub fn has(&self, name: &str) -> bool {
+    /// Whether the bot has one of its own by this name, in whatever state.
+    pub fn own(&self, name: &str) -> bool {
         self.skills.iter().any(|skill| skill.name == name)
             || self.held.iter().any(|held| held == name)
             || self.problems.iter().any(|problem| problem.id == name)
     }
+
+    /// Whether there is one of this name before the app's: the bot's own, or
+    /// a shared one, in whatever state. It then takes the place of the app's.
+    pub fn has(&self, name: &str) -> bool {
+        self.own(name)
+            || self.shared.iter().any(|skill| skill.name == name)
+            || self.shared_problems.iter().any(|problem| problem.id == name)
+    }
+
+    /// Its own and the shared ones, as they are told: its own first.
+    pub fn told(&self) -> impl Iterator<Item = &Skill> {
+        self.skills.iter().chain(&self.shared)
+    }
+}
+
+/// The person's shared skills, by name, and those that cannot be used. The
+/// files are the person's and read as they are, like their `base.md`.
+pub fn shared_skills(home: &BotHome) -> io::Result<(Vec<Skill>, Vec<Problem>)> {
+    let dir = home.shared_skills_dir();
+    let (names, mut problems) = skills::folders(&dir)?;
+    let mut shared = Vec::new();
+    for name in names {
+        let path = dir.join(&name).join(skills::FILE);
+        let read = skills::read_text(&path).and_then(|text| Skill::read(&name, &text, path));
+        match read {
+            Ok(skill) => shared.push(skill),
+            Err(e) => problems.push(Problem { id: name, error: e.to_string() }),
+        }
+    }
+    problems.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok((shared, problems))
 }
 
 pub fn skill_list(home: &BotHome, store: &mut Store, bot: &str, now: u64) -> io::Result<SkillList> {
@@ -67,18 +105,26 @@ pub fn skill_list(home: &BotHome, store: &mut Store, bot: &str, now: u64) -> io:
             if held {
                 list.held.push(name.clone());
             }
+            let path = dir.join(&name).join(skills::FILE);
             match text {
-                Some(text) => Ok(Some((skills::parse(&name, &text)?, skills::on_request(&text)))),
+                Some(text) => Ok(Some(Skill::read(&name, &text, path)?)),
                 None if held => Ok(None),
                 None => Err(io::Error::new(io::ErrorKind::NotFound, format!("no {}", skills::FILE))),
             }
         });
-        let path = dir.join(&name).join(skills::FILE);
         match used {
-            Ok(Some((description, on_request))) => list.skills.push(Skill { name, description, on_request, path }),
+            Ok(Some(skill)) => list.skills.push(skill),
             Ok(None) => {}
             Err(e) => list.problems.push(Problem { id: name, error: e.to_string() }),
         }
+    }
+    // Shared skills that cannot be read at all keep no bot from its own.
+    match shared_skills(home) {
+        Ok((shared, problems)) => {
+            list.shared = shared.into_iter().filter(|skill| !list.own(&skill.name)).collect();
+            list.shared_problems = problems.into_iter().filter(|problem| !list.own(&problem.id)).collect();
+        }
+        Err(e) => list.shared_problems.push(Problem { id: "*".into(), error: e.to_string() }),
     }
     Ok(list)
 }

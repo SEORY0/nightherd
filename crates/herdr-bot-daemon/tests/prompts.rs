@@ -33,7 +33,8 @@ fn a_bot_with_nothing_of_its_own_is_told_how_to_work_who_it_is_and_its_tools() {
     let context = context(&rig, "a");
     let text = context["text"].as_str().unwrap();
     let names: Vec<_> = layers(&context).into_iter().map(|layer| layer.0).collect();
-    assert_eq!(names, ["base", "persona", "tools"]);
+    // And the skills that every bot begins with, each with what it is for.
+    assert_eq!(names, ["base", "persona", "skills", "tools"]);
     assert!(text.starts_with(BASE.trim_end()), "{text}");
     assert!(text.contains("\n\n# Who you are\n\nYou are Ada.\nYour job: Keeps the calendar\n\nYour character shapes"), "{text}");
     assert!(
@@ -43,10 +44,23 @@ fn a_bot_with_nothing_of_its_own_is_told_how_to_work_who_it_is_and_its_tools() {
         "{context}"
     );
     assert!(
-        text.len() <= budget::BASE + budget::PERSONA + budget::TOOLS,
+        text.len() <= budget::BASE + budget::PERSONA + budget::SKILLS + budget::TOOLS,
         "{}",
         text.len()
     );
+    for name in [
+        "write-as-me", "keep-in-mind", "where-was-that", "delegate-well", "team-handoff", "make-a-file", "show-the-result",
+        "plugin-setup", "looking-up", "on-a-website", "first-week",
+    ] {
+        let line = text.lines().find(|line| line.starts_with(&format!("- {name}: "))).unwrap_or_else(|| panic!("{name}: {text}"));
+        assert!(line.contains(" Use ") && !line.ends_with('…'), "{line}");
+    }
+    assert!(!text.contains("by name only") && !text.contains("More skills than fit"), "{text}");
+
+    // Without that pack it is as before there was one: how to work, who it is, the tools.
+    rig.ok("bot.update", json!({"id": "a", "packs": []}));
+    let names: Vec<_> = layers(&self::context(&rig, "a")).into_iter().map(|layer| layer.0).collect();
+    assert_eq!(names, ["base", "persona", "tools"]);
 }
 
 #[test]
@@ -127,8 +141,11 @@ fn the_layers_come_in_their_order_and_each_stays_within_its_budget() {
     }
     let sum: usize = layers.iter().map(|layer| layer.1).sum();
     assert_eq!(text.len(), sum + 2 * (layers.len() - 1) + 1);
+    // The character is the person's own text, told whole on top of what the app says.
+    let character = layers.iter().find(|layer| layer.0 == "persona").unwrap().1;
+    assert!(character > budget::PERSONA && character < budget::PERSONA + story.len(), "{character}");
     assert!(
-        text.len() <= budget::FIXED + budget::ROLE + 16,
+        text.len() <= budget::FIXED + budget::ROLE + 16 + character - budget::PERSONA,
         "{}",
         text.len()
     );
@@ -139,18 +156,15 @@ fn the_layers_come_in_their_order_and_each_stays_within_its_budget() {
         .filter(|layer| layer.3)
         .map(|layer| layer.0.as_str())
         .collect();
-    assert_eq!(cut, ["persona", "memory", "skills"]);
+    assert_eq!(cut, ["memory", "skills"]);
 
+    // The SOUL.md is told to its last line: it is the person's to spend.
+    assert!(
+        text.contains(&format!("\n\n{}\n\nYour character shapes", story.trim_end()))
+            && !text.contains("Your character is longer"),
+        "{text}"
+    );
     // What is cut says where the rest is, and loses what counts least.
-    assert!(
-        text.contains("Chapter 0 of") && !text.contains("Chapter 149 of"),
-        "{text}"
-    );
-    assert!(
-        text.contains("(Your character is longer than fits here. All of it: ")
-            && text.contains(" soul show a)"),
-        "{text}"
-    );
     assert!(
         (0..3).all(|n| text.contains(&format!("Rule {n}: answer in Korean."))),
         "{text}"

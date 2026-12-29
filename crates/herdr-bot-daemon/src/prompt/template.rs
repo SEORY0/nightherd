@@ -169,7 +169,7 @@ mod tests {
     fn a_file_has_a_main_text_and_named_sections() {
         assert!(part("persona", "").starts_with("# Who you are\n"));
         assert!(part("persona", "").ends_with("still applies."));
-        assert!(part("persona", "cut").starts_with("(Your character is longer"));
+        assert!(part("skills", "cut").starts_with("(More skills than fit here."));
         // A section may begin with a space or an empty line, which is part of it.
         assert!(part("room", "seen").starts_with(" In this turn"));
         assert!(part("role", "projects").starts_with("\nThe person's projects"));

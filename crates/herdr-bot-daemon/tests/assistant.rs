@@ -84,8 +84,8 @@ fn the_main_bot_knows_the_others_and_nobody_else_is_told() {
     assert!(told.contains(&format!("Other assistants:\n- noa (Noa): Finds papers [works in {}]\n", place.path().display())), "{told}");
     // The role stands with who the bot is: after the persona, before what is known and the tools.
     let at = |part: &str| told.find(part).unwrap_or_else(|| panic!("{part}"));
-    assert!(at("# Who you are") < at("# Your role on the team") && at("# Your role on the team") < at("# Tools in Nightherd"), "{told}");
-    assert!(!told.contains("- grok") && !told.contains("projects") && told.contains("bot create <id> --harness claude --name"), "{told}");
+    assert!(at("# Who you are") < at("# Your role on the team") && at("# Your role on the team") < at("# Skills") && at("# Skills") < at("# Tools in Nightherd"), "{told}");
+    assert!(!told.contains("- grok") && !told.contains("The person's projects") && told.contains("bot create <id> --harness claude --name"), "{told}");
     assert!(!rig.told("noa").contains("# Your role on the team"));
     let bots = rig.ok("bot.list", json!({}))["bots"].as_array().unwrap().clone();
     assert_eq!(bots.iter().map(|bot| &bot["primary"]).collect::<Vec<_>>(), [&json!(true), &json!(false)]);

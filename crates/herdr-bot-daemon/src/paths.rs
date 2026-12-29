@@ -100,6 +100,12 @@ impl BotHome {
         self.root.join(".shared")
     }
 
+    /// The person's skills that every bot has, one `<name>/SKILL.md` each.
+    /// Theirs alone: nothing the daemon does for a bot writes there.
+    pub fn shared_skills_dir(&self) -> PathBuf {
+        self.shared_dir().join("skills")
+    }
+
     /// Harnesses that the person added, one `<id>.json` each.
     pub fn harness_dir(&self) -> PathBuf {
         self.shared_dir().join("harnesses")

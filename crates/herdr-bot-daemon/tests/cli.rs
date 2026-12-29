@@ -204,11 +204,17 @@ fn memory_and_skills_from_the_command_line() {
     let home = tmp.path();
     text(home, &["bot", "create", "ada", "--memory-updates", "auto", "--reflect-every", "5"]);
     assert_eq!(json(home, &["bot", "show", "ada"])["bot"]["reflect_every"], 5);
-    // Without a persona, memory or skills there is still how any bot works, and its tools.
+    // Without a persona or memory there is still how any bot works, the skills every bot begins with, and its tools.
     let bare = text(home, &["bot", "context", "ada"]);
     // And who it is, even if only by its name.
     assert!(bare.starts_with("# How you work") && bare.contains("# Tools in Nightherd"), "{bare}");
-    assert!(bare.contains("\n\n# Who you are\n\nYou are ada.\n\nYour character shapes") && !bare.contains("# Skills"), "{bare}");
+    assert!(bare.contains("\n\n# Who you are\n\nYou are ada.\n\nYour character shapes") && bare.contains("\n\n# Skills\n") && bare.contains("\n## Core, by Nightherd\n"), "{bare}");
+    assert_eq!(json(home, &["bot", "show", "ada"])["bot"]["packs"], json!(["core"]));
+    // As before there was that pack, once the person switches it off: no word of skills.
+    text(home, &["bot", "update", "ada", "--packs="]);
+    let bare = text(home, &["bot", "context", "ada"]);
+    assert!(bare.contains("# Tools in Nightherd") && !bare.contains("# Skills"), "{bare}");
+    assert_eq!(json(home, &["bot", "show", "ada"])["bot"].get("packs"), None);
     text(home, &["soul", "write", "ada", "You are Ada."]);
     text(home, &["memory", "propose", "ada", "--add", "--summary", "--summary=why"]);
     assert_eq!(json(home, &["memory", "show", "ada"])["text"], "- --summary\n");
@@ -233,6 +239,30 @@ fn memory_and_skills_from_the_command_line() {
     // A whole page is no longer taken from a bot.
     assert_eq!(json(home, &["memory", "propose", "ada", "a page"])["code"], "invalid");
     for wrong in [&["memory", "write", "ada"][..], &["skill", "write", "ada", "x"], &["change", "undo", "ada"], &["soul"], &["skill", "eat", "ada"]] {
+        assert_eq!(run(home, wrong).status.code(), Some(2), "{wrong:?}");
+    }
+
+    // The person's shared skills, which every bot has beside its own.
+    assert_eq!(text(home, &["skill", "shared", "list"]), "no shared skills\n");
+    let ours = "---\nname: greet\ndescription: Say hello our way\n---\nWave.\n";
+    assert!(text(home, &["skill", "shared", "write", "greet", "--", ours]).starts_with("added the shared skill greet, at "));
+    assert!(text(home, &["skill", "shared", "write", "greet", "--", &ours.replace("Wave", "Bow")]).starts_with("changed the shared skill greet"));
+    assert_eq!(text(home, &["skill", "shared", "list"]), "greet\tSay hello our way\n");
+    assert!(text(home, &["skill", "shared", "show", "greet"]).contains("Bow."));
+    assert_eq!(text(home, &["skill", "list", "ada"]), "diff\tRead a diff\ngreet\tSay hello our way\t(shared)\n");
+    assert!(text(home, &["skill", "show", "ada", "greet"]).contains("Bow."));
+    // A skill that a bot suggested, accepted for all bots; and a bot's own, made a shared one.
+    let other = skill.replace("diff", "review");
+    let line = text(home, &["skill", "propose", "ada", "review", "--", &other]);
+    let id = line.split('\t').next().unwrap();
+    assert!(text(home, &["change", "approve", "ada", id, "--shared"]).contains("\tshared\tskill:review\tby ada"));
+    assert_eq!(text(home, &["skill", "shared", "list"]), "greet\tSay hello our way\nreview\tRead a review\n");
+    let moved = text(home, &["skill", "share", "ada", "diff"]);
+    assert!(moved.starts_with("diff is a shared skill of all bots now, at ") && moved.ends_with("its own was removed\n"), "{moved}");
+    assert_eq!(text(home, &["skill", "list", "ada"]).lines().filter(|line| line.ends_with("\t(shared)")).count(), 3);
+    assert_eq!(text(home, &["skill", "shared", "delete", "greet"]), "deleted the shared skill greet\n");
+    assert_eq!(json(home, &["skill", "shared", "show", "greet"])["code"], "not_found");
+    for wrong in [&["skill", "shared"][..], &["skill", "shared", "eat"], &["skill", "shared", "write", "x"], &["skill", "share", "ada"]] {
         assert_eq!(run(home, wrong).status.code(), Some(2), "{wrong:?}");
     }
 }
@@ -278,7 +308,7 @@ fn the_library_from_the_command_line_and_over_mcp() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
     let list = text(home, &["library", "list"]);
-    assert!(list.contains("pstack\t56 skills\tLauren Tan (poteto) (MIT)\t") && list.lines().count() == 3, "{list}");
+    assert!(list.contains("pstack\t56 skills\tLauren Tan (poteto) (MIT)\t") && list.lines().count() == 4 && list.starts_with("core\t11 skills\tNightherd (Apache-2.0)\t"), "{list}");
     let shown = text(home, &["library", "show", "pstack"]);
     assert!(shown.contains("license: MIT\n") && shown.contains("\ninterrogate\t"), "{shown}");
     assert!(text(home, &["library", "show", "pstack", "--file", "LICENSE"]).contains("Lauren Tan"));

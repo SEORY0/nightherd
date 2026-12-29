@@ -1,6 +1,8 @@
 ---
 name: triage
 description: "Go through a pile, such as mails, issues, tickets, notes or files, and sort it into what needs somebody now, later, or not at all. Use for /triage, for \"sort these\" and \"what is important here\"."
+metadata:
+  nightherd-tags: thinking
 ---
 
 # Triage

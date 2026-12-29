@@ -115,6 +115,10 @@ pub enum ChangeState {
     Applied,
     Rejected,
     Undone,
+    /// A skill that a bot suggested and the person made a shared one, for
+    /// all bots: it is in `<home>/.shared/skills`, and the bot's own folder
+    /// stayed as it was.
+    Shared,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -450,6 +454,27 @@ impl Changes {
         }
         change.before = current;
         self.apply(home, bot, change, now)
+    }
+
+    /// The person accepts a skill that a bot suggested, for all of their bots:
+    /// it is written to the shared skills, and nothing of the bot's own
+    /// changes. One of that name that is shared already and says something
+    /// else needs `force`.
+    pub fn share(&mut self, home: &BotHome, bot: &str, id: &str, force: bool, now: u64) -> io::Result<Change> {
+        let mut change = self.waiting(bot, id)?.clone();
+        let Subject::Skill(name) = &change.subject else {
+            return Err(invalid(format!("{} is the bot's own; only a skill can be shared with all bots", change.subject)));
+        };
+        if change.from == BY_FILE {
+            return Err(invalid("that is an edit of the bot's own files; accept or reject it there"));
+        }
+        let Some(text) = change.after.as_deref() else {
+            return Err(invalid("that removes a skill; there is nothing to share"));
+        };
+        skills::shared_write(home, name, text, force)?;
+        change.approved = true;
+        change.state = ChangeState::Shared;
+        self.record(bot, change, now)
     }
 
     /// The person turns a proposal down. An edit made around the daemon is taken back.

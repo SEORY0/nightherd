@@ -558,18 +558,7 @@ pub fn request(tool: &str, given: &Value, bot: &str) -> Option<Request> {
         ),
         "propose_skill" => {
             let said = |name: &str| given[name].as_str().unwrap_or_default().trim().to_owned();
-            // JSON's quotes are YAML's too, as long as it is one line.
-            let description = json!(
-                said("description")
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            );
-            let text = format!(
-                "---\nname: {}\ndescription: {description}\n---\n\n{}\n",
-                said("name"),
-                said("instructions")
-            );
+            let text = crate::skills::page(&said("name"), &said("description"), &said("instructions"));
             pass(
                 Request::new("skill.propose")
                     .with("bot", bot)
@@ -783,7 +772,9 @@ pub fn said(tool: &str, body: &Value, bot: &str) -> String {
             }
         }
         "propose_skill" => {
-            "Suggested. It counts once the person accepts it; tell them what it is for and that /<name> starts it.".into()
+            "Suggested. It counts once the person accepts it, for you alone or as a shared skill of all their assistants: that is \
+             their choice. Tell them what it is for and that /<name> starts it."
+                .into()
         }
         REPLY => "Taken as your answer for this turn. End your turn now, without saying it again.".into(),
         _ => format!("{body:#}"),

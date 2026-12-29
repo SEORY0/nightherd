@@ -297,5 +297,5 @@ fn every_bot_is_told_how_to_work_and_how_it_reaches_its_tools() {
     assert_eq!(rig.read(".shared/prompts/base.md"), "Be brief.\n");
     // A bot without memory of its own is not told of a tool for it.
     rig.ok("bot.update", json!({"id": "a", "memory_updates": "off"}));
-    assert!(!told("a").contains("remember"), "{}", told("a"));
+    assert!(!told("a").contains("- remember") && told("a").contains("- recall / search_past: "), "{}", told("a"));
 }

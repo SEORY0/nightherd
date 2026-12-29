@@ -1140,7 +1140,7 @@ fn the_prompt_has_the_rules_first_and_memory_within_its_budget() {
         "{text}"
     );
     let memory = at("# Who you are") - at("# The person's standing preferences")
-        + at("# Tools in Nightherd")
+        + at("# Skills")
         - at("# What you know about the person");
     assert!(
         (2_500..=herdr_bot_daemon::prompt::budget::RULES + herdr_bot_daemon::prompt::budget::MEMORY).contains(&memory),

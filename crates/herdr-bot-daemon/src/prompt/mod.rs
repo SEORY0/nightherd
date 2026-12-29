@@ -69,7 +69,9 @@ pub mod budget {
     /// The person's standing preferences. Rules count more than facts: when
     /// there are more, they take of the room of [`MEMORY`] before any is left out.
     pub const RULES: usize = 1_280;
-    /// Who the bot is: its name, what it is for and its `SOUL.md`.
+    /// Who the bot is: its name and what it is for, with a `SOUL.md` that
+    /// fits. A longer one is told whole on top of this: it is the person's
+    /// to spend, like their own `base.md`.
     pub const PERSONA: usize = 1_280;
     /// The main bot's role, with the other bots and the person's projects.
     pub const ROLE: usize = 2_304;
@@ -259,28 +261,126 @@ fn tools(config: &BotConfig, command: &str, reach: Reach) -> (String, bool) {
     (render(true), true)
 }
 
-/// Who the bot is: its name, what it is for, and its `SOUL.md` as far as
-/// that fits.
-fn persona(config: &BotConfig, soul: &str, command: &str) -> (String, bool) {
+/// Who the bot is: its name, what it is for, and all of its `SOUL.md`. The
+/// character is the person's own text and is never cut: [`budget::PERSONA`]
+/// is what the frame and a usual character take, and a longer one takes more.
+fn persona(config: &BotConfig, soul: &str) -> String {
     let line = |text: &str, most: usize| text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(most).collect::<String>();
     let name = line(&config.name, 60);
     let about = line(config.about.as_deref().unwrap_or_default(), 300);
-    let with = |soul: &str| fill(part("persona", ""), &[("name", &name), ("about", &about), ("soul", soul)]);
-    let whole = with(soul);
-    if whole.len() <= budget::PERSONA {
-        return (whole, false);
-    }
-    let show = format!("{command} soul show {}", config.id);
-    let note = fill(part("persona", "cut"), &[("show", &show)]);
-    let room = budget::PERSONA.saturating_sub(with("").len() + 2);
-    (with(&fit(soul, room, &note).0), true)
+    fill(part("persona", ""), &[("name", &name), ("about", &about), ("soul", soul)])
 }
 
-/// The bot's skills and those of its packs. What does not fit with its
-/// description is told with a shorter one, and then by name alone.
+/// A bot with more skills to describe than this is told them by name, under
+/// the situations they are for, and the ones that fit a message with that
+/// message (see [`fitting_skills`]).
+pub const MAX_LISTED_SKILLS: usize = 40;
+/// The situation of a skill that names none.
+const OTHER: &str = "other";
+
+/// A skill that a bot is told with what it is for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Described {
+    pub name: String,
+    pub description: String,
+    /// See `skills::before`.
+    pub before: bool,
+    /// See `skills::tags`.
+    pub tags: Vec<String>,
+}
+
+/// The skills that a bot is told with their descriptions, in the order it
+/// reads them: its own, the person's shared ones, then those of its packs
+/// that nothing before takes the place of. Not the ones that are only for
+/// when somebody asks, nor what a pack keeps apart (see `Pack::apart`).
+pub fn described(config: &BotConfig, list: &context::SkillList) -> Vec<Described> {
+    let told = list.told().filter(|skill| !skill.on_request).map(|skill| Described {
+        name: skill.name.clone(),
+        description: skill.description.clone(),
+        before: skill.before,
+        tags: skill.tags.clone(),
+    });
+    let mut all: Vec<Described> = told.collect();
+    for pack in library::chosen(&config.packs) {
+        let open = pack.skills.iter().filter(|skill| !skill.on_request && !pack.apart(&skill.name) && !list.has(&skill.name));
+        all.extend(open.map(|skill| Described {
+            name: skill.name.clone(),
+            description: skill.description.clone(),
+            before: skill.before,
+            tags: skill.tags.clone(),
+        }));
+    }
+    all
+}
+
+/// Whether the bot has so many skills that it is told them by situation.
+pub fn many_skills(skills: &[Described]) -> bool {
+    skills.len() > MAX_LISTED_SKILLS
+}
+
+/// Skills by the first situation each names, a line a situation, in the
+/// order the situations first come up; those that name none come last.
+fn by_situation(skills: &[Described]) -> String {
+    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for skill in skills {
+        let tag = skill.tags.first().map_or(OTHER, String::as_str);
+        match groups.iter_mut().find(|(known, _)| *known == tag) {
+            Some((_, names)) => names.push(&skill.name),
+            None => groups.push((tag, vec![&skill.name])),
+        }
+    }
+    groups.sort_by_key(|(tag, _)| *tag == OTHER);
+    let lines = groups.iter().map(|(tag, names)| format!("- {tag}: {}", names.join(", ")));
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// How many skills a turn is told that may fit its message, and how much of
+/// what each is for.
+const FITTING_SKILLS: usize = 3;
+const FITTING_CHARS: usize = 140;
+
+/// The line after "Skills that may fit:" for a message to a bot that is told
+/// its skills by name only: those whose name, situations or description
+/// share the most telling words with the message. None when the bot is told
+/// what each skill is for anyway, or when nothing fits. By words only, so
+/// that no turn waits for a model: a message in another language than the
+/// descriptions finds little.
+pub fn fitting_skills(skills: &[Described], message: &str) -> Option<String> {
+    use crate::search::text::{telling, terms};
+    if !many_skills(skills) {
+        return None;
+    }
+    let said: std::collections::HashSet<String> = terms(message).into_iter().filter(|term| telling(term)).collect();
+    if said.is_empty() {
+        return None;
+    }
+    let mut scored: Vec<(usize, usize, &Described)> = Vec::new();
+    for (at, skill) in skills.iter().enumerate() {
+        // What it is called and what it is for count twice as much as a word of its description.
+        let named = terms(&format!("{} {}", skill.name, skill.tags.join(" ")));
+        let about = terms(&skill.description);
+        let hits = |words: &[String]| said.iter().filter(|term| words.contains(term)).count();
+        let score = 2 * hits(&named) + hits(&about);
+        if score >= 2 {
+            scored.push((score, at, skill));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let lines = scored.iter().take(FITTING_SKILLS).map(|(_, _, skill)| {
+        let about: String = skill.description.chars().take(FITTING_CHARS).collect();
+        let more = if about.len() < skill.description.len() { "…" } else { "" };
+        format!("{}: {about}{more}", skill.name)
+    });
+    let line = lines.collect::<Vec<_>>().join("; ");
+    (!line.is_empty()).then_some(line)
+}
+
+/// The bot's skills, the person's shared ones and those of its packs. What
+/// does not fit with its description is told with a shorter one, and then
+/// by name alone. More than [`MAX_LISTED_SKILLS`] are told by situation.
 fn skills(home: &BotHome, config: &BotConfig, list: &context::SkillList, command: &str, reach: Reach) -> Option<(String, bool)> {
     let packs: Vec<_> = library::chosen(&config.packs).collect();
-    if list.skills.is_empty() && packs.is_empty() {
+    if list.skills.is_empty() && list.shared.is_empty() && packs.is_empty() {
         return None;
     }
     let bot = config.id.as_str();
@@ -289,11 +389,27 @@ fn skills(home: &BotHome, config: &BotConfig, list: &context::SkillList, command
         true => fill(part("skills", "tool"), &[("command", command), ("bot", bot)]),
         false => fill(part("skills", "shell"), &[("command", command), ("bot", bot)]),
     };
+    let open = described(config, list);
+    let many = many_skills(&open);
+    // The ones to read first every time, whether or not they are described here.
+    let first: Vec<&str> = open.iter().filter(|skill| skill.before).map(|skill| skill.name.as_str()).collect();
+    let before = match first.is_empty() {
+        true => String::new(),
+        false => fill(part("skills", "before"), &[("names", &first.join(", "))]),
+    };
     let render = |clip: Option<usize>| {
-        let own = list.skills.iter().map(|skill| (skill.name.as_str(), skill.description.as_str(), skill.on_request));
-        let mut parts = context::skill_lines(own, clip);
-        parts.extend(packs.iter().map(|pack| pack.introduce_within(home, list, clip)));
-        fill(part("skills", ""), &[("read", &read), ("skills", &parts.join("\n\n"))])
+        let own = list.told().filter(|skill| !many || skill.on_request);
+        let own = own.map(|skill| (skill.name.as_str(), skill.description.as_str(), skill.on_request));
+        let mut parts = Vec::new();
+        if many {
+            let how = fill(part("skills", "many"), &[("command", command), ("bot", bot)]);
+            parts.push(format!("{how}\n{}", by_situation(&open)));
+        }
+        parts.extend(context::skill_lines(own, clip));
+        // By situation, a pack is left with what it says of itself and what is only for when somebody asks.
+        let left_out = |skill: &library::Packed| list.has(&skill.name) || (many && !skill.on_request);
+        parts.extend(packs.iter().map(|pack| pack.introduce_but(home, &left_out, clip)));
+        fill(part("skills", ""), &[("read", &read), ("skills", &parts.join("\n\n")), ("before", &before)])
     };
     let mut text = render(None);
     let mut shortened = false;
@@ -350,6 +466,7 @@ pub fn compose(
     let skills = skills(home, config, &list, command, reach);
     context.held.extend(list.held.into_iter().map(Subject::Skill));
     context.problems.extend(list.problems.into_iter().map(|p| Problem { id: format!("skill:{}", p.id), ..p }));
+    context.problems.extend(list.shared_problems.into_iter().map(|p| Problem { id: format!("shared-skill:{}", p.id), ..p }));
     let (base, problem) = base(home);
     context.problems.extend(problem);
 
@@ -364,8 +481,10 @@ pub fn compose(
     if !known.rules.is_empty() {
         layer("rules", known.rules, budget::RULES, false);
     }
-    let (persona, cut) = persona(config, &soul, command);
-    layer("persona", persona, budget::PERSONA, cut);
+    // The person's own text again: a long character is told whole.
+    let persona = persona(config, &soul);
+    let most = budget::PERSONA.max(persona.len());
+    layer("persona", persona, most, false);
     if !role.is_empty() {
         layer("role", role.to_owned(), budget::ROLE, false);
     }
@@ -621,28 +740,80 @@ mod tests {
     }
 
     #[test]
-    fn a_bot_is_told_who_it_is_and_a_long_character_is_cut() {
+    fn a_bot_is_told_who_it_is_and_all_of_a_long_character() {
         let mut config = bot("claude");
         assert_eq!(
-            persona(&config, "", "botd"),
-            (
-                "# Who you are\n\nYou are Ada.\n\nYour character shapes your tone and your focus. The way of working described above still applies."
-                    .to_owned(),
-                false
-            )
+            persona(&config, ""),
+            "# Who you are\n\nYou are Ada.\n\nYour character shapes your tone and your focus. The way of working described above still applies."
         );
         config.about = Some("Keeps the\ncalendar.".into());
-        let (told, cut) = persona(&config, "Calm and exact.\n\nLikes lists.", "botd");
-        assert!(!cut);
+        let told = persona(&config, "Calm and exact.\n\nLikes lists.");
         assert_eq!(
             told,
             "# Who you are\n\nYou are Ada.\nYour job: Keeps the calendar.\n\nCalm and exact.\n\nLikes lists.\n\nYour character shapes your \
              tone and your focus. The way of working described above still applies."
         );
+        // The person's own text is theirs to spend: a long one is told to its last line.
         let soul: String = (0..200).map(|n| format!("Line {n} of a long story.\n")).collect();
-        let (told, cut) = persona(&config, &soul, "botd");
-        assert!(cut && told.len() <= budget::PERSONA, "{}", told.len());
-        assert!(told.contains("Line 0 of") && !told.contains("Line 199 of"), "{told}");
-        assert!(told.contains("\n(Your character is longer than fits here. All of it: botd soul show ada)\n\nYour character shapes"), "{told}");
+        let told = persona(&config, soul.trim_end());
+        assert!(told.len() > budget::PERSONA && told.contains(soul.trim_end()), "{}", told.len());
+        assert!(told.contains("Line 199 of a long story.\n\nYour character shapes") && !told.contains("longer than fits"), "{told}");
+    }
+
+    /// A bot with nothing but the pack it begins with is told each of its
+    /// skills with all it is for, however long the command line of its home.
+    #[test]
+    fn the_skills_a_bot_begins_with_fit_with_their_descriptions() {
+        let tmp = tempfile::tempdir().unwrap();
+        // As long as a home gets: a user's folder on a Mac, or deeper.
+        let home = BotHome::at(&tmp.path().join("Users/somebody-with-a-long-name/Library/Application Support/Nightherd/bots")).unwrap();
+        let command = format!("'/Applications/Nightherd.app/Contents/MacOS/nightherd-botd' --home '{}'", home.root().display());
+        let list = context::SkillList::default();
+        for config in [bot("claude"), bot("mine")] {
+            assert_eq!(config.packs, [library::CORE]);
+            let (text, cut) = skills(&home, &config, &list, &command, Reach::of(&config)).unwrap();
+            assert!(!cut && text.len() <= budget::SKILLS, "{}: {}", config.harness, text.len());
+            let core = library::find(library::CORE).unwrap();
+            for skill in &core.skills {
+                assert!(text.contains(&format!("\n- {}: {}\n", skill.name, skill.description)), "{}: {text}", skill.name);
+            }
+            assert!(text.contains("without reading the skill first, every time: delegate-well, "), "{text}");
+        }
+        // With the everyday pack beside it, descriptions are shortened before any skill is only named.
+        let both = BotConfig { packs: vec!["core".into(), "everyday".into()], ..bot("claude") };
+        let (text, cut) = skills(&home, &both, &list, &command, Reach::of(&both)).unwrap();
+        assert!(cut && text.len() <= budget::SKILLS, "{}", text.len());
+        assert!(text.contains("\n- write-as-me: Prepare an email") && text.contains("\n- decide: Help the person") && !text.contains("by name only"), "{text}");
+    }
+
+    fn one(name: &str, description: &str, tags: &[&str]) -> Described {
+        Described { name: name.into(), description: description.into(), before: false, tags: tags.iter().map(|tag| (*tag).to_owned()).collect() }
+    }
+
+    #[test]
+    fn many_skills_are_told_by_situation_and_the_fitting_ones_with_a_message() {
+        let mut skills = vec![
+            one("write-as-me", "Prepare an email or chat message in the person's voice.", &["writing", "mail"]),
+            one("tax-return", "File the yearly tax return from the receipts folder.", &["money"]),
+            one("invoice", "Write an invoice for a customer and number it.", &["money"]),
+            one("loose", "Something without a situation.", &[]),
+            one("letter", "Write a formal letter.", &["writing"]),
+        ];
+        assert_eq!(by_situation(&skills), "- writing: write-as-me, letter\n- money: tax-return, invoice\n- other: loose");
+        // Up to the limit each is described, so nothing is added to a turn.
+        assert_eq!(fitting_skills(&skills, "Please do my tax return"), None);
+        skills.extend((0..MAX_LISTED_SKILLS).map(|n| one(&format!("filler-{n}"), "Does nothing in particular.", &[])));
+        assert!(many_skills(&skills));
+        let fits = fitting_skills(&skills, "Please do my tax return for this year").unwrap();
+        assert!(fits.starts_with("tax-return: File the yearly tax return from the receipts folder."), "{fits}");
+        assert!(!fits.contains("filler") && !fits.contains("letter"), "{fits}");
+        // The best first, three at most, and a long description shortened.
+        skills.push(one("money-talk", &format!("Talk about money. {}", "More words. ".repeat(40)), &["money"]));
+        let fits = fitting_skills(&skills, "an invoice about money for the customer").unwrap();
+        assert!(fits.starts_with("invoice: ") && fits.contains("; money-talk: Talk about money.") && fits.contains(" Mo…"), "{fits}");
+        assert!(fits.split("; ").count() <= FITTING_SKILLS, "{fits}");
+        // Words that say nothing find nothing.
+        assert_eq!(fitting_skills(&skills, "and the of it"), None);
+        assert_eq!(fitting_skills(&skills, ""), None);
     }
 }

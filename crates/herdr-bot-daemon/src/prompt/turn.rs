@@ -21,6 +21,9 @@ pub struct TurnContext<'a> {
     pub open: Option<&'a str>,
     /// Facts of memory that fit the message: background, as all memory is.
     pub memory: Option<&'a str>,
+    /// Skills that may fit the message, for a bot that has too many to be
+    /// told what each is for (see `prompt::fitting_skills`).
+    pub skills: Option<&'a str>,
     /// What happened to earlier messages while the bot was not at a turn.
     pub since: Option<&'a str>,
 }
@@ -28,7 +31,7 @@ pub struct TurnContext<'a> {
 impl TurnContext<'_> {
     /// Whether there is more to it than when it is and who writes.
     pub fn has_more(&self) -> bool {
-        [self.attachments, self.open, self.memory, self.since]
+        [self.attachments, self.open, self.memory, self.skills, self.since]
             .iter()
             .any(Option::is_some)
     }
@@ -76,6 +79,7 @@ pub fn envelope(message: &Message, turn: &TurnContext) -> String {
         ("attachments", turn.attachments.unwrap_or_default()),
         ("open", turn.open.unwrap_or_default()),
         ("memory", turn.memory.unwrap_or_default()),
+        ("skills", turn.skills.unwrap_or_default()),
         ("since", turn.since.unwrap_or_default()),
     ];
     fill(part("turn", ""), &values) + "\n\n"
@@ -106,6 +110,7 @@ mod tests {
             attachments: Some("a.png at /x/a.png"),
             open: Some("1 question"),
             memory: Some("[f-1] Likes tea."),
+            skills: Some("brew: Make tea the way they like it."),
             since: Some("an edit"),
             ..bare
         };
@@ -114,7 +119,7 @@ mod tests {
             envelope(&message, &full),
             "[nightherd] Context for this turn\nTime: 2026-12-22 09:00 (Asia/Seoul)\nChat: one to one with the person, in Nightherd\n\
              From: the person\nAttachments: a.png at /x/a.png\nStill open: 1 question\nPossibly relevant memory: [f-1] Likes tea.\n\
-             Since last turn: an edit\n[nightherd] End of context\n\n"
+             Skills that may fit: brew: Make tea the way they like it.\nSince last turn: an edit\n[nightherd] End of context\n\n"
         );
     }
 }

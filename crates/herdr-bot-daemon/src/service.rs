@@ -473,6 +473,7 @@ impl Service {
         service.safety_recover();
         service.autonomy_recover();
         service.memory_recover();
+        service.packs_recover();
         service.sessions_recover();
         service.stops_recover();
         Ok(service)
@@ -574,6 +575,11 @@ impl Service {
             "skill.write" => self.skill_write(params),
             "skill.propose" => self.skill_propose(params),
             "skill.delete" => self.skill_delete(params),
+            "skill.share" => self.skill_share(params),
+            "skill.shared.list" => self.shared_skill_list(params),
+            "skill.shared.show" => self.shared_skill_show(params),
+            "skill.shared.write" => self.shared_skill_write(params),
+            "skill.shared.delete" => self.shared_skill_delete(params),
             "harness.list" => self.harness_list(params),
             "library.list" => self.library_list(params),
             "library.show" => self.library_show(params),
@@ -968,14 +974,57 @@ impl Service {
         Ok(())
     }
 
-    /// A bot that another one makes begins with what the person gave that one.
+    /// A bot that another one makes begins with what the person gave that
+    /// one, and any other with what every bot begins with (`library::usual`).
+    /// What the person names is all it has.
     fn packs_of_the_maker(&self, params: &Params) -> Result<Vec<String>, ServiceError> {
         if params.has("packs") {
             self.person_only(params)?;
             return Ok(Vec::new());
         }
         let maker = self.owner(params)?.filter(|(label, _)| *label == BOT_LABEL);
-        Ok(maker.and_then(|(_, id)| registry::load(&self.home, &id).ok()).map(|maker| maker.packs).unwrap_or_default())
+        Ok(maker.and_then(|(_, id)| registry::load(&self.home, &id).ok()).map(|maker| maker.packs).unwrap_or_else(library::usual))
+    }
+
+    /// Bots from before there was the `core` pack get it once, in front of
+    /// what they have, and the person is told so in each one's chat. From
+    /// then on its file says that its packs are settled, so a bot that the
+    /// person takes `core` from stays without it.
+    fn packs_recover(&self) {
+        let Ok((bots, _)) = registry::list(&self.home) else {
+            return;
+        };
+        for mut config in bots.into_iter().filter(|config| !config.packs_settled) {
+            let added = !config.packs.iter().any(|pack| pack == library::CORE);
+            if added {
+                config.packs.insert(0, library::CORE.to_owned());
+            }
+            config.packs_settled = true;
+            let now = self.now();
+            let mut store = self.store();
+            if let Err(e) = registry::update(&self.home, config.clone(), now) {
+                eprintln!("nightherd-botd: cannot settle the packs of {}: {e}", config.id);
+                continue;
+            }
+            if !added {
+                continue;
+            }
+            let rest: Vec<&str> = config.packs.iter().map(String::as_str).filter(|pack| *pack != library::CORE).collect();
+            let text = format!(
+                "[nightherd] {} now has the skills that every assistant begins with: writing for you to send, remembering and                  finding things, handing work on, making files and showing results. To see them: {} library show {}. To switch                  them off: {} bot update {} --packs={}",
+                config.name,
+                self.command(),
+                library::CORE,
+                self.command(),
+                config.id,
+                rest.join(",")
+            );
+            if let Err(e) = store.notice(&config.id, &format!("packs-core-{}", config.id), &text, now) {
+                eprintln!("nightherd-botd: cannot tell of the new skills of {}: {e}", config.id);
+            }
+            drop(store);
+            self.audited(crate::audit::DAEMON, Some(&config.id), "skills", "the pack core was switched on (every bot begins with it now)", "changed");
+        }
     }
 
     /// Only the person lets a bot do things without asking them, and says where.
@@ -2004,6 +2053,7 @@ impl Service {
         let since = self.since_told(bot, &message.message_id);
         let asks = matches!(message.kind, Kind::Message | Kind::Room | Kind::Choice | Kind::Dm | Kind::Question);
         let relevant = asks.then(|| self.relevant_memory(bot, &message.text)).flatten();
+        let fitting = asks.then(|| self.fitting_skills(&config, &message.text)).flatten();
         let open = self.open_told(bot, &message);
         let time = time::local(self.now());
         let turn = TurnContext {
@@ -2011,6 +2061,7 @@ impl Service {
             attachments: files.as_deref(),
             open: open.as_deref(),
             memory: relevant.as_deref(),
+            skills: fitting.as_deref(),
             since: since.as_deref(),
         };
         let frame = if turn.has_more() { turn::envelope(&message, &turn) } else { String::new() };
@@ -2367,6 +2418,8 @@ fn apply_settings(config: &mut BotConfig, params: &Params) -> Result<(), Service
         let packs = params.optional::<Vec<String>>("packs")?.unwrap_or_default();
         library::check(&packs, &config.packs, false)?;
         config.packs = packs;
+        // Said now: a list without `core` from here on is meant (see `packs_recover`).
+        config.packs_settled = true;
     }
     if let Some(updates) = params.optional("memory_updates")? {
         config.memory_updates = updates;

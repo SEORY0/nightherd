@@ -1223,9 +1223,17 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   (`nightherd-botd settings set primary|coding-agent|projects|coding-autonomy`, or behind that gear).
   Once the person allows it (`settings set coding-cloud on`), bots can also send such work to a cloud session of
   Claude Code, which goes on while the machine is off (`nightherd-botd task start <job> --bot <bot> --cloud --cwd <folder>`).
-  Skills come with the app in packs (`everyday`, `grok-build`, `pstack`; `nightherd-botd library list`): the person
+  Skills come with the app in packs (`core`, `everyday`, `grok-build`, `pstack`; `nightherd-botd library list`): the person
   switches them on for a bot in the Library beside its chat (`bot update <bot> --packs`), and for coding work with
-  `settings set coding-packs`. A message to a bot that begins with `/<skill>` has it use that one.
+  `settings set coding-packs`. Every bot begins with `core` (writing for the person to send, remembering and finding
+  things, handing work on, making files, showing results); `--packs` names all a bot has, so leave `core` out to switch it off.
+  A message to a bot that begins with `/<skill>` has it use that one.
+  The person's own skills for all bots are `.shared/skills/<name>/SKILL.md` in the bots' home
+  (`nightherd-botd skill shared list|show|write|delete`, `skill share <bot> <name>` to make a bot's own skill a shared one).
+  By one name a bot's own skill comes first, then a shared one, then a pack's. A skill that a bot suggests waits for the
+  person: `change approve <bot> <id>` keeps it for that bot, `change approve <bot> <id> --shared` for all of them. Only the
+  person writes shared skills. In a `SKILL.md`, `metadata:` may say `nightherd-when: before` (read it before every such job)
+  and `nightherd-tags: <words>` (the situations it is for: a bot with more than 40 skills is told them by these).
   `nightherd-botd harness list` has the agent programs the bots' daemon knows and how far each was tried.
   The person can add one as `.shared/harnesses/<id>.json` in the bots' home, such as
   `{"name": "Mine", "argv": ["mine"], "structured": {"protocol": "acp", "argv": ["mine", "acp"]}}`.
@@ -1295,7 +1303,8 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   another bot's. `bot interrupt <id>` stops only the turn under way, and `room stop <room> <bot> --interrupt`
   the turn that a message of the room began.
   Every bot is told how to work before anything else, then the person's standing rules, who it is, what is
-  known, its skills and its tools: about 16 KiB at most, each part cut to its share. The person can replace
+  known, its skills and its tools: about 16 KiB at most, each part cut to its share, but for a bot's `SOUL.md`, which is
+  the person's own text and told whole. The person can replace
   the first part for all bots with `.shared/prompts/base.md` in the bots' home; `nightherd-botd bot context <id>`
   shows what a bot is told, and with `--json` how much each part takes.
   Bots share a memory. What one learns about the person, every bot knows: `nightherd-botd know list` shows the

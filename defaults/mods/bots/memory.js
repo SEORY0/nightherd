@@ -16,7 +16,7 @@ const HINTS = {
   memory: "What it should know in every conversation. It can suggest additions.",
 };
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
-const DONE = { applied: "Applied", undone: "Undone", rejected: "Rejected" };
+const DONE = { applied: "Applied", undone: "Undone", rejected: "Rejected", shared: "Shared with all bots" };
 const RULES = {
   ignore_instructions: "tells it to ignore instructions", new_identity: "gives it another identity", hide_from_person: "tells it to hide something from you",
   fake_role: "poses as a system message", send_secrets: "sends secrets somewhere", run_download: "runs something it downloads",
@@ -409,6 +409,9 @@ export class MemoryPage {
     const outside = change.from === "[file]", busy = this.host.doing.has(`change:${change.id}`), wrong = warnings(change);
     const act = (verb) => (_e, cx) => this.act(cx, `change:${change.id}`, "change", verb, this.id, change.id);
     const what = change.after === null ? "removes" : change.subject.startsWith("skill:") && change.before === null ? "adds" : "changes";
+    // A skill that a bot suggests can be every bot's instead of its own: that is the person's choice.
+    const shareable = !outside && change.subject.startsWith("skill:") && change.after !== null;
+    const share = (_e, cx) => this.act(cx, `change:${change.id}`, "change", "approve", this.id, change.id, "--shared");
     const title = outside ? `An edit outside Nightherd ${what} ${subjectName(change.subject)}` : `${bot.name} suggests this: it ${what} ${subjectName(change.subject)}`;
     return plate(this.ui, t).id(`bots-change-${change.id}`).p(13).gap(9).when(wrong.length > 0, (el) => el.border_color(t.blocked))
       .child(div().text_size(13).line_height("19px").font_medium().text_color(t.foreground).child(title))
@@ -417,6 +420,7 @@ export class MemoryPage {
       .child(this.changed(t, change))
       .child(h_flex().gap(8)
         .child(this.host.button(t, `bots-approve-${change.id}`, "Accept", act("approve"), { primary: true, off: busy }))
+        .when(shareable, (el) => el.child(this.host.button(t, `bots-share-${change.id}`, "Accept for all bots", share, { off: busy }).tooltip("Keep it as a shared skill that every bot has")))
         .child(this.host.button(t, `bots-reject-${change.id}`, outside ? "Take it back" : "Reject", act("reject"), { off: busy })));
   }
 

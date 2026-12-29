@@ -1948,6 +1948,39 @@ test("a bot without skills is led to the library", async () => {
   expect(w.data.get("bots.panel")).toBe(true);
 });
 
+test("a skill that a bot suggests can be accepted for all bots", async () => {
+  const suggested = { id: "c-9", state: "pending", subject: "skill:pack-list", from: "ada", summary: "Went well twice", before: null, after: "---\nname: pack-list\ndescription: Pack\n---\nList.\n" };
+  const answers = {
+    ...page, "change approve": ok({}),
+    "change list": (args: string[]) => ok({ changes: args.includes("--pending") ? [{ id: "c-9", state: "pending" }] : [{ id: "c-8", state: "shared", subject: "skill:greet", from: "ada", updated_at: "2026-01-01T00:00:00Z" }] }),
+    "change show": ok({ change: suggested }),
+  };
+  const s = await open({ props: { bot: "ada" }, look: { bots: [{ ...ada, pending_changes: 1 }] }, answers });
+  await s.click("bots-tab-memory");
+  for (const text of ["Ada suggests this: it adds the skill pack-list", "Went well twice", "Accept for all bots", "Shared with all bots"]) expect(s.text()).toContain(text);
+  // What was made a shared skill is no change of the bot's files to undo.
+  expect(find(s.draw(), "bots-undo-c-8")).toBeNull();
+  await s.click("bots-share-c-9");
+  expect(s.calls).toContainEqual(["change", "approve", "ada", "c-9", "--shared"]);
+  // An edit of its memory is the bot's own, and has no such choice.
+  const own = await open({ props: { bot: "ada" }, look: { bots: [{ ...ada, pending_changes: 1 }] }, answers: { ...page, "change approve": ok({}) } });
+  await own.click("bots-tab-memory");
+  expect(find(own.draw(), "bots-share-c-2")).toBeNull();
+});
+
+test("the library shows the skills that the person shares with all bots", async () => {
+  const list = ok({ skills: [], shared: [{ name: "triage", description: "Our way to sort" }], shared_problems: [{ id: "odd", error: "the skill has no description" }], packs: [{ id: "everyday", title: "Everyday", skills: [] }] });
+  const answers = { ...shelf, "skill list": list, "skill shared show": ok({ text: "---\nname: triage\n---\nOurs." }) };
+  const w = await shell({ data: { ...chat("ada"), "bots.tab": "library" }, look: { bots: [reads, bob] }, answers }), says = () => w.text("panel"), at = (id: string) => find(w.parts.panel.draw(), id);
+  for (const text of ["Shared with all your bots", "Our way to sort", "odd can't be used: the skill has no description", "these come before the app's"]) expect(says()).toContain(text);
+  await w.press("panel", "bots-library-shared-triage");
+  expect(w.calls).toContainEqual(["skill", "shared", "show", "triage"]);
+  expect(says()).toContain("Ours.");
+  // It takes the place of the pack's skill of that name, which is not offered for use.
+  await w.press("panel", "bots-library-fold-everyday");
+  expect(textOf(at("bots-library-everyday-triage"))).toContain("its own or a shared one is used");
+});
+
 test("the library switches packs, shows what is in them, and begins a message with a skill", async () => {
   const list = ok({ skills: [{ name: "triage", description: "Its own way" }], held: ["odd"], problems: [{ id: "Bad", error: "invalid skill name" }], packs: [] });
   const answers = { ...shelf, "skill list": list, "skill show": ok({ text: "---\nname: triage\n---\nMine." }), "library show": ok({ text: "---\nname: decide\n---\nWeigh it." }), "bot update": ok({}) };
@@ -1968,7 +2001,7 @@ test("the library switches packs, shows what is in them, and begins a message wi
   expect(says()).not.toContain("name: decide");
   // Its own of the same name is the one it uses.
   await w.press("panel", "bots-library-everyday-triage");
-  expect(textOf(at("bots-library-everyday-triage"))).toContain("its own is used");
+  expect(textOf(at("bots-library-everyday-triage"))).toContain("its own or a shared one is used");
   expect(at("bots-library-use-triage")).toBeNull();
   await w.press("panel", "bots-library-own-triage");
   expect(w.calls).toContainEqual(["skill", "show", "ada", "triage"]);
@@ -2017,7 +2050,7 @@ test("coding work and a new bot get the packs that the person chose", async () =
   await form.click("bots-new-pack-pstack");
   expect(form.text()).toContain("pstack: Takes longer.");
   await form.click("bots-create");
-  expect(form.calls).toContainEqual(["bot", "create", "cy", "--harness", "claude", "--packs=everyday,pstack"]);
+  expect(form.calls).toContainEqual(["bot", "create", "cy", "--harness", "claude", "--packs=core,everyday,pstack"]);
 });
 
 // Phase 16: bots that run without a terminal, and what the daemon follows of those in one.

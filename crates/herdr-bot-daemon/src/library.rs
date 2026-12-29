@@ -18,6 +18,15 @@ use crate::skills;
 
 include!(concat!(env!("OUT_DIR"), "/library.rs"));
 
+/// The pack that every new bot has: how to write for the person, remember,
+/// hand work on, make files and show results. The person can switch it off.
+pub const CORE: &str = "core";
+
+/// What a bot begins with.
+pub fn usual() -> Vec<String> {
+    vec![CORE.to_owned()]
+}
+
 /// What `pack.json` says, and the skills beside it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +73,12 @@ pub struct Packed {
     /// See `skills::on_request`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub on_request: bool,
+    /// See `skills::before`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub before: bool,
+    /// See `skills::tags`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 /// All of them, by id.
@@ -81,6 +96,8 @@ pub fn packs() -> &'static [Pack] {
                     name: name.to_owned(),
                     description: skills::parse(name, text).unwrap_or_else(|e| panic!("{id}/skills/{name}: {e}")),
                     on_request: skills::on_request(text),
+                    before: skills::before(text),
+                    tags: skills::tags(text),
                 })
                 .collect();
             pack
@@ -187,7 +204,14 @@ impl Pack {
         ))
     }
 
-    /// What a bot is told of the pack, but for skills that it has itself by the same name.
+    /// Whether a skill is not listed with the others: the first one is named
+    /// above them, and the quiet ones below.
+    pub fn apart(&self, name: &str) -> bool {
+        self.quiet.as_ref().is_some_and(|quiet| name.starts_with(quiet)) || self.start.as_ref().is_some_and(|start| start.skill == name)
+    }
+
+    /// What a bot is told of the pack, but for skills that it has itself by
+    /// the same name, or that the person shares with all bots.
     pub fn introduce(&self, home: &BotHome, own: &SkillList) -> String {
         self.introduce_within(home, own, None)
     }
@@ -195,11 +219,13 @@ impl Pack {
     /// The same with descriptions of at most `clip` characters, or with the
     /// skills only named for none (see `context::skill_lines`).
     pub fn introduce_within(&self, home: &BotHome, own: &SkillList, clip: Option<usize>) -> String {
-        // The first one is named above the others, and the quiet ones below them.
-        let apart = |name: &str| {
-            self.quiet.as_ref().is_some_and(|quiet| name.starts_with(quiet)) || self.start.as_ref().is_some_and(|start| start.skill == name)
-        };
-        let shown = self.skills.iter().filter(|skill| !own.has(&skill.name) && !apart(&skill.name));
+        self.introduce_but(home, &|skill| own.has(&skill.name), clip)
+    }
+
+    /// The same without the skills that `left_out` names: they are told
+    /// elsewhere, or something else takes their place.
+    pub fn introduce_but(&self, home: &BotHome, left_out: &dyn Fn(&Packed) -> bool, clip: Option<usize>) -> String {
+        let shown = self.skills.iter().filter(|skill| !left_out(skill) && !self.apart(&skill.name));
         let mut start = format!("## {}, by {}\n\n", self.title, self.by);
         if let Some(Start { skill, when }) = &self.start {
             start.push_str(&format!("For {when}, begin with {skill}, which says when to use the others. "));

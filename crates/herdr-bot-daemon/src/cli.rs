@@ -81,13 +81,16 @@ Bots
       --about <text>        what it is for, in a line: for lists and the main bot
       --color <color>       teal, or #rrggbb: what it is shown in
       --shape <shape>       circle, drop, star...: what it looks like in the app
-      --packs <pack,...>    skills of the app that it has beside its own: see library
+      --packs <pack,...>    skills of the app that it has beside its own: see
+                            library. Default: core, which every bot begins with.
+                            What you name here is all it has, so name core too
+                            to keep it
       --reply-tools         a bot in a terminal whose program has no tools of the
                             daemon may call the harmless ones from blocks in its
                             answers. Off unless you say so; --no-reply-tools ends it
   bot update <id> [the same options]
                             an empty --model, --cwd, --about, --color, --shape or
-                            --packs clears it,
+                            --packs clears it (--packs= also switches core off),
                             --label key= removes one,
                             --no-command goes back to the harness's own program
   bot list

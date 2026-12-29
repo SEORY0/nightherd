@@ -5,6 +5,7 @@ From: {{from}}
 Attachments: {{attachments}}
 Still open: {{open}}
 Possibly relevant memory: {{memory}}
+Skills that may fit: {{skills}}
 Since last turn: {{since}}
 [nightherd] End of context
 <!-- new -->

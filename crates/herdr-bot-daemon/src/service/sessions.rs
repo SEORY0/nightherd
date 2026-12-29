@@ -1065,6 +1065,7 @@ impl Service {
         // What is known that fits what somebody wrote. Not for what the daemon itself says.
         let asks = matches!(message.kind, Kind::Message | Kind::Room | Kind::Choice | Kind::Dm | Kind::Question);
         let relevant = asks.then(|| self.relevant_memory(&config.id, &message.text)).flatten();
+        let fitting = asks.then(|| self.fitting_skills(config, &message.text)).flatten();
         let open = self.open_told(&config.id, message);
         let time = time::local(self.now());
         let turn = TurnContext {
@@ -1072,6 +1073,7 @@ impl Service {
             attachments: files.as_deref(),
             open: open.as_deref(),
             memory: relevant.as_deref(),
+            skills: fitting.as_deref(),
             since: since.as_deref(),
         };
         let body = format!("{}{}", turn::envelope(message, &turn), self.prompt(message, config));
