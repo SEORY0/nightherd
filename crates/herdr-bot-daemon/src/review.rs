@@ -23,6 +23,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io;
@@ -415,6 +416,49 @@ struct Read<'a> {
     cwd: PathBuf,
 }
 
+/// Whether an action reaches into the vault.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Secrets {
+    Clear,
+    /// A command moves through too many folders to tell.
+    Unknown,
+    Reached,
+}
+
+/// How far a command's `cd`s are followed.
+struct Followed {
+    /// How many more folders it has been in are kept to read its words from.
+    left: usize,
+    /// It has been in more than that: what it reads is not known.
+    lost: bool,
+    /// The paths already found not to be in the vault.
+    clear: HashSet<PathBuf>,
+}
+
+impl Default for Followed {
+    fn default() -> Self {
+        // More folders than a command that means well moves through.
+        Followed {
+            left: 32,
+            lost: false,
+            clear: HashSet::new(),
+        }
+    }
+}
+
+impl Followed {
+    /// Keeps `dir` in `been`, while there is room.
+    fn keep(&mut self, been: &mut Vec<PathBuf>, dir: PathBuf) {
+        match self.left {
+            0 => self.lost = true,
+            _ => {
+                self.left -= 1;
+                been.push(dir);
+            }
+        }
+    }
+}
+
 /// What to do about `asked`, as far as the rules know. `rules` is what
 /// [`load`] returned.
 pub fn decide(asked: &Asked, rules: &io::Result<Vec<Rule>>) -> Verdict {
@@ -428,7 +472,8 @@ pub fn decide(asked: &Asked, rules: &io::Result<Vec<Rule>>) -> Verdict {
         cwd,
     };
     // 1. Never, whatever a rule says.
-    if read.reaches_secrets() {
+    let secrets = read.reaches_secrets();
+    if secrets == Secrets::Reached {
         let reason = "It would read Nightherd's vault. Bots never read the secrets kept there.";
         return Verdict::new(Outcome::Deny, By::Fixed, reason);
     }
@@ -477,6 +522,10 @@ pub fn decide(asked: &Asked, rules: &io::Result<Vec<Rule>>) -> Verdict {
         }
     };
     // 3. What no rule allows.
+    if secrets == Secrets::Unknown {
+        let reason = "It moves through more folders than Nightherd follows, so what it reads is not known. Only you allow that, each time.";
+        return Verdict::new(Outcome::Ask, By::Fixed, reason);
+    }
     if let Some(reason) = read.guarded() {
         return Verdict::new(Outcome::Ask, By::Fixed, reason);
     }
@@ -533,15 +582,19 @@ impl Read<'_> {
 
     /// Whether it reaches into the vault or the token files from before it:
     /// by a path it names, by where it runs, or by what it searches.
-    fn reaches_secrets(&self) -> bool {
+    fn reaches_secrets(&self) -> Secrets {
         let secrets = self.places().secrets();
         // In one of those places, or it.
         let kept = |path: &Path| secrets.iter().any(|kept| below(path, kept));
         // A folder that one of them is in.
         let holds = |dir: &Path| secrets.iter().any(|kept| below(kept, dir));
         if self.paths().iter().any(|path| kept(path)) {
-            return true;
+            return Secrets::Reached;
         }
+        let reached = |reached: bool| match reached {
+            true => Secrets::Reached,
+            false => Secrets::Clear,
+        };
         match &self.kind {
             Kind::Read(paths) => {
                 // A tool that looks through a folder, and through the one
@@ -550,14 +603,17 @@ impl Read<'_> {
                 let lists = ["glob", "ls", "list", "list_directory", "find"];
                 let reads = ["grep", "search"];
                 if !lists.contains(&tool.as_str()) && !reads.contains(&tool.as_str()) {
-                    return false;
+                    return Secrets::Clear;
                 }
                 let own = [self.asked.cwd.to_path_buf()];
                 let folders = if paths.is_empty() { &own[..] } else { paths };
                 // From inside the vault everything it finds is the vault's.
                 // From above it, what reads the files it finds reads those too.
-                folders.iter().any(|dir| kept(dir))
-                    || (reads.contains(&tool.as_str()) && folders.iter().any(|dir| holds(dir)))
+                reached(
+                    folders.iter().any(|dir| kept(dir))
+                        || (reads.contains(&tool.as_str())
+                            && folders.iter().any(|dir| holds(dir))),
+                )
             }
             Kind::Command(command) => {
                 let text = command.replace('\\', "/");
@@ -566,11 +622,19 @@ impl Read<'_> {
                     .map(|kept| kept.to_string_lossy().replace('\\', "/"))
                     .chain([".state/vault".to_owned(), ".state/secrets".to_owned()])
                     .any(|kept| text.contains(&kept));
-                names
-                    || self.runs_at_secrets(&self.cwd)
-                    || self.words_reach_secrets(command, &self.cwd, 0)
+                if names || self.runs_at_secrets(&self.cwd) {
+                    return Secrets::Reached;
+                }
+                let mut followed = Followed::default();
+                if self.words_reach_secrets(command, &self.cwd, &[], 0, &mut followed) {
+                    return Secrets::Reached;
+                }
+                match followed.lost {
+                    true => Secrets::Unknown,
+                    false => Secrets::Clear,
+                }
             }
-            _ => false,
+            _ => Secrets::Clear,
         }
     }
 
@@ -588,33 +652,71 @@ impl Read<'_> {
     /// Whether a word of the command, read as a path from where the command
     /// is by then (`cd` moves it), is in the vault: also a pattern that the
     /// shell would fill in with something there.
-    fn words_reach_secrets(&self, command: &str, cwd: &Path, depth: u32) -> bool {
+    ///
+    /// It begins in `start` and follows each `cd` from where the one before
+    /// led. A `cd` may fail, or be in brackets or a pipe and move nothing
+    /// after it, so a word is also read from every folder on the way: those
+    /// in `been`, where what called this has been, and each one this leaves.
+    /// A script given to a shell is read the same way from where the command
+    /// is by then, and so is what it runs to get at a part of itself.
+    ///
+    /// Only so many folders are kept (`followed`). Past that it is not known
+    /// where the command is, which is not a reason to say it reads the vault:
+    /// `followed.lost` has the person asked instead.
+    fn words_reach_secrets(
+        &self,
+        command: &str,
+        start: &Path,
+        been: &[PathBuf],
+        depth: u32,
+        followed: &mut Followed,
+    ) -> bool {
         let secrets = self.places().secrets();
         let places: Vec<PathBuf> = secrets
             .iter()
             .flat_map(|kept| [kept.clone(), real(kept)])
             .collect();
-        let reaches = |path: &Path| {
-            places
-                .iter()
-                .any(|kept| below(path, kept) || pattern_reaches(path, kept))
+        // As `below` each of them, but looking up where the path really is
+        // once, and only when its name does not say.
+        let reaches = |path: &Path, followed: &mut Followed| {
+            if followed.clear.contains(path) {
+                return false;
+            }
+            let named = |path: &Path| places.iter().any(|kept| path.starts_with(kept));
+            let reached = named(path)
+                || places.iter().any(|kept| pattern_reaches(path, kept))
+                || named(&real(path));
+            if !reached {
+                followed.clear.insert(path.to_path_buf());
+            }
+            reached
         };
-        let mut at = cwd.to_path_buf();
+        let mut at = start.to_path_buf();
+        let mut been = been.to_vec();
         for words in &Shell::read(command).commands {
             let Some((name, args, _)) = program(words) else {
                 continue;
             };
             if let Some(script) = script(&name, args).filter(|_| depth < 3) {
-                if self.words_reach_secrets(script, &at, depth + 1) {
+                if self.words_reach_secrets(script, &at, &been, depth + 1, followed) {
                     return true;
                 }
                 continue;
             }
             if ["cd", "pushd", "chdir", "set-location", "sl"].contains(&name.as_str()) {
                 if let Some(dir) = args.iter().find(|arg| !arg.starts_with('-')) {
-                    at = whole(dir, &at);
-                    if self.runs_at_secrets(&at) || reaches(&at) {
+                    let next = whole(dir, &at);
+                    if self.runs_at_secrets(&next) || reaches(&next, followed) {
                         return true;
+                    }
+                    // Past what is followed it stays where it is: the rest
+                    // is read from the folders known, and the person asked.
+                    if next == at || followed.lost {
+                        continue;
+                    }
+                    let left = std::mem::replace(&mut at, next);
+                    if !been.contains(&left) {
+                        followed.keep(&mut been, left);
                     }
                 }
                 continue;
@@ -627,16 +729,38 @@ impl Read<'_> {
                     if word.is_empty() || word.starts_with('-') {
                         continue;
                     }
-                    if reaches(&whole(&word, &at)) {
+                    let path = whole(&word, &at);
+                    if reaches(&path, followed) {
+                        return true;
+                    }
+                    // The same from everywhere when it says where it is.
+                    if Path::new(&word).is_absolute() || word.starts_with('~') {
+                        continue;
+                    }
+                    let mut others = been.iter().filter(|dir| **dir != at);
+                    if others.any(|dir| reaches(&whole(&word, dir), followed)) {
                         return true;
                     }
                 }
             }
         }
-        // What it runs to get at a part of itself runs where it does.
-        substituted(command)
-            .iter()
-            .any(|inner| depth < 6 && self.words_reach_secrets(inner, cwd, depth + 1))
+        let inner = substituted(command);
+        if inner.is_empty() || depth >= 6 {
+            return false;
+        }
+        // What it runs to get at a part of itself runs where the command is
+        // by then, and a `cd` in there moves only the rest of that. Where in
+        // the command it stands is not read: it is followed from where the
+        // command ends and from where it began, and read from all between.
+        if at != start && !been.iter().any(|dir| dir == start) {
+            followed.keep(&mut been, start.to_path_buf());
+        }
+        let starts = [Some(at.as_path()), Some(start).filter(|start| *start != at)];
+        starts.into_iter().flatten().any(|from| {
+            inner
+                .iter()
+                .any(|inner| self.words_reach_secrets(inner, from, &been, depth + 1, followed))
+        })
     }
 
     /// Why only the person can allow it, each time: Nightherd's own files and
@@ -2499,6 +2623,29 @@ mod tests {
         ] {
             denied(parent, "Bash", json!({ "command": command }));
         }
+        // What a command runs to get at a part of itself runs where the
+        // command is by then, not where it began.
+        let own = home.places.own.clone();
+        for (cwd, command) in [
+            (home.work.as_path(), "cd .. && echo \"$(cat bots/.state/va*/key)\""),
+            (home.work.as_path(), "cd .. && echo `cat bots/.state/*/key`"),
+            (home.work.as_path(), "cd ..; cat <(cat bots/.state/v?ult/key)"),
+            (home.work.as_path(), "cd .. && echo $(echo $(cat bots/**/key))"),
+            (home.work.as_path(), "cd .. && sh -c 'echo $(cat bots/.state/va*/key)'"),
+            (home.work.as_path(), "cd .. && echo $(cd bots && cat .st*te/va*/key)"),
+            (home.work.as_path(), "echo $(cd .. && echo `cat bots/.st*te/va*/key`)"),
+            (home.work.as_path(), "echo $(cd ..; cd bots; cd .st*te; cat va*/key)"),
+            (own.as_path(), "cd .. && echo \"$(cat .st*te/va*/key)\""),
+            // A `cd` in brackets, in a pipe or that fails moves nothing after it.
+            (parent, "(cd work); cat bots/.state/va*/key"),
+            (parent, "cd work | cat; echo $(cat bots/.state/va*/key)"),
+            (parent, "cd nowhere || echo $(cat bots/.state/va*/key)"),
+            // And what it runs before a `cd` runs where the command began.
+            (parent, "echo $(cd bots && cat .st*te/va*/key); cd work"),
+            (parent, "cd work; cd src; cd ..; sh -c 'cat ../bots/.st*te/va*/key'"),
+        ] {
+            denied(cwd, "Bash", json!({ "command": command }));
+        }
         // A search of what it reads, from a folder far above.
         denied(parent, "Grep", json!({ "pattern": "xoxb" }));
         denied(
@@ -2536,6 +2683,19 @@ mod tests {
             "Bash",
             json!({ "command": "cat notes/*.md" }),
         );
+        for command in [
+            "cd .. && echo \"$(cat work/*.md)\"",
+            "cd src && echo `cat ../*.md` $(cd .. && ls */key)",
+            "cd a && cd b && cd c && cd ../../.. && echo $(cat */*.md)",
+        ] {
+            allowed(&home.work, "Bash", json!({ "command": command }));
+        }
+        // Into a folder of its own and back out of it.
+        allowed(
+            &home.places.own,
+            "Bash",
+            json!({ "command": "cd notes && cd .. && cat notes/*.md" }),
+        );
         allowed(&home.places.own, "Grep", json!({ "pattern": "todo" }));
         assert_eq!(
             verdict_in(
@@ -2547,6 +2707,50 @@ mod tests {
             .outcome,
             Outcome::Allow
         );
+    }
+
+    #[test]
+    fn a_command_with_many_cds_is_followed_and_past_that_asked_about() {
+        let home = home();
+        let vault = home.places.root.join(".state").join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let parent = home.places.root.parent().unwrap();
+        let said = |cwd: &Path, command: String| {
+            let said = verdict_in(&home, cwd, "Bash", json!({ "command": command }));
+            (said.outcome, said.by)
+        };
+        let cds = |n: usize| -> String { (0..n).map(|i| format!("cd d{i} && ls *.md; ")).collect() };
+        // As many as a script has: every one is followed, and it goes on.
+        let began = std::time::Instant::now();
+        assert_eq!(said(&home.work, cds(30)), (Outcome::Allow, By::Rule));
+        // Back and forth between the same folders is no more to follow.
+        let turns = "cd src && make; cd .. && ls; ".repeat(200);
+        assert_eq!(said(&home.work, turns), (Outcome::Allow, By::Rule));
+        assert!(began.elapsed() < std::time::Duration::from_secs(5));
+        // More than are followed: not known to read the vault, so not
+        // refused as that, and not let through by a rule either.
+        assert_eq!(said(&home.work, cds(300)), (Outcome::Ask, By::Fixed));
+        let rules = [rule(RuleAction::Deny, Some("Bash"), None, None)];
+        let args = json!({ "command": cds(300) });
+        let asked = Asked {
+            bot: "ada",
+            tool: "Bash",
+            args: &args,
+            cwd: &home.work,
+            places: &home.places,
+            autonomy: Autonomy::Balanced,
+            outside: false,
+            coding: false,
+        };
+        let refused = decide(&asked, &Ok(rules.to_vec()));
+        assert_eq!((refused.outcome, refused.by), (Outcome::Deny, By::Rule));
+        // What does reach the vault is still refused, however far it went.
+        let reaching = format!("{}cat va*/key", "cd work; cd ..; cd bots; cd .st*te; ");
+        assert_eq!(said(parent, reaching), (Outcome::Deny, By::Fixed));
+        let far = format!("cat bots/.st*te/va*/key; {}", cds(300));
+        assert_eq!(said(parent, far), (Outcome::Deny, By::Fixed));
+        let after = format!("{}cat {}/k*", cds(300), vault.parent().unwrap().join("va*").display());
+        assert_eq!(said(&home.work, after), (Outcome::Deny, By::Fixed));
     }
 
     #[test]
