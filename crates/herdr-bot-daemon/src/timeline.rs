@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::events::Events;
-use crate::files::{read_lines, write_copy};
+use crate::files::{read_lines, write_atomic, write_copy};
 use crate::guard;
 use crate::mentions::USER;
 use crate::paths::validate_bot_id;
@@ -43,6 +43,16 @@ pub const MAX_TOOL_INPUT_BYTES: usize = 4 * 1024;
 pub const MAX_TOOL_OUTPUT_BYTES: usize = 8 * 1024;
 /// What a bot asks to be allowed is shown in full, up to this.
 pub const MAX_APPROVAL_BYTES: usize = 16 * 1024;
+/// So many different reactions an entry can have.
+pub const MAX_REACTIONS: usize = 12;
+
+/// What an update of an entry is told as, when it is more than `update`:
+/// the event has this type, and is otherwise as `update` is.
+pub const EDITED: &str = "edited";
+pub const DELETED: &str = "deleted";
+pub const REACTION_ADDED: &str = "reaction_added";
+pub const REACTION_REMOVED: &str = "reaction_removed";
+pub const CARD_UPDATED: &str = "card_updated";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,6 +63,8 @@ pub enum Kind {
     Tool,
     /// Files or images that a bot put into the chat: `body.attachments`.
     Attachment,
+    /// A structured summary that a bot shows: `body.card` (see `cards`).
+    Card,
     /// A bot asks to be allowed something.
     Approval,
     /// A question with answers to pick from.
@@ -194,6 +206,9 @@ fn hide_known(value: &mut Value) {
     }
 }
 
+/// What of an entry's body is what it said: gone when it is deleted.
+const SAID: [&str; 3] = ["text", "attachments", "card"];
+
 fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -205,7 +220,7 @@ fn said(conv: &str, author: &str, kind: Kind, body: &Value) -> bool {
         // What the bot of this conversation says, not what others say to it.
         None => author == conv && body.get("to").is_none(),
     };
-    theirs && matches!(kind, Kind::Text | Kind::Attachment | Kind::Choice | Kind::Approval | Kind::Draft)
+    theirs && matches!(kind, Kind::Text | Kind::Attachment | Kind::Card | Kind::Choice | Kind::Approval | Kind::Draft)
 }
 
 impl Timeline {
@@ -330,30 +345,62 @@ impl Timeline {
 
     /// Changes an entry: the keys of `patch` replace those of its body.
     pub fn update(&self, conv: &str, id: &str, patch: Value, at: &str) -> io::Result<()> {
-        self.update_from(conv, id, patch, at, None)
+        self.update_from(conv, id, patch, at, None, None)
+    }
+
+    /// The same, told as an event of its own `kind` ([`EDITED`], [`CARD_UPDATED`]...)
+    /// instead of `update`, with the fields of `more` beside what changed.
+    pub fn change(&self, conv: &str, id: &str, patch: Value, at: &str, kind: &str, more: Value) -> io::Result<()> {
+        self.update_from(conv, id, patch, at, None, Some((kind, more)))
     }
 
     fn update_from(
         &self,
         conv: &str,
         id: &str,
+        patch: Value,
+        at: &str,
+        src: Option<u64>,
+        told: Option<(&str, Value)>,
+    ) -> io::Result<()> {
+        let mut index = self.state.lock().unwrap();
+        self.update_locked(&mut index, conv, id, patch, at, src, told)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_locked(
+        &self,
+        index: &mut Index,
+        conv: &str,
+        id: &str,
         mut patch: Value,
         at: &str,
         src: Option<u64>,
+        told: Option<(&str, Value)>,
     ) -> io::Result<()> {
         hide_secrets(&mut patch);
-        let mut index = self.state.lock().unwrap();
-        let known = self.conv(&mut index, conv)?;
+        let known = self.conv(index, conv)?;
         let seq = known.next_seq;
         let mut line = json!({ "seq": seq, "update": id, "at": at, "body": patch });
         if let Some(src) = src {
             line["src"] = json!(src);
         }
+        if let Some((kind, _)) = &told {
+            line["type"] = json!(kind);
+        }
         self.write(conv, &line)?;
         known.next_seq = seq + 1;
         known.mirrored = known.mirrored.max(src.unwrap_or_default());
-        let fields = json!({ "id": id, "seq": seq, "body": line["body"] });
-        self.tell(conv, "update", at, fields);
+        let mut fields = json!({ "id": id, "seq": seq, "body": line["body"] });
+        let kind = match told {
+            Some((kind, Value::Object(more))) => {
+                fields.as_object_mut().expect("an object").extend(more);
+                kind
+            }
+            Some((kind, _)) => kind,
+            None => "update",
+        };
+        self.tell(conv, kind, at, fields);
         Ok(())
     }
 
@@ -372,6 +419,16 @@ impl Timeline {
     pub fn entries(&self, conv: &str) -> io::Result<Vec<Entry>> {
         // Held, so that no line is half written while it is read.
         let _index = self.state.lock().unwrap();
+        self.read(conv)
+    }
+
+    /// One entry as it is now. None if the conversation has none of that id.
+    pub fn get(&self, conv: &str, id: &str) -> io::Result<Option<Entry>> {
+        Ok(self.entries(conv)?.into_iter().rfind(|entry| entry.id == id))
+    }
+
+    /// Reads the conversation's file. With the lock held.
+    fn read(&self, conv: &str) -> io::Result<Vec<Entry>> {
         let mut entries: Vec<Entry> = Vec::new();
         let mut places: HashMap<String, usize> = HashMap::new();
         read_lines(&self.path(conv)?, |line| {
@@ -391,6 +448,12 @@ impl Timeline {
             }
             Ok(())
         })?;
+        // What was deleted says nothing, whatever a line still has of it.
+        for entry in &mut entries {
+            if let Some(body) = entry.body.as_object_mut().filter(|body| body.get("deleted") == Some(&json!(true))) {
+                SAID.iter().for_each(|key| drop(body.remove(*key)));
+            }
+        }
         Ok(entries)
     }
 
@@ -400,6 +463,81 @@ impl Timeline {
         entries.retain(|entry| before.is_none_or(|before| entry.seq < before));
         entries.drain(..entries.len().saturating_sub(limit));
         Ok(entries)
+    }
+
+    /// `by` (`user` or `bot:<id>`) puts `emoji` on an entry, or with `on`
+    /// false takes it off again. The entry keeps who reacted with what in
+    /// `body.reactions`: `[{"emoji": ..., "by": [...]}]`, in the order they
+    /// came. Returns the entry as it was, and whether anything changed.
+    /// Nothing that was deleted or that the daemon itself said takes one.
+    pub fn react(&self, conv: &str, id: &str, emoji: &str, by: &str, on: bool, at: &str) -> io::Result<(Entry, bool)> {
+        let mut index = self.state.lock().unwrap();
+        let entry = self.read(conv)?.into_iter().rfind(|entry| entry.id == id);
+        let Some(entry) = entry else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("no entry {id:?} in {conv}")));
+        };
+        if matches!(entry.kind, Kind::System | Kind::Tool | Kind::Approval) || entry.body["deleted"] == true {
+            return Err(invalid("only what somebody said or showed takes a reaction, and nothing that was deleted".into()));
+        }
+        let mut reactions = entry.body["reactions"].as_array().cloned().unwrap_or_default();
+        let place = reactions.iter().position(|reaction| reaction["emoji"] == emoji);
+        let mut who: Vec<Value> = place.and_then(|place| reactions[place]["by"].as_array().cloned()).unwrap_or_default();
+        let has = who.iter().any(|one| one == by);
+        if has == on {
+            return Ok((entry, false));
+        }
+        match on {
+            true => who.push(json!(by)),
+            false => who.retain(|one| one != by),
+        }
+        match (place, who.is_empty()) {
+            (Some(place), true) => drop(reactions.remove(place)),
+            (Some(place), false) => reactions[place]["by"] = json!(who),
+            (None, _) if reactions.len() >= MAX_REACTIONS => {
+                return Err(invalid(format!("an entry can have at most {MAX_REACTIONS} different reactions")));
+            }
+            (None, _) => reactions.push(json!({ "emoji": emoji, "by": who })),
+        }
+        let kind = if on { REACTION_ADDED } else { REACTION_REMOVED };
+        let more = json!({ "emoji": emoji, "by": by });
+        self.update_locked(&mut index, conv, id, json!({ "reactions": reactions }), at, None, Some((kind, more)))?;
+        Ok((entry, true))
+    }
+
+    /// Takes what an entry said out of the conversation's file and out of
+    /// the events that are still kept: the person deleted it. Its line and
+    /// the lines that changed it stay, without their text, files and card.
+    pub fn scrub(&self, conv: &str, id: &str) -> io::Result<()> {
+        let _index = self.state.lock().unwrap();
+        let path = self.path(conv)?;
+        // Each line as it is, except those of this entry.
+        let mut lines: Vec<u8> = Vec::new();
+        let mut found = false;
+        read_lines(&path, |raw| {
+            let mut line: Value = match serde_json::from_slice(raw) {
+                Ok(line) => line,
+                Err(e) => {
+                    lines.extend_from_slice(raw);
+                    return Err(e);
+                }
+            };
+            let named = line["id"] == id || line["update"] == id;
+            let said = match (named, line["body"].as_object_mut()) {
+                (true, Some(body)) => SAID.iter().filter(|key| body.remove(**key).is_some()).count() > 0,
+                _ => false,
+            };
+            match said {
+                true => lines.extend_from_slice(format!("{line}\n").as_bytes()),
+                false => lines.extend_from_slice(raw),
+            }
+            found |= said;
+            Ok(())
+        })?;
+        if found {
+            write_atomic(&path, &lines)?;
+        }
+        self.events.redact(conv, id, &SAID);
+        Ok(())
     }
 
     /// Whether the conversation has a file.
@@ -509,12 +647,17 @@ impl Timeline {
         for record in records(bot, entry, was, open, shows, via, turn) {
             match record {
                 Record::New(new) => drop(self.append_from(&conv, new, at, src)?),
-                Record::Update(id, patch) => self.update_from(&conv, &id, patch, at, src)?,
+                Record::Update(id, patch) => self.update_from(&conv, &id, patch, at, src, None)?,
+                Record::Change(id, patch, kind) => self.update_from(&conv, &id, patch, at, src, Some((kind, Value::Null)))?,
             }
             wrote = true;
         }
         if !wrote {
             self.mark(&conv, entry.seq)?;
+        }
+        // What the person deleted is not kept in the lines before this one either.
+        if entry.event == Event::Deleted {
+            self.scrub(&conv, &message_entry(&entry.message.message_id))?;
         }
         Ok(())
     }
@@ -531,6 +674,12 @@ impl Timeline {
         }
         if let Some(via) = &message.via {
             body["via"] = json!(via);
+        }
+        // One that is caught up on after the person changed it.
+        for (name, so) in [("edited", message.edited), ("deleted", message.deleted)] {
+            if so {
+                body[name] = json!(true);
+            }
         }
         let new = NewEntry {
             id: Some(message_entry(&message.message_id)),
@@ -549,6 +698,8 @@ impl Timeline {
 enum Record {
     New(NewEntry),
     Update(String, Value),
+    /// An update that is told as an event of its own type.
+    Change(String, Value, &'static str),
 }
 
 /// Who a message to a bot is from, as the author of its entry.
@@ -643,6 +794,10 @@ fn records(
             if continues.is_some_and(|key| key.starts_with(CONTINUES)) {
                 body.insert("continues".into(), json!(true));
             }
+            // A line that is caught up on after the person deleted the message.
+            if message.deleted {
+                body.insert("deleted".into(), json!(true));
+            }
             // The key the person's window gave it: a chat knows by it what it sent itself.
             if let (K::Message, Some(key)) = (message.kind, &message.client_id) {
                 body.insert("client_id".into(), json!(key));
@@ -735,6 +890,18 @@ fn records(
                     }
                 },
             }
+        }
+        // The person changed what they wrote. A room's message shows what was said there.
+        Event::Edited => {
+            let said = (message.kind == K::Room).then(|| room_message(&message.text)).flatten();
+            let text = said.map_or_else(|| json!(message.text), |(_, said)| said);
+            let patch = json!({ "text": text, "edited": true, "delivery": word(&message.state), "error": message.last_error });
+            records.push(Record::Change(message_entry(&message.message_id), patch, EDITED));
+        }
+        // Or took it back: nothing of what it said stays.
+        Event::Deleted => {
+            let patch = json!({ "deleted": true, "delivery": word(&message.state), "error": message.last_error });
+            records.push(Record::Change(message_entry(&message.message_id), patch, DELETED));
         }
         // A step of a message's delivery.
         _ => {

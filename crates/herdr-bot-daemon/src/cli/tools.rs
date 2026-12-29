@@ -110,12 +110,12 @@ pub(super) fn calling_bot(context: &Context, named: Option<&str>, command: &str)
 /// What tells the daemon that `bot` used a tool, for the bot's chat: nothing
 /// else shows what a bot in a terminal does with the daemon. None for a bot in
 /// a session, whose harness reports its tools itself, for `reply`, and for
-/// a `say` or `attach` that worked: the chat has what they did. The daemon
+/// a `say`, `attach`, `card` or `react` that worked: the chat has what they did. The daemon
 /// keeps it only from the bot itself: what you run for a bot is not what the
 /// bot did.
 pub(super) fn note(name: &str, given: &Value, bot: &str, ok: bool, output: &str, began: Instant) -> Option<Request> {
     let in_session = std::env::var(herdr_bot_daemon::service::SESSION_VARIABLE).is_ok_and(|session| !session.is_empty());
-    let shows_itself = ok && [catalog::SAY, catalog::ATTACH].contains(&name);
+    let shows_itself = ok && catalog::SHOWS_ITSELF.contains(&name);
     if in_session || name == catalog::REPLY || shows_itself {
         return None;
     }

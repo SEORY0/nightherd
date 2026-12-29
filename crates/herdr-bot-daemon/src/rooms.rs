@@ -175,6 +175,12 @@ pub struct RoomMessage {
     #[serde(default)]
     pub to_default_host: bool,
     pub targets: Vec<Target>,
+    /// The person changed its text after they sent it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edited: bool,
+    /// The person deleted it: it has no text and no files any more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
     pub created_at: String,
 }
 
@@ -213,6 +219,10 @@ enum Event {
     Message,
     /// One target's delivery was queued, or could not be.
     Routed,
+    /// The person changed the text of a message of theirs: `text` is the new one.
+    Edited,
+    /// The person took a message of theirs back.
+    Deleted,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -227,6 +237,9 @@ struct Line {
     message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target: Option<Target>,
+    /// For `edited`: the message's text from now on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
 }
 
 struct Loaded {
@@ -240,6 +253,21 @@ impl Loaded {
         self.next_seq = line.seq + 1;
         if let Some(message) = line.message {
             self.messages.push(message);
+        } else if let (Event::Edited | Event::Deleted, Some(id)) = (line.event, &line.message_id) {
+            let Some(message) = self.messages.iter_mut().rfind(|m| m.message_id == *id) else {
+                return;
+            };
+            match line.event {
+                Event::Edited => {
+                    message.text = line.text.unwrap_or_default();
+                    message.edited = true;
+                }
+                _ => {
+                    message.text = String::new();
+                    message.attachments = Vec::new();
+                    message.deleted = true;
+                }
+            }
         } else if let (Some(id), Some(target)) = (line.message_id, line.target) {
             let message = self.messages.iter_mut().rfind(|m| m.message_id == id);
             let known = message.and_then(|m| m.targets.iter_mut().find(|t| t.bot == target.bot));
@@ -301,10 +329,20 @@ impl Rooms {
             messages: Vec::new(),
             next_seq: 1,
         };
+        // Deleted messages that a line still has words of: a crash came before they were taken out.
+        let mut left: Vec<String> = Vec::new();
         read_lines(&self.transcript(id), |line| {
-            loaded.apply(serde_json::from_slice(line)?);
+            let line: Line = serde_json::from_slice(line)?;
+            if let (Event::Deleted, Some(message)) = (line.event, &line.message_id) {
+                let worded = loaded.messages.iter().rfind(|m| m.message_id == *message).is_some_and(|m| !m.text.is_empty() || !m.attachments.is_empty());
+                left.extend(worded.then(|| message.clone()));
+            }
+            loaded.apply(line);
             Ok(())
         })?;
+        for message in left {
+            self.scrub(id, &message)?;
+        }
         Ok(loaded)
     }
 
@@ -492,6 +530,8 @@ impl Rooms {
             mentions,
             to_default_host,
             targets: targets.collect(),
+            edited: false,
+            deleted: false,
             created_at: time::rfc3339(now),
         })
     }
@@ -541,11 +581,95 @@ impl Rooms {
             message: None,
             message_id: None,
             target: None,
+            text: None,
         };
         fill(&mut line);
         append_line(&path, &serde_json::to_vec(&line)?)?;
         loaded.apply(line);
         Ok(())
+    }
+
+    /// The person changed the text of a message of theirs. Who it went to
+    /// stays as it was: nothing is routed anew.
+    pub fn edit_message(&mut self, id: &str, message_id: &str, text: String, now: u64) -> io::Result<RoomMessage> {
+        // Refused now rather than recorded and then too long for a bot to be told.
+        let edited = RoomMessage { text: text.clone(), ..self.message(id, message_id)? };
+        for target in edited.targets.iter().filter(|t| t.blocked.is_none()) {
+            let empty = prompt(&self.loaded(id)?.room, &edited, &[], edited.via.as_ref(), &target.bot, "");
+            if empty.len() + 2048 > MAX_TEXT_BYTES {
+                return Err(invalid("the message is too long for a room"));
+            }
+        }
+        self.append(id, now, Event::Edited, |line| {
+            line.message_id = Some(message_id.to_owned());
+            line.text = Some(text);
+        })?;
+        self.message(id, message_id)
+    }
+
+    /// The person took a message of theirs back. What it said is taken out
+    /// of the transcript, also out of the lines before.
+    pub fn delete_message(&mut self, id: &str, message_id: &str, now: u64) -> io::Result<RoomMessage> {
+        self.append(id, now, Event::Deleted, |line| line.message_id = Some(message_id.to_owned()))?;
+        self.scrub(id, message_id)?;
+        self.message(id, message_id)
+    }
+
+    fn message(&self, id: &str, message_id: &str) -> io::Result<RoomMessage> {
+        let found = self.messages(id)?.iter().rfind(|m| m.message_id == message_id);
+        found.cloned().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no message {message_id:?} in room {id:?}")))
+    }
+
+    /// Takes the words and files of a deleted message out of every line of the transcript.
+    fn scrub(&self, id: &str, message_id: &str) -> io::Result<()> {
+        let path = self.transcript(id);
+        let (mut lines, mut changed) = (Vec::new(), false);
+        read_lines(&path, |raw| {
+            let mut line: Value = match serde_json::from_slice(raw) {
+                Ok(line) => line,
+                Err(e) => {
+                    lines.extend_from_slice(raw);
+                    return Err(e);
+                }
+            };
+            let mut had = false;
+            if line["message"]["message_id"] == message_id
+                && let Some(message) = line["message"].as_object_mut()
+            {
+                had |= message.get("text").is_some_and(|text| text != "") || message.remove("attachments").is_some();
+                message.insert("text".into(), json!(""));
+                had |= message.insert("deleted".into(), json!(true)) != Some(json!(true));
+            } else if line["message_id"] == message_id
+                && let Some(edit) = line.as_object_mut()
+            {
+                had |= edit.remove("text").is_some();
+            }
+            match had {
+                true => lines.extend_from_slice(format!("{line}\n").as_bytes()),
+                false => lines.extend_from_slice(raw),
+            }
+            changed |= had;
+            Ok(())
+        })?;
+        if changed { write_atomic(&path, &lines) } else { Ok(()) }
+    }
+
+    /// Deleted messages of all rooms, as `(room, message)`: what a crash may
+    /// have left of them elsewhere is tidied when the store opens.
+    pub fn deleted(&self) -> Vec<(String, String)> {
+        let messages = self.rooms.iter().flat_map(|(id, r)| r.messages.iter().map(move |m| (id, m)));
+        messages.filter(|(_, m)| m.deleted).map(|(id, m)| (id.clone(), m.message_id.clone())).collect()
+    }
+
+    /// The room and the message that a delivery to `bot` is of, by its [`delivery_key`].
+    pub fn delivery_of(&self, key: &str, bot: &str) -> Option<(&Room, &RoomMessage)> {
+        self.rooms.values().find_map(|loaded| {
+            let room = &loaded.room;
+            let rest = key.strip_prefix(&delivery_prefix(&room.id))?;
+            let message_id = rest.strip_suffix(&format!(":to:{bot}:since:{}", room.created_at))?;
+            let message = loaded.messages.iter().rfind(|m| m.message_id == message_id)?;
+            Some((room, message))
+        })
     }
 
     /// Whether a delivery (by its [`delivery_key`]) belongs to a turn that somebody outside began.
@@ -564,7 +688,9 @@ impl Rooms {
         let Loaded { room, messages, .. } = self.loaded(id)?;
         let at = messages.iter().position(|m| m.message_id == message_id);
         let at = at.ok_or_else(|| missing(id))?;
-        let mut recent = &messages[at.saturating_sub(CONTEXT_MESSAGES)..at];
+        // What the person deleted since is not quoted.
+        let earlier: Vec<RoomMessage> = messages[..at].iter().filter(|m| !m.deleted).cloned().collect();
+        let mut recent = &earlier[earlier.len().saturating_sub(CONTEXT_MESSAGES)..];
         // The whole turn goes back to where it came from.
         let via = messages.iter().find(|m| m.turn_id == messages[at].turn_id).and_then(|m| m.via.as_ref());
         loop {
@@ -676,6 +802,19 @@ fn prompt(room: &Room, message: &RoomMessage, recent: &[RoomMessage], via: Optio
          Mention a member (@id) only if you need an answer from them; @user addresses the person.{last}",
         id = room.id,
     )
+}
+
+/// What a bot was told around a message (see [`prompt`]), without what the
+/// message of `from` at `at` said, which was deleted since. None if it does
+/// not quote that message.
+pub fn unquoted(told: &str, from: &str, at: &str) -> Option<String> {
+    let (before, rest) = told.split_once("```json\n")?;
+    let (given, after) = rest.split_once("\n```")?;
+    let mut context: Value = serde_json::from_str(given).ok()?;
+    let recent = context["recent_messages"].as_array_mut()?;
+    let had = recent.len();
+    recent.retain(|quoted| !(quoted["from"] == from && quoted["at"] == at));
+    (recent.len() < had).then(|| format!("{before}```json\n{context:#}\n```{after}"))
 }
 
 fn clipped(text: &str) -> String {

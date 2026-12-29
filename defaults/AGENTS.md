@@ -1312,8 +1312,19 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   (`nightherd-botd tool attach path=<file>`; a file in its folder always, elsewhere as far as it may read there,
   never the vault, the daemon's records or a place for keys), and sends a short message while it still works with
   `say` (`nightherd-botd tool say text=<text>`). In `timeline --json` a message has its files as
-  `body.attachments` (`id`, `name`, `mime`, `bytes`, `path`, `sha256`), and what a bot attached is an entry of
-  kind `attachment`.
+  `body.attachments` (`id`, `name`, `mime`, `bytes`, `path`, `sha256`, and `width` and `height` for an image), and
+  what a bot attached is an entry of kind `attachment`. `nightherd-botd blob view <id> --app-home <dir>` copies an
+  image to `data/bots-images/` in that app home and prints the path, for a mod to show with `image()`.
+  A bot shows a structured card with the tool `card` (`nightherd-botd tool card kind=progress label=Indexing
+  progress=40`; the kinds are `link`, `items`, `progress`, `handoff` and `table`, links are http or https only, and
+  `update=<entry>` changes a card of its own) and reacts with `react` (`nightherd-botd tool react emoji=👍`). In a
+  turn that a room began, these and `say` and `attach` show in the room. The person reacts with
+  `nightherd-botd react <conv> <entry> <emoji> [--remove]`, and changes what they wrote themselves with
+  `nightherd-botd message edit <conv> <entry> <text>` and `message delete <conv> <entry>`: a message that still
+  waits is changed or cancelled, one that was read changes in the chat and the bot is told with its next turn, as
+  it is of a 👎. A deleted message's text is gone from everything Nightherd keeps. These three are the person's:
+  a bot is refused them. In `timeline --json` a card is an entry of kind `card` (`body.card`), reactions are
+  `body.reactions`, and an edited or deleted message has `body.edited` or `body.deleted`.
   A bot's chat in the window is that timeline, followed as it happens: what the bot writes shows while it writes
   it, each tool is a line that opens to what it was given and what it returned, and what it asks to be allowed
   is a card with Allow, Deny and Details. A message to a bot at work goes out at once and says below it how it

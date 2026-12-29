@@ -2309,7 +2309,7 @@ cards, reactions, and editing and deleting messages.
 ### Blobs
 
 The bytes of every file of a chat are kept once, by what they are: `.state/blobs/<first two hex digits>/<sha256>`, with
-`<sha256>.json` beside them for the name and kind they were first added with. The same bytes added again are the same blob,
+`<sha256>.json` beside them for the name and kind they were first added with, and for an image how large it is. The same bytes added again are the same blob,
 whatever the file was called. An attachment, as a message, a timeline entry and `blob.get` have it:
 
 ```json
@@ -2321,12 +2321,16 @@ whatever the file was called. An attachment, as a message, a timeline entry and 
   and at most 120 bytes. `path` is where the bytes are kept: for the person and the window, never for a bot.
 - `mime` is read from the first bytes for PNG, JPEG, GIF, WebP and PDF, and else from the end of the name
   (`application/octet-stream` when that says nothing). A name alone makes nothing an image that a harness is shown.
+- `width` and `height` are there for a PNG, JPEG, GIF or WebP whose first bytes say them, so that a chat keeps the room
+  for an image before it has it. Read from the header only: nothing is decoded.
 - Only a regular file of at most 25 MiB is taken. A message has at most 10 files.
 
 **What a bot reads.** A bot never reads `.state/blobs`: claude's settings deny it with the daemon's other folders, and the
 review takes it for Nightherd's own. A file that is sent to a bot is given to it as
-`.state/inbox/<bot>/files/<first 12 hex digits>/<name>` when the message is delivered: a link to the bytes where the system
-can, a copy where it cannot. That is under the inbox that a bot is told to read (Phase 16), so claude reads it without a
+`.state/inbox/<bot>/files/<first 12 hex digits>/<name>` when the message is delivered: always a copy, never a link, so
+that nothing a bot does to its file changes the kept bytes. A copy that is there already is used again only when it is a
+plain file of its own with the same bytes; anything else in its place (a changed copy, a link, a folder that is a link) is
+replaced and never followed. That is under the inbox that a bot is told to read (Phase 16), so claude reads it without a
 question in a terminal and in a session, and the review allows it as it allows any other reading there. An image whose name
 does not end as its kind does gets that ending (`picture` becomes `picture.png`), so that a harness opens it as what it is.
 The folder goes with the bot.
@@ -2436,15 +2440,135 @@ follow), the counts begin anew after five minutes.
 
 ### Limits
 
-- The window does not show or send files yet, and there are no cards, reactions, editing or deleting yet: the next parts of this phase.
+- The window does not show or send files yet: the next part of this phase.
 - Run against the test agents only. That claude takes image blocks on `stream-json` input, and what codex makes of
   `localImage`, was not tried with the real programs; the shapes are those of the Messages API and of codex 0.180's schema.
 - Blobs are never removed, also not with the bot or the message they came with. A bot's copies under its inbox go with the bot.
-- `say` and `attach` go to the bot's own conversation, also in a turn that a room or a channel began. Channels pass no
-  files on in either direction (Phase 26), and `dm` and `ask_bot` take none.
+- Channels pass no files on in either direction (Phase 26), and `dm` and `ask_bot` take none.
 - An image of more than 3.5 MB, and kinds a model does not take (SVG, HEIC, BMP), are given as paths.
-- `history.list` masks the text of a message for the person, not the names of its files.
 - As everything in Phase 18, this guards against mistakes: a bot's shell reads `.state/blobs` as the person can.
+- On Windows it is compiled, not run.
+
+## Phase 19: cards, reactions, and messages that change, the daemon's half
+
+The second part of rich chat, again the daemon and the command line: a bot shows a card and reacts with an emoji, the
+person reacts, and edits and deletes what they wrote (`src/cards.rs`, `src/reactions.rs`, `src/since.rs`,
+`src/service/rich.rs`). The window follows.
+
+### Cards
+
+The tool `card` (`chat.card`) shows a structured view as an entry of kind `card` by the bot, with `body: {"card": …}`. There
+are five shapes, and nothing else is a card: no markup, no HTML, no field that a shape has not, no other kind (`invalid`).
+A draft and a request for approval stay the entries they are (Phases 17 and 18).
+
+| `kind` | Fields |
+| --- | --- |
+| `link` | `title`, `url`; `summary` |
+| `items` | `items`: up to 20 of `{"text", "url"?, "status"?}` with `status` one of `todo`, `doing`, `done`, `failed`, `skipped`; `title` |
+| `progress` | `label`, `progress` (0 to 100); `task`: the id of a subagent of the bot's own |
+| `handoff` | `to`, `what` |
+| `table` | `columns`: up to 6 strings, `rows`: up to 20 rows of as many strings; `title` |
+
+- Texts are trimmed and bounded (a title 200 bytes, a summary 1000, an item 300, a cell 200), and a card is at most 16 KiB.
+- A link is `http` or `https` with a host, without a user or password in it, and at most 2048 bytes.
+- Secrets are masked before the card is kept, as in every entry; a link that would have one is refused instead of shown broken.
+- **Changing it.** `update` names a card of the bot's own in the same conversation: the entry keeps its place and its kind,
+  its body is the new card, and the event is `card_updated`. Another bot's card, another chat's, or what is no card is `not_found`.
+- At most 10 cards and 100 changes in a turn (`limit`).
+
+### Reactions
+
+A reaction is one emoji on an entry that somebody said (a text, a file, a card), kept on the entry:
+`body.reactions = [{"emoji":"👍","by":["user","bot:ada"]}]`, at most 12 different ones. What is given must be a single emoji
+(also with a skin tone, a flag, a key cap, or joined ones), not text and not a name like `:+1:` (`invalid`).
+
+- The person: `reaction.set` with `conv`, `entry`, `emoji`, and `remove` to take it off. It is the person's alone.
+- A bot: the tool `react` (`chat.react`) with `emoji`, optionally `message` (an entry's or a message's id; without it, the
+  message that began its turn) and `remove`. At most 20 in a turn.
+- The events are `reaction_added` and `reaction_removed`, with `emoji`, `by` and the entry's `body` as it is now. Setting
+  what is set already changes nothing and tells nothing.
+- A reaction never begins a turn and delivers nothing.
+- A 👎 of the person's on what a bot said is noted for that bot (`.state/since/<bot>.jsonl`) and told once, with its next
+  turn. Taken off before that, it is not told.
+
+### Editing and deleting
+
+`message.edit` (`conv`, `entry`, `text`, `keep_secret`) and `message.delete` (`conv`, `entry`) are the person's alone, and
+only for messages the person wrote themselves, in a bot's chat or a room: a bot is refused (`not_allowed`), and so is a
+message of a bot's or of somebody outside. `entry` is the entry's id or the message's.
+
+| The message | Edited | Deleted |
+| --- | --- | --- |
+| still waits | the bot reads the new text and never the old | cancelled: the bot never reads it |
+| was read | the chat shows the new text; the bot is told with its next turn | the chat shows that there was one; the bot is told with its next turn |
+
+- An edit is checked for secrets as a message that is sent: `secret_found`, unless `keep_secret` is given.
+- The entry keeps its place, with `body.edited: true` or `body.deleted: true`; the events are `edited` and `deleted`.
+  Neither begins a turn.
+- In a room each member's copy follows: where it still waits the text is changed or the copy cancelled, where it was read
+  the member is told. The answer names both: `told` and `cancelled`.
+- **Deleted is gone.** The text and the files of a deleted message are taken out of the bot's log, the room's record, the
+  timeline's file, the events that are still kept, and of what later room messages quoted of it. `timeline.list`,
+  `events.since` (also from an earlier cursor), `history.list`, `room.history` and `queue.list` no longer have them, and
+  neither has what a new session or terminal is told of the conversation. If the daemon ends between writing that a
+  message is deleted and tidying up, it tidies when it starts again, and until then nothing reads the text. The blobs stay.
+- A deleted message cannot be edited or reacted to.
+
+**What the bot is told.** With its next turn, once: a session in the turn's context, a terminal on a line below the message.
+
+```
+Since last turn: the person edited the message they sent at 14:02; it now reads "Meet at ten"; the person reacted 👎 to your message "Noted: nine."
+[nightherd] Since last turn: the person deleted the message they sent at 14:02: leave it out of account
+```
+
+What was deleted is never repeated there. For a room the line begins "in the room <name>, ". At most 20 are kept for a bot.
+
+### Where a room's turn shows things
+
+In a turn that a room's message began, `say`, `attach`, `card` and `react` go to the room's conversation (`room:<id>`),
+with the turn of the room's message, as long as the bot is a member. `react` without `message` is on the room's message.
+The answers of all four name the `conv`.
+
+### A picture for the window
+
+`blob.view` (`id`, `app_home`) puts a copy of an image into `<app home>/data/bots-images/<sha256>.<ext>` and answers with
+that path relative to the app's home, since a window only loads images from there. Only PNG, JPEG, GIF and WebP of at most
+16 MiB, only into a folder that exists and is named whole, and only for the person. It is a copy as a bot's is: never a
+link, and whatever else is at that place is replaced.
+
+### Tools, and who may
+
+- `card` and `react` are in `tools::catalog` beside `say` and `attach`, and need no question as they: claude is started
+  with them allowed, and the review allows them for every bot after the person's `deny` and `ask` rules. Called from a
+  block in a terminal bot's answer they run as the other tools that need no question do, without the review.
+- A bot calls them for itself only, and a session's endpoint takes them as its bot's. `reaction.set`, `message.edit`,
+  `message.delete` and `blob.view` are not taken at a session's endpoint.
+- The guide has both, and `## Showing results` says when to use a card and an emoji.
+- `history.list` and `room.history` mask the names of files for the person, as the timeline does.
+
+### IPC and command line
+
+| Command | Op | Parameters | Answer |
+| --- | --- | --- | --- |
+| `tool card kind=<kind> <field>=<value>... [update=<entry>]` | `chat.card` | `bot`, `card`, `update` | `bot`, `conv`, `entry`, `card`; `updated` when it changed one |
+| `tool react emoji=<emoji> [message=<id>] [remove=true]` | `chat.react` | `bot`, `emoji`, `message`, `remove` | `bot`, `conv`, `entry`, `emoji`, `changed` |
+| `react <conv> <entry> <emoji> [--remove]` | `reaction.set` | `conv`, `entry`, `emoji`, `remove` | `conv`, `entry`, `emoji`, `reactions`, `changed` |
+| `message edit <conv> <entry> <text> [--keep-secret]` | `message.edit` | `conv`, `entry`, `text`, `keep_secret` | `conv`, `entry`, `changed`, `told`, and `queued` in a bot's chat; `secret_found` |
+| `message delete <conv> <entry>` | `message.delete` | `conv`, `entry` | `conv`, `entry`, `deleted`, `told`, `cancelled` |
+| `blob view <id> --app-home <dir>` | `blob.view` | `id`, `app_home` (absolute) | `path`, `blob` |
+
+`tool card` takes a list or a table as JSON (`items='[{"text":"Book","status":"done"}]'`). `timeline` shows a card on one
+line, `[edited]` and `(deleted)`, and reactions as `{👍 2}`.
+
+### Limits
+
+- The window shows none of this yet.
+- A bot edits and deletes nothing, and the person not what a bot said.
+- A bot that has read a message has read it: deleting takes it from what Nightherd keeps and shows, not from a harness's
+  own conversation or from a terminal's scrollback, which is why the bot is told to leave it out of account.
+- Events are kept in memory only, so a deletion reaches the events of the running daemon; a client that already read an
+  event has what it read.
+- Reactions are not passed on to channels, and a 👎 is the only one a bot is told of.
 - On Windows it is compiled, not run.
 
 ## Roadmap
@@ -2470,7 +2594,7 @@ follow), the counts begin anew after five minutes.
 | **16** | Harnesses: one way to run Claude Code, Codex and ACP agents without a terminal. Bots on a harness that was tried for real run in a session of the daemon's, with approvals that wait for the person; the others stay in terminals unless asked. |
 | **17** | Chat as it happens, the daemon's half: a timeline for each conversation and events that follow it, with texts while they are written, tools, approvals, how a message went into work, how each turn ended, and what the person has seen. |
 | **18** | Safety, in the daemon: a record of what was decided, a vault for secrets that no bot is started with, secrets masked in chats, drafts that only the person sends, and balanced autonomy with a safety review and the person's rules for it. In the window: cards for approvals with the reason and for drafts, and a Safety page with the rules, the vault and the record. |
-| **19** | Rich chat, the daemon's half: files and images with a message, kept once by what they are and given to each harness as it takes them (shown to claude, codex and ACP agents that take images, a path for the rest), and the tools `attach` and `say` for what a bot shows while it works. |
+| **19** | Rich chat, the daemon's half: files and images with a message, kept once by what they are and given to each harness as it takes them (shown to claude, codex and ACP agents that take images, a path for the rest), and the tools `attach` and `say` for what a bot shows while it works. Cards of fixed shapes and emoji reactions (`card`, `react`), and the person editing and deleting their own messages, with the bot told at its next turn and a deleted text gone from all that is kept. |
 
 `nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.

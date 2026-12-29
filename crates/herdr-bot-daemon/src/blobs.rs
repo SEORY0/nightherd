@@ -29,6 +29,10 @@ pub const MAX_ATTACHMENTS: usize = 10;
 /// An image of more than this is not put into a message itself: a harness
 /// gets it as a file. Encoded it is a third more, and models take about 5 MB.
 pub const MAX_INLINE_IMAGE_BYTES: u64 = 3_500_000;
+/// The window shows an image of at most this size.
+pub const MAX_VIEW_BYTES: u64 = 16 * 1024 * 1024;
+/// Where the window finds the images of chats, from its home.
+pub const VIEW_DIR: &str = "data/bots-images";
 /// The kinds of image that the harnesses take in a message.
 pub const INLINE_IMAGES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 const MAX_NAME_BYTES: usize = 120;
@@ -46,6 +50,11 @@ pub struct Attachment {
     /// Where the bytes are kept.
     pub path: String,
     pub sha256: String,
+    /// How large an image is in pixels, where its first bytes say so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
 }
 
 impl Attachment {
@@ -71,6 +80,10 @@ struct Meta {
     mime: String,
     bytes: u64,
     sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    height: Option<u32>,
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -166,16 +179,19 @@ impl Blobs {
         let _ = fs::remove_file(&temp);
         kept?;
         let mime = mime_of(&head, &name).to_owned();
+        let pixels = dimensions(&self.body(&sha256), &mime);
         if !self.meta(&sha256).exists() {
             let meta = Meta {
                 name: name.clone(),
                 mime: mime.clone(),
                 bytes,
                 sha256: sha256.clone(),
+                width: pixels.map(|(width, _)| width),
+                height: pixels.map(|(_, height)| height),
             };
             write_atomic(&self.meta(&sha256), &serde_json::to_vec(&meta)?)?;
         }
-        Ok(self.attachment(name, mime, bytes, sha256))
+        Ok(self.attachment(name, mime, bytes, sha256, pixels))
     }
 
     /// Puts the copy where its hash says, unless the same bytes are there.
@@ -190,7 +206,14 @@ impl Blobs {
         fs::rename(temp, &body)
     }
 
-    fn attachment(&self, name: String, mime: String, bytes: u64, sha256: String) -> Attachment {
+    fn attachment(
+        &self,
+        name: String,
+        mime: String,
+        bytes: u64,
+        sha256: String,
+        pixels: Option<(u32, u32)>,
+    ) -> Attachment {
         Attachment {
             id: format!("b-{sha256}"),
             name,
@@ -198,6 +221,8 @@ impl Blobs {
             bytes,
             path: self.body(&sha256).to_string_lossy().into_owned(),
             sha256,
+            width: pixels.map(|(width, _)| width),
+            height: pixels.map(|(_, height)| height),
         }
     }
 
@@ -215,20 +240,27 @@ impl Blobs {
         let meta = fs::read(self.meta(sha256)).ok();
         let meta = meta.and_then(|text| serde_json::from_slice::<Meta>(&text).ok());
         // Without its note the bytes still say what they are.
-        let (name, mime) = match meta {
-            Some(meta) => (safe_name(&meta.name), meta.mime),
+        let (name, mime, pixels) = match meta {
+            Some(meta) => (
+                safe_name(&meta.name),
+                meta.mime,
+                meta.width.zip(meta.height),
+            ),
             None => {
                 let mut head = [0; 32];
                 let read = File::open(self.body(sha256)).and_then(|mut file| file.read(&mut head));
                 let mime = mime_of(&head[..read.unwrap_or(0)], "");
-                (format!("file{}", extension_of(mime)), mime.to_owned())
+                (format!("file{}", extension_of(mime)), mime.to_owned(), None)
             }
         };
+        // A note from before sizes were kept, or none at all.
+        let pixels = pixels.or_else(|| dimensions(&self.body(sha256), &mime));
         Ok(Some(self.attachment(
             name,
             mime,
             kept.len(),
             sha256.to_owned(),
+            pixels,
         )))
     }
 
@@ -239,32 +271,253 @@ impl Blobs {
         folder.join(named_for_harness(attachment))
     }
 
-    /// Gives `bot` the attachment under its name, and returns where. The
-    /// bytes are linked where the system can, and copied where it cannot.
+    /// Gives `bot` the attachment under its name, and returns where. It is a
+    /// copy of its own: a bot that changes it changes nothing that is kept.
+    /// A copy that no longer has the bytes is made again, and a link that
+    /// was put in its place is never followed.
     pub fn give(&self, bot: &str, attachment: &Attachment) -> io::Result<PathBuf> {
         if !is_id(&attachment.id) || attachment.id[2..] != attachment.sha256 {
             return Err(invalid("the attachment names no blob"));
         }
         let body = self.body(&attachment.sha256);
-        let kept = fs::metadata(&body).map_err(|e| {
+        fs::metadata(&body).map_err(|e| {
             let gone = format!("the file {} is no longer kept: {e}", attachment.name);
             io::Error::new(e.kind(), gone)
         })?;
-        let place = self.place_for(bot, attachment);
-        if fs::metadata(&place).is_ok_and(|there| there.is_file() && there.len() == kept.len()) {
-            return Ok(place);
-        }
         validate_bot_id(bot)?;
+        let place = self.place_for(bot, attachment);
         create_private_dir(&self.inbox.join(bot))?;
-        if let Some(dir) = place.parent() {
-            fs::create_dir_all(dir)?;
+        // The folders on the way are the daemon's to make, not links to elsewhere.
+        let files = self.inbox.join(bot).join("files");
+        for folder in [Some(files.as_path()), place.parent()] {
+            let Some(folder) = folder else { continue };
+            real_dir(folder)?;
         }
-        let _ = fs::remove_file(&place);
-        if fs::hard_link(&body, &place).is_err() {
-            fs::copy(&body, &place)?;
-        }
+        copy_to(&body, &place, &attachment.sha256)?;
         Ok(place)
     }
+
+    /// Puts a copy of an image where a window of the app shows it from:
+    /// `<app home>/data/bots-images/<sha256>.<ending>`. Returns that path from
+    /// the app's home, with `/` between its parts. Only the kinds of image a
+    /// chat shows, and of at most [`MAX_VIEW_BYTES`].
+    pub fn view(&self, app_home: &Path, attachment: &Attachment) -> io::Result<String> {
+        if !is_id(&attachment.id) || attachment.id[2..] != attachment.sha256 {
+            return Err(invalid("the attachment names no blob"));
+        }
+        let ending = extension_of(&attachment.mime);
+        if !INLINE_IMAGES.contains(&attachment.mime.as_str()) {
+            return Err(invalid(format!(
+                "{} is {}, which a chat does not show: only PNG, JPEG, GIF and WebP images are",
+                attachment.name, attachment.mime
+            )));
+        }
+        let body = self.body(&attachment.sha256);
+        let kept = fs::metadata(&body)?;
+        if kept.len() > MAX_VIEW_BYTES {
+            return Err(invalid(format!(
+                "{} has {}, and the window shows an image of at most {}",
+                attachment.name,
+                size(kept.len()),
+                size(MAX_VIEW_BYTES)
+            )));
+        }
+        if !app_home.is_absolute() || !fs::metadata(app_home).is_ok_and(|home| home.is_dir()) {
+            return Err(invalid(format!(
+                "{} is not the folder of an app home",
+                app_home.display()
+            )));
+        }
+        let mut dir = app_home.to_path_buf();
+        for part in VIEW_DIR.split('/') {
+            dir.push(part);
+            real_dir(&dir)?;
+        }
+        let name = format!("{}{ending}", attachment.sha256);
+        copy_to(&body, &dir.join(&name), &attachment.sha256)?;
+        Ok(format!("{VIEW_DIR}/{name}"))
+    }
+}
+
+/// Makes the folder, unless it is there. A link in its place, wherever it
+/// leads, is taken away first: what is written below is written here.
+fn real_dir(dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(found) if found.is_dir() => return Ok(()),
+        Ok(_) => fs::remove_file(dir)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    match fs::create_dir(dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the file at `place` is a file of its own with exactly these bytes.
+fn is_copy(place: &Path, bytes: u64, sha256: &str) -> bool {
+    let Ok(found) = fs::symlink_metadata(place) else {
+        return false;
+    };
+    if !found.is_file() || found.len() != bytes || shared(&found) {
+        return false;
+    }
+    hash_of(place).is_ok_and(|hash| hash == sha256)
+}
+
+/// Whether the file has another name somewhere: then it may be the kept
+/// bytes themselves, as a link, and writing to it would change them.
+#[cfg(unix)]
+fn shared(found: &fs::Metadata) -> bool {
+    std::os::unix::fs::MetadataExt::nlink(found) > 1
+}
+
+#[cfg(not(unix))]
+fn shared(_: &fs::Metadata) -> bool {
+    false
+}
+
+fn hash_of(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hash = Context::new(&SHA256);
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+    }
+    let hash = hash.finish();
+    Ok(hash.as_ref().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Leaves a copy of `body` at `place`, unless one is there. Written beside
+/// it first and then moved over whatever is there, which replaces a link
+/// and does not follow it.
+fn copy_to(body: &Path, place: &Path, sha256: &str) -> io::Result<()> {
+    let bytes = fs::metadata(body)?.len();
+    if is_copy(place, bytes, sha256) {
+        return Ok(());
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = place.parent().unwrap_or(Path::new("."));
+    let temp = dir.join(format!(".{}-{n}.tmp", std::process::id()));
+    let copied = (|| {
+        let mut from = File::open(body)?;
+        // Never through something that is there already.
+        let _ = fs::remove_file(&temp);
+        let mut to = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        io::copy(&mut from, &mut to)?;
+        to.sync_all()?;
+        drop(to);
+        // A folder in its place is in the way of the file.
+        if fs::symlink_metadata(place).is_ok_and(|found| found.is_dir()) {
+            fs::remove_dir_all(place)?;
+        }
+        fs::rename(&temp, place)
+    })();
+    if copied.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    copied
+}
+
+/// How large an image is, as `(width, height)` in pixels, read from the
+/// start of the file for PNG, JPEG, GIF and WebP. None for anything else,
+/// and for a file that does not say.
+pub fn dimensions(path: &Path, mime: &str) -> Option<(u32, u32)> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = File::open(path).ok()?;
+    let mut head = [0_u8; 32];
+    let mut have = 0;
+    while have < head.len() {
+        match file.read(&mut head[have..]).ok()? {
+            0 => break,
+            read => have += read,
+        }
+    }
+    let head = &head[..have];
+    let be16 = |at: usize| {
+        Some(u32::from(u16::from_be_bytes([
+            *head.get(at)?,
+            *head.get(at + 1)?,
+        ])))
+    };
+    let le16 = |at: usize| {
+        Some(u32::from(u16::from_le_bytes([
+            *head.get(at)?,
+            *head.get(at + 1)?,
+        ])))
+    };
+    let le24 = |at: usize| Some(le16(at)? | u32::from(*head.get(at + 2)?) << 16);
+    let pixels = match mime {
+        // The first chunk is IHDR: its length, its name, then width and height.
+        "image/png" if head.get(12..16) == Some(b"IHDR") => {
+            (be16(16)? << 16 | be16(18)?, be16(20)? << 16 | be16(22)?)
+        }
+        "image/gif" => (le16(6)?, le16(8)?),
+        "image/webp" => match head.get(12..16)? {
+            // Lossy: a frame tag, a start code, then 14 bits of each.
+            b"VP8 " if head.get(23..26) == Some(&[0x9d, 0x01, 0x2a]) => {
+                (le16(26)? & 0x3fff, le16(28)? & 0x3fff)
+            }
+            // Lossless: a signature, then 14 bits of each less one.
+            b"VP8L" if head.get(20) == Some(&0x2f) => {
+                let bits = le16(21)? | le16(23)? << 16;
+                ((bits & 0x3fff) + 1, (bits >> 14 & 0x3fff) + 1)
+            }
+            // Extended: flags, then 24 bits of each less one.
+            b"VP8X" => (le24(24)? + 1, le24(27)? + 1),
+            _ => return None,
+        },
+        "image/jpeg" => {
+            // Segments follow each other; the frame's header has the size.
+            file.seek(SeekFrom::Start(2)).ok()?;
+            let mut found = None;
+            for _ in 0..1024 {
+                let mut marker = [0_u8; 2];
+                file.read_exact(&mut marker).ok()?;
+                if marker[0] != 0xff {
+                    return None;
+                }
+                // Fill bytes before a marker.
+                while marker[1] == 0xff {
+                    file.read_exact(&mut marker[1..]).ok()?;
+                }
+                let kind = marker[1];
+                // Markers without anything after them.
+                if kind == 0x01 || (0xd0..=0xd8).contains(&kind) {
+                    continue;
+                }
+                // The image itself begins, or the file ends.
+                if kind == 0xd9 || kind == 0xda {
+                    return None;
+                }
+                let mut length = [0_u8; 2];
+                file.read_exact(&mut length).ok()?;
+                let length = u16::from_be_bytes(length);
+                let frame = (0xc0..=0xcf).contains(&kind) && ![0xc4, 0xc8, 0xcc].contains(&kind);
+                if frame {
+                    let mut size = [0_u8; 5];
+                    file.read_exact(&mut size).ok()?;
+                    let height = u32::from(u16::from_be_bytes([size[1], size[2]]));
+                    let width = u32::from(u16::from_be_bytes([size[3], size[4]]));
+                    found = Some((width, height));
+                    break;
+                }
+                let skip = i64::from(length.checked_sub(2)?);
+                file.seek(SeekFrom::Current(skip)).ok()?;
+            }
+            found?
+        }
+        _ => return None,
+    };
+    (pixels.0 > 0 && pixels.1 > 0).then_some(pixels)
 }
 
 fn too_big(path: &Path, bytes: u64) -> io::Error {

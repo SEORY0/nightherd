@@ -67,7 +67,7 @@ pub(super) struct Chat {
 }
 
 impl Service {
-    fn at(&self) -> String {
+    pub(super) fn at(&self) -> String {
         time::rfc3339(self.now())
     }
 
@@ -82,6 +82,14 @@ impl Service {
         let added = self.timeline.append(&bot_conv(bot), new, &self.at());
         added
             .inspect_err(|e| eprintln!("nightherd-botd: cannot add to the timeline of {bot}: {e}"))
+            .ok()
+    }
+
+    /// The same for any conversation: a bot's own, or a room's.
+    pub(super) fn chat_add_to(&self, conv: &str, new: NewEntry) -> Option<Entry> {
+        let added = self.timeline.append(conv, new, &self.at());
+        added
+            .inspect_err(|e| eprintln!("nightherd-botd: cannot add to the timeline of {conv}: {e}"))
             .ok()
     }
 
@@ -170,7 +178,7 @@ impl Service {
     // What the person asks for
 
     /// The conversation a request names, if there is such a bot or room.
-    fn conv(&self, params: &Params) -> Result<String, ServiceError> {
+    pub(super) fn conv(&self, params: &Params) -> Result<String, ServiceError> {
         let conv = params.text("conv")?;
         match conv.split_once(':') {
             Some(("bot", id)) => drop(registry::load(&self.home, id)?),
@@ -326,8 +334,8 @@ impl Service {
         let tool = params.text("tool")?;
         let own = self.owner(&params)?.is_some_and(|(_, owner)| owner == bot);
         let ok = params.optional("ok")?.unwrap_or(true);
-        // What a `say` or an `attach` that worked did is in the chat already.
-        let shows_itself = tool == catalog::REPLY || (ok && [catalog::SAY, catalog::ATTACH].contains(&tool.as_str()));
+        // What a `say`, an `attach`, a `card` or a `react` that worked did is in the chat already.
+        let shows_itself = tool == catalog::REPLY || (ok && catalog::SHOWS_ITSELF.contains(&tool.as_str()));
         if !own || config.driver.is_some_and(Driver::structured) || catalog::find(&tool).is_none() || shows_itself {
             return Ok(json!({ "bot": bot, "noted": false }));
         }

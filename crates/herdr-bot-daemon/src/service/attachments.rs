@@ -2,6 +2,11 @@
 //! message, how a bot gets it, and what a bot puts into the chat itself with
 //! `attach`. Also `say`: a message of a bot while it still works.
 //!
+//! What a bot shows in a turn goes to the chat that the turn is of: its own
+//! with the person, or the room whose message began the turn. That, and how
+//! much of each kind a turn may show, is kept here for `card` and `react`
+//! too (see `rich`).
+//!
 //! The store of blobs is the person's. A bot gets what was sent to it under
 //! `.state/inbox/<bot>/files`, and adds to the store only through `attach`,
 //! which looks at where the file is first.
@@ -18,14 +23,20 @@ use crate::harness::Image;
 use crate::registry;
 use crate::review::{self, Asked, Attaching, Outcome, Places};
 use crate::settings::Settings;
+use crate::store::Kind as MessageKind;
 use crate::store::Message;
-use crate::timeline::{Kind, NewEntry, bot_conv};
+use crate::timeline::{Kind, NewEntry, bot_conv, message_entry, room_conv};
 
 /// How many files a bot puts into the chat in one turn.
 pub const MAX_ATTACHED_PER_TURN: u32 = 10;
 /// How many messages a bot sends with `say` in one turn, and how long each is.
 pub const MAX_SAID_PER_TURN: u32 = 20;
 pub const MAX_SAY_BYTES: usize = 4000;
+/// How many cards a bot shows in one turn, and how often it changes them.
+pub const MAX_CARDS_PER_TURN: u32 = 10;
+pub const MAX_CARD_UPDATES_PER_TURN: u32 = 100;
+/// How many reactions a bot sets or takes back in one turn.
+pub const MAX_REACTIONS_PER_TURN: u32 = 20;
 /// What a bot writes below a file it attaches.
 const MAX_CAPTION_BYTES: usize = 2000;
 /// Without a turn that the daemon knows of, the counts begin anew after this.
@@ -41,15 +52,42 @@ pub(super) struct Shown {
 struct Count {
     turn: Option<String>,
     since_ms: u64,
-    attached: u32,
-    said: u32,
+    /// By [`What`].
+    shown: [u32; 5],
 }
 
 /// What is counted.
 #[derive(Clone, Copy)]
-enum What {
+pub(super) enum What {
     Attached,
     Said,
+    Card,
+    CardUpdate,
+    Reaction,
+}
+
+impl What {
+    /// The most of it in a turn, and what the bot did so often, in words
+    /// around that number.
+    fn most(self) -> (u32, &'static str, &'static str) {
+        match self {
+            Self::Attached => (MAX_ATTACHED_PER_TURN, "put", "files into the chat"),
+            Self::Said => (MAX_SAID_PER_TURN, "sent", "messages with say"),
+            Self::Card => (MAX_CARDS_PER_TURN, "showed", "cards"),
+            Self::CardUpdate => (MAX_CARD_UPDATES_PER_TURN, "changed cards", "times"),
+            Self::Reaction => (MAX_REACTIONS_PER_TURN, "reacted", "times"),
+        }
+    }
+}
+
+/// Where what a bot shows in its turn goes.
+pub(super) struct Place {
+    /// The conversation: the bot's own, or the room whose message began the turn.
+    pub conv: String,
+    /// The turn there, as the entries of that conversation name it.
+    pub turn: Option<String>,
+    /// The entry of the message that began the turn.
+    pub began: Option<String>,
 }
 
 impl Service {
@@ -71,6 +109,21 @@ impl Service {
         let name = params.optional::<String>("name")?;
         let blob = self.blobs().add(&path, name.as_deref())?;
         Ok(json!({ "blob": to_json(&blob)? }))
+    }
+
+    /// The person's window asks for an image where it can show it: a copy
+    /// inside the app's home, which is the only place it loads images from.
+    pub(super) fn blob_view(&self, params: Params) -> Reply {
+        params.only(&["id", "app_home", "caller"])?;
+        self.person_only(&params)?;
+        let id = params.text("id")?;
+        let app_home = PathBuf::from(params.text("app_home")?);
+        let blobs = self.blobs();
+        let Some(blob) = blobs.get(&id)? else {
+            return Err(ServiceError::new("not_found", format!("no blob {id:?}")));
+        };
+        let path = blobs.view(&app_home, &blob)?;
+        Ok(json!({ "path": path, "blob": to_json(&blob)? }))
     }
 
     pub(super) fn blob_get(&self, params: Params) -> Reply {
@@ -206,40 +259,64 @@ impl Service {
         }
     }
 
-    /// The turn the bot is at, and whether it may show one more of `what` in it.
-    fn may_show(&self, bot: &str, what: What) -> Result<Option<String>, ServiceError> {
-        let turn = self.active_turn(bot);
-        let now = self.now();
-        let mut counts = self.shown.counts.lock().unwrap();
-        let count = counts.entry(bot.to_owned()).or_default();
-        let stale = turn.is_none() && now.saturating_sub(count.since_ms) > NO_TURN_WINDOW_MS;
-        if count.turn != turn || stale {
-            *count = Count {
-                turn: turn.clone(),
-                since_ms: now,
-                ..Count::default()
+    /// Where what the bot shows now goes: into the room, in a turn that a
+    /// message of a room began and while the bot is still a member there,
+    /// and else into its own chat with the person.
+    pub(super) fn place_of(&self, bot: &str) -> Place {
+        let active = self.active_turn(bot);
+        let store = self.store();
+        let began = active.as_ref().and_then(|id| store.get(bot, id));
+        let key = began
+            .filter(|message| message.kind == MessageKind::Room)
+            .and_then(|message| message.client_id.as_ref());
+        let room = key
+            .and_then(|key| store.rooms.delivery_of(key, bot))
+            .filter(|(room, message)| room.has(bot) && !message.deleted);
+        if let Some((room, message)) = room {
+            return Place {
+                conv: room_conv(&room.id),
+                turn: Some(message.turn_id.clone()),
+                began: Some(message_entry(&message.message_id)),
             };
         }
-        let (so_far, most, of) = match what {
-            What::Attached => (count.attached, MAX_ATTACHED_PER_TURN, "files into the chat"),
-            What::Said => (count.said, MAX_SAID_PER_TURN, "messages with say"),
-        };
-        if so_far >= most {
-            let error = format!(
-                "you put {most} {of} in this turn, which is the most. Put the rest into your answer"
-            );
-            return Err(ServiceError::new("limit", error));
+        drop(store);
+        Place {
+            conv: bot_conv(bot),
+            began: active.as_deref().map(message_entry),
+            turn: active,
         }
-        Ok(turn)
     }
 
-    fn showed(&self, bot: &str, what: What) {
+    /// Where the bot's turn shows things, if it may show one more of `what` in it.
+    pub(super) fn may_show(&self, bot: &str, what: What) -> Result<Place, ServiceError> {
+        let turn = self.active_turn(bot);
+        let now = self.now();
+        {
+            let mut counts = self.shown.counts.lock().unwrap();
+            let count = counts.entry(bot.to_owned()).or_default();
+            let stale = turn.is_none() && now.saturating_sub(count.since_ms) > NO_TURN_WINDOW_MS;
+            if count.turn != turn || stale {
+                *count = Count {
+                    turn: turn.clone(),
+                    since_ms: now,
+                    ..Count::default()
+                };
+            }
+            let (most, did, of) = what.most();
+            if count.shown[what as usize] >= most {
+                let error = format!(
+                    "you {did} {most} {of} in this turn, which is the most. Put the rest into your answer"
+                );
+                return Err(ServiceError::new("limit", error));
+            }
+        }
+        Ok(self.place_of(bot))
+    }
+
+    pub(super) fn showed(&self, bot: &str, what: What) {
         let mut counts = self.shown.counts.lock().unwrap();
         let count = counts.entry(bot.to_owned()).or_default();
-        match what {
-            What::Attached => count.attached += 1,
-            What::Said => count.said += 1,
-        }
+        count.shown[what as usize] += 1;
     }
 
     /// Whether the bot may put the file at `path` into its chat. Never the
@@ -312,7 +389,7 @@ impl Service {
         let cwd = self.works_in(&config)?;
         let path = review::named(named.trim(), &cwd);
         self.may_attach(&config, &cwd, &path)?;
-        let turn = self.may_show(&bot, What::Attached)?;
+        let place = self.may_show(&bot, What::Attached)?;
         let name = params.optional::<String>("name")?;
         let attachment = self.blobs().add(&path, name.as_deref())?;
         let mut body = json!({ "attachments": [to_json(&attachment)?] });
@@ -323,18 +400,20 @@ impl Service {
             id: None,
             author: bot_conv(&bot),
             kind: Kind::Attachment,
-            turn,
+            turn: place.turn,
             reply_to: None,
             body,
         };
-        let Some(entry) = self.chat_add(&bot, new) else {
+        let Some(entry) = self.chat_add_to(&place.conv, new) else {
             return Err(ServiceError::new(
                 "io",
                 "the file could not be added to the chat",
             ));
         };
         self.showed(&bot, What::Attached);
-        Ok(json!({ "bot": bot, "entry": entry.id, "attachment": entry.body["attachments"][0] }))
+        Ok(
+            json!({ "bot": bot, "conv": place.conv, "entry": entry.id, "attachment": entry.body["attachments"][0] }),
+        )
     }
 
     /// `say`: a message of the bot's in its chat, at once, while it works on.
@@ -353,23 +432,23 @@ impl Service {
             );
             return Err(ServiceError::new("invalid", error));
         }
-        let turn = self.may_show(&bot, What::Said)?;
+        let place = self.may_show(&bot, What::Said)?;
         let body = json!({ "text": text, "source": "say" });
         let new = NewEntry {
             id: None,
             author: bot_conv(&bot),
             kind: Kind::Text,
-            turn,
+            turn: place.turn,
             reply_to: None,
             body,
         };
-        let Some(entry) = self.chat_add(&bot, new) else {
+        let Some(entry) = self.chat_add_to(&place.conv, new) else {
             return Err(ServiceError::new(
                 "io",
                 "the message could not be added to the chat",
             ));
         };
         self.showed(&bot, What::Said);
-        Ok(json!({ "bot": bot, "entry": entry.id }))
+        Ok(json!({ "bot": bot, "conv": place.conv, "entry": entry.id }))
     }
 }

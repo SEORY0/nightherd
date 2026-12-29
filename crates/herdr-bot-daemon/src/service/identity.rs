@@ -28,7 +28,7 @@ use crate::ipc::{Peer, Request};
 /// What a bot may ask at the endpoint of its session, and the parameter that
 /// says who acts there: it is always the bot. Everything else is the person's,
 /// or the daemon's own.
-const BOT_OPS: [(&str, Option<&str>); 42] = [
+const BOT_OPS: [(&str, Option<&str>); 44] = [
     ("ping", None),
     ("whoami", None),
     // What it answered.
@@ -44,6 +44,10 @@ const BOT_OPS: [(&str, Option<&str>); 42] = [
     // `attach` and `say`: into its own chat. The store of blobs is the person's.
     ("chat.attach", Some("bot")),
     ("chat.say", Some("bot")),
+    // `card` and `react`: the same. Editing, deleting and the person's own
+    // reactions are the person's.
+    ("chat.card", Some("bot")),
+    ("chat.react", Some("bot")),
     // `stop_all`: its own work, and nobody else's.
     ("bot.stop", Some("bot")),
     ("bot.list", None),
@@ -86,7 +90,7 @@ const BOT_OPS: [(&str, Option<&str>); 42] = [
 
 /// Operations in which a parameter says who acts. A bot or a subagent acts
 /// only as itself; the person may act for any of them, as they always could.
-const ACTS_AS: [(&str, &str); 11] = [
+const ACTS_AS: [(&str, &str); 13] = [
     ("dm", "from"),
     ("room.send", "from"),
     ("bot.reply", "bot"),
@@ -98,6 +102,8 @@ const ACTS_AS: [(&str, &str); 11] = [
     ("tool.note", "bot"),
     ("chat.attach", "bot"),
     ("chat.say", "bot"),
+    ("chat.card", "bot"),
+    ("chat.react", "bot"),
 ];
 
 thread_local! {

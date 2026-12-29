@@ -34,7 +34,7 @@ pub const BASE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/prompt
 const MAX_BASE_BYTES: u64 = 16 * 1024;
 
 /// The tools in the order the bot is told of them, with what each line is for.
-const GUIDE: [(&[&str], &str); 12] = [
+const GUIDE: [(&[&str], &str); 14] = [
     (
         &["say"],
         "send an interim message to this chat while you continue working.",
@@ -43,6 +43,11 @@ const GUIDE: [(&[&str], &str); 12] = [
         &["attach"],
         "put a file or image you made into this chat.",
     ),
+    (
+        &["card"],
+        "show a structured summary that the person can act on.",
+    ),
+    (&["react"], "add an emoji reaction to a message."),
     (
         &["ask_person"],
         "show the person a question with answers to pick from, when only they can decide. End your turn afterwards.",
@@ -365,9 +370,10 @@ mod tests {
         assert!(BASE.contains("stop_all"));
         // The safety review and drafts are there since Phase 18.
         assert!(BASE.contains("safety review") && BASE.contains("with draft"));
-        // Attachments since Phase 19.
+        // Attachments since Phase 19, and cards and reactions with them.
         assert!(BASE.contains("go into the chat as attachments"));
-        for later in ["vault", "connector", "browser", "card", "emoji"] {
+        assert!(BASE.contains("Use a card when") && BASE.contains("React with an emoji only when"));
+        for later in ["vault", "connector", "browser"] {
             assert!(!BASE.contains(later), "{later}");
         }
         let path = base_path(&home);

@@ -125,6 +125,11 @@ Messages
                             same file twice is one blob. Prints its id (b-<sha256>),
                             name, kind and size. At most 25 MB, and only a file
   blob get <id>             what is known of a blob, and where its bytes are
+  blob view <id> --app-home <dir>
+                            put a copy of an image where a window of the app shows
+                            it from, and print that path from the app's home:
+                            data/bots-images/<sha256>.<ending>. PNG, JPEG, GIF
+                            and WebP of at most 16 MB
   queue list [--bot <id>] [--all]
                             undelivered messages; --all: delivered ones too
   queue flush [--bot <id>]  try to deliver now, without waiting out a backoff
@@ -475,6 +480,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
         "vault",
         "draft",
         "blob",
+        "message",
         "review",
         "settings",
         "autostart",
@@ -532,6 +538,8 @@ fn run(mut args: Vec<String>) -> Result<()> {
         ("vault", _) => safety::vault(context, &action, args),
         ("draft", _) => safety::draft(context, &action, args),
         ("blob", _) => chat::blob(context, &action, args),
+        ("message", _) => chat::message(context, &action, args),
+        ("react", _) => chat::react(context, args),
         ("audit", _) => safety::audit(context, args),
         ("review", _) => safety::review(context, &action, args),
         ("overview", _) => background::overview(context, args),

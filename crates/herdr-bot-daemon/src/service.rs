@@ -52,6 +52,7 @@ mod knowledge;
 mod overview;
 mod questions;
 mod review;
+mod rich;
 mod routines;
 mod safety;
 mod sessions;
@@ -358,6 +359,8 @@ pub struct Service {
     chat: chat::Chat,
     /// What each bot put into its chat in its turn, for the limits of `attach` and `say`.
     shown: attachments::Shown,
+    /// What bots are still to be told of edits, deletions and reactions.
+    rich: rich::Rich,
     /// What was decided, changed and refused.
     audit: crate::audit::Audit,
     /// Where secrets are kept.
@@ -421,6 +424,7 @@ impl Service {
             events,
             chat: chat::Chat::default(),
             shown: attachments::Shown::default(),
+            rich: rich::Rich::default(),
         };
         // Deliveries of room messages that a crash kept from being queued.
         {
@@ -594,8 +598,14 @@ impl Service {
             "tool.note" => self.tool_note(params),
             "blob.add" => self.blob_add(params),
             "blob.get" => self.blob_get(params),
+            "blob.view" => self.blob_view(params),
             "chat.attach" => self.chat_attach(params),
             "chat.say" => self.chat_say(params),
+            "chat.card" => self.chat_card(params),
+            "chat.react" => self.chat_react(params),
+            "reaction.set" => self.reaction_set(params),
+            "message.edit" => self.message_edit(params),
+            "message.delete" => self.message_delete(params),
             "room.create" => self.room_create(params),
             "room.list" => self.room_list(params),
             "room.show" => self.room_show(params),
@@ -1442,6 +1452,7 @@ impl Service {
         if self.for_the_person(&params) {
             for entry in entries.as_array_mut().into_iter().flatten() {
                 crate::timeline::hide_secrets(&mut entry["message"]["text"]);
+                hide_names(&mut entry["message"]["attachments"]);
             }
         }
         Ok(json!({ "bot": bot, "entries": entries }))
@@ -1668,14 +1679,8 @@ impl Service {
         } else if let Err(e) = registry::load(&self.home, bot).map_err(ServiceError::from).and_then(|to| self.may_tell(store, &message.from, &to)) {
             Err(e.message)
         } else {
-            let home = self.home.root().to_string_lossy().into_owned();
-            let hop = message.hop.saturating_add(1).to_string();
             let sender = Some(message.from.clone()).filter(|from| from != USER);
-            let reply = [
-                &self.program, "--home", &home, "room", "send", room, "--from", bot, "--hop", &hop,
-                "--turn-id", &message.turn_id, "--",
-            ];
-            let reply = reply.map(quoted).join(" ") + " '<your reply>'";
+            let reply = self.room_reply(room, bot, &message);
             let attachments = message.attachments.clone();
             let new = NewMessage {
                 bot: bot.to_owned(),
@@ -1719,6 +1724,7 @@ impl Service {
         if self.for_the_person(&params) {
             for message in &mut page {
                 crate::timeline::hide_secrets(&mut message["text"]);
+                hide_names(&mut message["attachments"]);
             }
         }
         Ok(json!({ "room": room, "messages": page }))
@@ -1884,7 +1890,8 @@ impl Service {
                 flushed.outcome = Outcome::Empty;
                 return Ok(flushed);
             }
-            store.change(bot, &message.message_id, Event::Delivering, now, |m| {
+            // As it reads now: the person may have edited it while the terminal was looked up.
+            message = store.change(bot, &message.message_id, Event::Delivering, now, |m| {
                 m.state = State::Delivering;
                 m.attempts += 1;
                 m.next_attempt_ms = None;
@@ -1901,6 +1908,8 @@ impl Service {
         text += &self.prompt(&message, &config);
         // A terminal is always told where the files are that came with it.
         text += &self.attachments_typed(bot, &message);
+        // And what happened to earlier messages since its last turn.
+        text += &self.since_typed(bot, &message.message_id);
         // What is too long to type is put into a file, and the file is named.
         let typed = match self.typed_for(&config, &terminal, &message, text, &mark(&message)) {
             Ok(typed) => typed,
@@ -2115,6 +2124,14 @@ impl Service {
             }
             _ => {}
         });
+    }
+}
+
+/// Masks what looks like a secret in the names of a message's files, as its
+/// text is masked for the person. Where the bytes are is left as it is.
+fn hide_names(attachments: &mut Value) {
+    for file in attachments.as_array_mut().into_iter().flatten() {
+        crate::timeline::hide_secrets(&mut file["name"]);
     }
 }
 

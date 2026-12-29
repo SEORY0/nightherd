@@ -888,7 +888,7 @@ impl Service {
                 store.head(bot).cloned()
             }
         };
-        let Some(message) = message else {
+        let Some(mut message) = message else {
             flushed.outcome = if at_work {
                 Outcome::NotReady
             } else {
@@ -930,7 +930,8 @@ impl Service {
                 flushed.outcome = Outcome::Empty;
                 return Ok(flushed);
             }
-            store.change(bot, &message.message_id, Event::Delivering, now, |m| {
+            // As it reads now: the person may have edited it while the session was opened.
+            message = store.change(bot, &message.message_id, Event::Delivering, now, |m| {
                 m.state = State::Delivering;
                 m.attempts += 1;
                 m.next_attempt_ms = None;
@@ -1032,7 +1033,8 @@ impl Service {
         // harness takes them, and every file by where the bot reads it.
         let inline = live.capabilities.images == harness::ImageInput::Inline;
         let (files, images) = self.attachments_told(&config.id, message, inline);
-        let body = format!("{}{}", envelope(message, files.as_deref(), self.now()), self.prompt(message, config));
+        let since = self.since_told(&config.id, &message.message_id);
+        let body = format!("{}{}", envelope(message, files.as_deref(), since.as_deref(), self.now()), self.prompt(message, config));
         let context = self
             .context(&mut self.store(), config)
             .map(|context| context.text);
@@ -1890,7 +1892,7 @@ impl Service {
 
 /// What a session is told of a turn beside the message: when it is, and who
 /// writes. In a frame of its own, so that it is not taken for their words.
-fn envelope(message: &Message, files: Option<&str>, now: u64) -> String {
+fn envelope(message: &Message, files: Option<&str>, since: Option<&str>, now: u64) -> String {
     let from = match message.kind {
         Kind::Message => "the person".to_owned(),
         Kind::Dm | Kind::Question => format!("the assistant {}", message.from),
@@ -1903,8 +1905,10 @@ fn envelope(message: &Message, files: Option<&str>, now: u64) -> String {
         Kind::Reflection | Kind::Reply | Kind::Notice | Kind::Tool => "Nightherd".into(),
     };
     let files = files.map(|files| format!("\nAttachments: {files}")).unwrap_or_default();
+    // What happened to earlier messages while the bot was not at a turn (see `since`).
+    let since = since.map(|since| format!("\nSince last turn: {since}")).unwrap_or_default();
     format!(
-        "[nightherd] Context for this turn\nTime: {}\nFrom: {from}{files}\n[nightherd] End of context\n\n",
+        "[nightherd] Context for this turn\nTime: {}\nFrom: {from}{files}{since}\n[nightherd] End of context\n\n",
         time::local(now)
     )
 }
