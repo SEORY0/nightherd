@@ -167,6 +167,10 @@ impl Service {
             let keyed = keyed.map(|((key, hash, _), vector)| (key, hash, vector));
             self.search.embedded(&model, keyed.collect());
         }
+        // More to make, and the model answers: on at the daemon's next look.
+        if made > 0 && !self.search.unembedded(&model, 1).is_empty() {
+            self.background_soon();
+        }
         made
     }
 
@@ -261,11 +265,12 @@ impl Service {
     /// `search`: what is known and what was said, by words and by meaning.
     /// `scope` is `all` (the default), `memory`, `chats`, or a category of
     /// memory. `bot`, `conv`, `since` and `until` narrow it down, and
-    /// `literal` finds only what has the query word for word.
+    /// `literal` finds only what has the query word for word, and `past`
+    /// leaves out what was said in the turn the bot that asks is at.
     pub(super) fn search(&self, params: Params) -> Reply {
         let known = [
             "query", "scope", "bot", "conv", "since", "until", "literal", "subject", "limit",
-            "as_bot", "caller",
+            "past", "as_bot", "caller",
         ];
         params.only(&known)?;
         let actor = self.memory_actor(&params, "search")?;
@@ -318,6 +323,12 @@ impl Service {
             since: since.map(|since| when(&since, false)).transpose()?,
             until: until.map(|until| when(&until, true)).transpose()?,
             literal: params.flag("literal")?,
+            // A bot that looks for what was said earlier does not find the
+            // turn it is at, which it has before it anyway.
+            without: match (&actor, params.flag("past")?) {
+                (Actor::Bot(bot), true) => self.turn_said(bot),
+                _ => Vec::new(),
+            },
         };
         let limit = params.optional("limit")?.unwrap_or(DEFAULT_RESULTS);
         let limit = limit.clamp(1, MAX_RESULTS);

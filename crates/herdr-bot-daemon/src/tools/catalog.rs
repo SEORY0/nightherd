@@ -498,8 +498,11 @@ pub fn request(tool: &str, given: &Value, bot: &str) -> Option<Request> {
         // Each as the bot, also when the person runs it for one: by what
         // that bot's turn allows (see `service::memory`).
         "remember" => {
+            // Some models name the fact as they would a message.
+            let said = |name: &&str| given[*name].as_str().is_some_and(|said| !said.trim().is_empty());
+            let fact = ["fact", "content", "text"].into_iter().find(said).unwrap_or("fact");
             let names = [
-                ("fact", "text"),
+                (fact, "text"),
                 ("category", "category"),
                 ("subject", "subject"),
                 ("kind", "kind"),
@@ -535,7 +538,8 @@ pub fn request(tool: &str, given: &Value, bot: &str) -> Option<Request> {
         }
         "search_past" => {
             let names = ["query", "conv", "since", "until", "literal"].map(|name| (name, name));
-            pass(as_bot("search", bot).with("scope", "chats"), &names)
+            // Earlier conversations: not the turn that asks.
+            pass(as_bot("search", bot).with("scope", "chats").with("past", true), &names)
         }
         "draft" => {
             let names = ["kind", "target", "title", "body"].map(|name| (name, name));
@@ -923,6 +927,16 @@ mod tests {
         );
         // Text that looks like a number stays text.
         assert_eq!(words("remember", &["fact=42"]), Ok(json!({ "fact": "42" })));
+        // A fact that a model named as it would a message is still the fact.
+        for given in [json!({ "fact": "Likes tea" }), json!({ "content": "Likes tea" }), json!({ "text": "Likes tea", "fact": " " })] {
+            let asked = request("remember", &given, "ada").unwrap();
+            assert_eq!((asked.op.as_str(), &asked.params["text"]), ("know.save", &json!("Likes tea")), "{given}");
+        }
+        assert_eq!(request("remember", &json!({ "fact": "A", "content": "B" }), "ada").unwrap().params["text"], "A");
+        assert!(!request("remember", &json!({ "category": "profile" }), "ada").unwrap().params.contains_key("text"));
+        // Only a search of earlier conversations leaves the present turn out.
+        assert_eq!(request("search_past", &json!({ "query": "tea" }), "ada").unwrap().params["past"], true);
+        assert!(!request("recall", &json!({ "query": "tea" }), "ada").unwrap().params.contains_key("past"));
         assert_eq!(
             words(
                 "ask_person",

@@ -15,6 +15,13 @@
 //! and not the bot's words of a turn in which the daemon saw it read from
 //! the web or another outside tool.
 //!
+//! What changes while the scribe reads is not saved: if a fact was forgotten
+//! meanwhile, or one of the messages it was shown was deleted or changed,
+//! the facts of that look are dropped. And when a fact is forgotten, the
+//! chats it may have been said in count as looked at up to there, so that a
+//! later look does not bring it back from what was said before. Only how far
+//! is kept for that, never a word of the fact.
+//!
 //! `<home>/.state/upkeep.json` has for each bot up to where its chat was
 //! looked at.
 
@@ -22,9 +29,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::sync::atomic::Ordering;
 
 use super::Service;
-use super::memory::{Actor, Turn, Wanted, reads_outside};
+use super::memory::{Actor, STALE, Turn, Wanted, reads_outside};
 use crate::audit;
 use crate::config::{BotConfig, MemoryUpdates};
 use crate::files::write_atomic;
@@ -165,6 +173,51 @@ impl Service {
         }
     }
 
+    /// Changes what is noted of how far the chats were looked at, and keeps
+    /// it if `change` says that it did anything. One at a time, so that a
+    /// look and a forgetting do not write over each other.
+    fn upkeep_mark(&self, change: impl FnOnce(&mut BTreeMap<String, Looked>) -> bool) {
+        let _one = self.upkeep_marks.lock().unwrap();
+        let mut looked = self.upkeep_load();
+        if change(&mut looked) {
+            self.upkeep_save(&looked);
+        }
+    }
+
+    /// A fact of `scope` was forgotten: the chats it may have been said in
+    /// (the bot's own for a note, everybody's for a shared fact) count as
+    /// looked at up to what was said so far. Called with the store held and
+    /// before the forgetting is counted, so that a look either reads the
+    /// new mark or sees the count change (see `look_back`).
+    pub(super) fn upkeep_forgot(&self, scope: &Scope) {
+        let bots = match scope {
+            Scope::Bot(bot) => vec![bot.clone()],
+            Scope::Shared => {
+                let bots = registry::list(&self.home).map(|(bots, _)| bots);
+                bots.unwrap_or_default()
+                    .into_iter()
+                    .map(|bot| bot.id)
+                    .collect()
+            }
+        };
+        let last = |bot: &String| {
+            let entries = self.timeline.entries(&bot_conv(bot)).unwrap_or_default();
+            entries.last().map(|entry| (bot.clone(), entry.seq))
+        };
+        let said: Vec<(String, u64)> = bots.iter().filter_map(last).collect();
+        self.upkeep_mark(|looked| {
+            let mut changed = false;
+            for (bot, seq) in said {
+                let at = looked.entry(bot).or_default();
+                if at.seq < seq {
+                    at.seq = seq;
+                    changed = true;
+                }
+            }
+            changed
+        });
+    }
+
     /// Looks back at the chats of the bots that are due: those whose person
     /// began `reflect_every` turns since the last look. Returns how many
     /// facts were saved. For the daemon's background work: the scribe may
@@ -176,11 +229,12 @@ impl Service {
         let bots = registry::list(&self.home)
             .map(|(bots, _)| bots)
             .unwrap_or_default();
-        let mut looked = self.upkeep_load();
         // Bots that are no more.
-        let before = looked.len();
-        looked.retain(|bot, _| bots.iter().any(|config| config.id == *bot));
-        let mut changed = looked.len() != before;
+        self.upkeep_mark(|looked| {
+            let before = looked.len();
+            looked.retain(|bot, _| bots.iter().any(|config| config.id == *bot));
+            looked.len() != before
+        });
         let mut saved = 0;
         for config in &bots {
             if config.reflect_every == 0 || config.memory_updates == MemoryUpdates::Off {
@@ -190,7 +244,10 @@ impl Service {
             if self.looked("upkeep", &conv, false) {
                 continue;
             }
-            let mut at = looked.get(&config.id).cloned().unwrap_or_default();
+            // Before the mark is read: a forgetting moves the mark first and
+            // is counted after.
+            let forgets = self.forgets.load(Ordering::SeqCst);
+            let at = self.upkeep_load().remove(&config.id).unwrap_or_default();
             let now = self.now();
             if at.failed_ms.is_some_and(|failed| now < failed + RETRY_MS) {
                 continue;
@@ -207,35 +264,46 @@ impl Service {
                 continue;
             }
             let last = entries.last().map_or(at.seq, |entry| entry.seq);
-            match self.look_back(config, &said) {
-                Ok(count) => {
-                    saved += count;
-                    at = Looked {
-                        seq: last,
-                        failed_ms: None,
-                    };
+            let looked = self.look_back(config, &said, forgets);
+            self.upkeep_mark(|all| {
+                let at = all.entry(config.id.clone()).or_default();
+                match &looked {
+                    Ok(Some(_)) => {
+                        // Not back before where a forgetting put it meanwhile.
+                        at.seq = at.seq.max(last);
+                        at.failed_ms = None;
+                        true
+                    }
+                    // Looked at again from what is there now.
+                    Ok(None) => false,
+                    Err(_) => {
+                        at.failed_ms = Some(now);
+                        true
+                    }
                 }
-                Err(e) => {
-                    eprintln!(
-                        "nightherd-botd: memory upkeep for {} did not work: {e}",
-                        config.id
-                    );
-                    at.failed_ms = Some(now);
-                }
+            });
+            match looked {
+                Ok(count) => saved += count.unwrap_or_default(),
+                Err(e) => eprintln!(
+                    "nightherd-botd: memory upkeep for {} did not work: {e}",
+                    config.id
+                ),
             }
-            looked.insert(config.id.clone(), at);
-            changed = true;
-        }
-        if changed {
-            self.upkeep_save(&looked);
         }
         saved
     }
 
     /// Asks the scribe what of `said` is worth remembering, and saves it as
     /// the bot would outside a turn of the person's. Returns how many facts
-    /// were saved.
-    fn look_back(&self, config: &BotConfig, said: &[&Entry]) -> std::io::Result<usize> {
+    /// were saved, or None if the look was dropped: since `forgets` was
+    /// counted a fact was forgotten, or one of the messages was deleted or
+    /// changed, and what the scribe read is no longer what there is.
+    fn look_back(
+        &self,
+        config: &BotConfig,
+        said: &[&Entry],
+        forgets: u64,
+    ) -> std::io::Result<Option<usize>> {
         let bot = config.id.as_str();
         let scopes = [Scope::Shared, Scope::Bot(bot.to_owned())];
         let facts: Vec<Fact> = memory::list(&self.home, &scopes)?
@@ -277,7 +345,23 @@ impl Service {
                 .map(str::to_owned)
         };
         let entry = said.last().map(|entry| entry.id.clone());
-        let (mut saved, mut left) = (0, 0);
+        // Asked with the store held, before each fact is written.
+        let conv = bot_conv(bot);
+        let still = || {
+            if self.forgets.load(Ordering::SeqCst) != forgets {
+                return false;
+            }
+            let Ok(now) = self.timeline.entries(&conv) else {
+                return false;
+            };
+            said.iter().all(|read| {
+                let there = now.iter().find(|entry| entry.id == read.id);
+                there.is_some_and(|entry| {
+                    entry.body["deleted"] != true && entry.body["text"] == read.body["text"]
+                })
+            })
+        };
+        let (mut saved, mut left, mut stale) = (0, 0, false);
         for fact in found.iter().take(UPKEEP_FACTS) {
             let category = word(&fact["category"])
                 .map_or(Ok(Category::Bot), |category| category.parse::<Category>());
@@ -306,15 +390,28 @@ impl Service {
                 entry: entry.clone(),
                 began: None,
             };
-            match self.remember_in(&Actor::Bot(bot.to_owned()), wanted, Some(turn)) {
+            let actor = Actor::Bot(bot.to_owned());
+            match self.remember_in(&actor, wanted, Some(turn), Some(&still)) {
                 Ok(done) if !done.known => saved += 1,
                 Ok(_) => {}
+                // The rest of this look goes with it.
+                Err(e) if e.code == STALE => {
+                    stale = true;
+                    break;
+                }
                 // Refused as it would be from the bot: a rule, a secret, a contact detail.
                 Err(_) => left += 1,
             }
         }
+        // Also when the scribe found nothing: the look is of what was there.
+        let stale = stale || !still();
+        let dropped = if stale {
+            ", dropped because a fact was forgotten or a message changed meanwhile"
+        } else {
+            ""
+        };
         let summary = format!(
-            "memory upkeep looked back at {} messages: {saved} saved, {left} left out",
+            "memory upkeep looked back at {} messages: {saved} saved, {left} left out{dropped}",
             said.len()
         );
         self.audited(
@@ -324,6 +421,6 @@ impl Service {
             summary,
             if saved > 0 { "saved" } else { "looked" },
         );
-        Ok(saved)
+        Ok((!stale).then_some(saved))
     }
 }

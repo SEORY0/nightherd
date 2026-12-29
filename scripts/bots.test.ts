@@ -3902,7 +3902,7 @@ test("facts that wait for the person are accepted or rejected, on the memory pag
 });
 
 test("a search is narrowed down by scope, bot and days", () => {
-  const { dayBefore, filterArgs, meaningSaid, modelSaid, scopeName } = searchModule as any;
+  const { dayBefore, filterArgs, meaningSaid, meaningShort, modelSaid, scopeName } = searchModule as any;
   const now = Date.parse("2026-12-22T10:00:00Z");
   expect(filterArgs({}, now)).toEqual([]);
   expect(filterArgs({ scope: "chats", bot: "ada", span: "week", literal: true }, now)).toEqual(["--scope", "chats", "--bot", "ada", "--since", "2026-12-15", "--literal"]);
@@ -3920,6 +3920,12 @@ test("a search is narrowed down by scope, bot and days", () => {
   expect(meaningSaid({ on: true, ready: true, embedder: { kind: "ollama", model: "bge-m3" }, texts: 10, vectors: 4 })).toEqual(["On · bge-m3 in Ollama on this machine · 4 of 10 texts ready, the rest in the background", false]);
   expect(meaningSaid({ on: true, ready: null, embedder: { kind: "command", command: ["mine"] }, texts: 3, vectors: 3 })).toEqual(["On · your program mine", false]);
   expect(meaningSaid({ on: true, ready: false, problem: "No Ollama answers." })).toEqual(["No Ollama answers.", true]);
+  // The same in a few words, for the switch among the filters.
+  expect(meaningShort(null)).toEqual(["", false]);
+  expect(meaningShort({ on: false, suggested: { model: "bge-m3" } })).toEqual(["off", false]);
+  expect(meaningShort({ on: true, ready: true, texts: 10, vectors: 4 })).toEqual(["on · 4 of 10", false]);
+  expect(meaningShort({ on: true, ready: null, texts: 3, vectors: 3 })).toEqual(["on", false]);
+  expect(meaningShort({ on: true, ready: false, problem: "No Ollama answers." })).toEqual(["not ready", true]);
 });
 
 const hits = [
@@ -4017,6 +4023,7 @@ test("the search page works from the dialog, says when nothing is found, and whe
     await old.click("bots-find-go");
     expect(old.text("bots-find-old")).toContain("from before there was a search");
     expect(find(old.draw(), "bots-meaning-search")).toBeNull();
+    expect(find(old.draw(), "bots-meaning-search-chip")).toBeNull();
   }
 });
 
@@ -4032,6 +4039,11 @@ test("search by meaning is shown and switched beside the search and in a bot's s
   expect(s.text("bots-meaning-search-state")).toStartWith("Off: search goes by words");
   expect(find(s.draw(), "bots-meaning-search-switch").click).toBeUndefined();
   expect(s.text("bots-meaning-search-needs")).toBe('Search by meaning needs an embedding model for many languages that runs on this machine. Install Ollama. Copy "ollama pull bge-m3" Look again');
+  // The small switch among the filters says the same in a word; with nothing to turn it on with, a press says what is needed.
+  expect(s.text("bots-meaning-search-chip")).toBe("By meaning: off");
+  await s.click("bots-meaning-search-chip");
+  expect(s.calls.some((call: string[]) => call[1] === "set")).toBe(false);
+  expect(s.view.notice?.text).toContain("needs an embedding model");
   await s.click("bots-meaning-search-copy");
   expect(s.effects).toContainEqual(["copy", "ollama pull bge-m3"]);
   // The person installed one: found at the next look, and one press turns it on.
@@ -4044,6 +4056,19 @@ test("search by meaning is shown and switched beside the search and in a bot's s
   await s.click("bots-meaning-search-switch");
   expect(s.calls).toContainEqual(["settings", "set", "embedder", "ollama", "bge-m3", "http://127.0.0.1:11434"]);
   expect(s.text("bots-meaning-search-state")).toBe("On · bge-m3 in Ollama on this machine · 5 of 12 texts ready, the rest in the background");
+  expect(s.text("bots-meaning-search-chip")).toBe("By meaning: on · 5 of 12");
+  // It stays in sight with results on the page, above them, and switches there too.
+  s.answers.search = ok({ query: "tea", results: [{ kind: "fact", fact: tea, exact: false, by: ["meaning"] }], more: 0, semantic: true });
+  s.view.pages.search.query.type("tea");
+  await s.click("bots-find-go");
+  const drawn = JSON.stringify(s.draw());
+  expect(drawn.indexOf("bots-meaning-search-chip")).toBeGreaterThan(-1);
+  expect(drawn.indexOf("bots-meaning-search-chip")).toBeLessThan(drawn.indexOf("bots-find-results"));
+  await s.click("bots-meaning-search-chip");
+  expect(s.calls).toContainEqual(["settings", "set", "embedder", "none"]);
+  expect(s.text("bots-meaning-search-chip")).toBe("By meaning: off");
+  await s.click("bots-meaning-search-chip");
+  expect(s.text("bots-meaning-search-chip")).toBe("By meaning: on · 5 of 12");
   // Another of the models that are here.
   await s.click("bots-meaning-search-model-qwen3-embedding");
   expect(s.calls).toContainEqual(["settings", "set", "embedder", "ollama", "qwen3-embedding", "http://127.0.0.1:11434"]);

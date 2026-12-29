@@ -1319,7 +1319,8 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   first: also when worded differently, and an id or a phrase in "quotes" word for word (`--literal` for only that).
   `--scope memory|chats|<category>`, `--bot <id>`, `--conv bot:<id>|room:<id>`, `--since` and `--until` (a day such
   as `2026-12-22`, UTC) narrow it down; each result names the fact, or the conversation and entry. A bot has
-  `recall` for memory and `search_past` for its own chat and the rooms it is in, and never finds another bot's.
+  `recall` for memory and `search_past` for its own chat and the rooms it is in (not the turn it is at), and never
+  finds another bot's.
   Search goes by words unless the person sets up a model on their own machine for search by meaning:
   `nightherd-botd settings set embedder ollama <model> [<url>]` or `embedder command <program>` (`embedder none`
   to stop); it is kept with the daemon's settings in the bots' home, and nothing is sent anywhere else.
@@ -1384,7 +1385,8 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   one by hand, and facts that wait for the person have Accept and Reject there and on Overview. The field at the
   top of the bots' sidebar, and the Search page, search memory and earlier conversations at once, with filters
   for where (memory, conversations, one category), which bot, and when; a fact that is found opens in Memory, and
-  something said opens its chat at that message. The Search page and a bot's settings (the gear beside its chat)
+  something said opens its chat at that message. The Search page (a small "By meaning" switch at the end of the
+  filters, and a card below) and a bot's settings (the gear beside its chat)
   say whether search also goes by meaning and switch it on with a model for many languages found in the Ollama on
   this machine, or say what to install. A bot's settings also have how it saves what it learns: by itself (the
   default), after the person agrees, or not at all.

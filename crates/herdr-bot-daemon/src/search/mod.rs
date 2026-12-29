@@ -74,6 +74,9 @@ pub struct Wanted {
     pub until: Option<u64>,
     /// Only what has the query word for word.
     pub literal: bool,
+    /// Not these, by their keys (`<conv>#<entry>`): what was said in the
+    /// turn that asks.
+    pub without: Vec<String>,
 }
 
 /// Who asks: what they may see.
@@ -107,7 +110,7 @@ impl Viewer {
 
 impl Wanted {
     fn takes(&self, doc: &Doc) -> bool {
-        if self.kind.is_some_and(|kind| kind != doc.kind) {
+        if self.kind.is_some_and(|kind| kind != doc.kind) || self.without.contains(&doc.key) {
             return false;
         }
         if let Some(category) = self.category

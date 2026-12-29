@@ -43,6 +43,9 @@ use crate::time;
 use crate::timeline::{bot_conv, message_entry, room_conv};
 
 const DEFAULT_FACTS: usize = 100;
+/// The code of the error for a fact that was not saved because what it was
+/// read from changed meanwhile.
+pub(super) const STALE: &str = "stale";
 
 /// Who asks for something of memory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,14 +86,18 @@ pub(super) struct Turn {
 /// The guard's word for a rule that waits because the bot read from outside
 /// in the turn it saved it in.
 const READ_OUTSIDE: &str = "read_outside_in_this_turn";
+/// How a session names a tool of the daemon's own MCP server (see `replies`).
+const OWN_TOOLS: &str = "mcp__herdr__";
 
 /// Whether a tool takes in what somebody else wrote: the web, a command that
 /// fetches from it, or a tool of an MCP server that is not the daemon's own.
 pub(super) fn reads_outside(name: &str, input: &Value) -> bool {
-    let name = name.to_lowercase();
-    if name.contains("herdr") || name.contains("nightherd") {
+    // The daemon's own tools, by the one name its MCP server has in a
+    // session: a server that only has that name in its own is somebody else's.
+    if name.strip_prefix(OWN_TOOLS).is_some_and(|tool| !tool.is_empty()) {
         return false;
     }
+    let name = name.to_lowercase();
     let web = ["webfetch", "websearch", "web_fetch", "web_search", "fetch", "browser", "web"];
     if name.starts_with("mcp__") || name.starts_with("mcp:") || web.iter().any(|web| name == *web || name.starts_with(&format!("{web}."))) {
         return true;
@@ -147,6 +154,26 @@ fn visible(fact: &Fact, bot: &str) -> bool {
     }
 }
 
+/// Where what the person or a room said to `bot` with `message` is: the
+/// conversation and the entry there.
+fn said_at(bot: &str, message: &crate::store::Message) -> (String, String) {
+    // `room:<id>:msg:<message>:...` is how a delivery from a room is named.
+    let room = message
+        .client_id
+        .as_deref()
+        .filter(|_| message.kind == Kind::Room)
+        .and_then(|key| {
+            let mut parts = key.split(':');
+            match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                (Some("room"), Some(room), Some("msg"), Some(message)) => {
+                    Some((room_conv(room), message_entry(message)))
+                }
+                _ => None,
+            }
+        });
+    room.unwrap_or_else(|| (bot_conv(bot), message_entry(&message.message_id)))
+}
+
 /// The turn `bot` is at, as the store knows it.
 fn turn_of(store: &Store, bot: &str) -> Turn {
     let Some((message, outside)) = store.turn_origin(bot) else {
@@ -164,21 +191,7 @@ fn turn_of(store: &Store, bot: &str) -> Turn {
         Kind::Room => message.from == USER,
         _ => false,
     };
-    // `room:<id>:msg:<message>:...` is how a delivery from a room is named.
-    let room = message
-        .client_id
-        .as_deref()
-        .filter(|_| message.kind == Kind::Room)
-        .and_then(|key| {
-            let mut parts = key.split(':');
-            match (parts.next(), parts.next(), parts.next(), parts.next()) {
-                (Some("room"), Some(room), Some("msg"), Some(message)) => {
-                    Some((room_conv(room), message_entry(message)))
-                }
-                _ => None,
-            }
-        });
-    let (conv, entry) = room.unwrap_or_else(|| (bot_conv(bot), message_entry(&message.message_id)));
+    let (conv, entry) = said_at(bot, message);
     Turn {
         outside,
         person: person && !outside,
@@ -250,6 +263,40 @@ impl Service {
         // What was typed in around the daemon is nobody's that it knows.
         turn.person = !turn.outside && !taken.is_empty() && taken.iter().all(|(message, _)| own(message));
         turn
+    }
+
+    /// What was said in the turn `bot` is at, each as the search names it
+    /// (`<conv>#<entry>`): the messages that began it or were taken into it,
+    /// and what the bot said in it so far. For a search of earlier
+    /// conversations, which this turn is not. Never called with the store held.
+    pub(super) fn turn_said(&self, bot: &str) -> Vec<String> {
+        let mixed = self.mixed_first(&Actor::Bot(bot.to_owned()));
+        let (mut keys, turns) = {
+            let store = self.store();
+            let Some((began, _)) = store.turn_origin(bot) else {
+                return Vec::new();
+            };
+            let first = mixed.map(Some).or_else(|| store.mixed_turn(bot)).flatten();
+            let mut taken: Vec<&crate::store::Message> = vec![began];
+            if let Some(first) = first {
+                taken.extend(store.taken_since(bot, &first).into_iter().map(|(message, _)| message));
+            }
+            let keys: Vec<String> = taken
+                .iter()
+                .map(|message| said_at(bot, message))
+                .map(|(conv, entry)| format!("{conv}#{entry}"))
+                .collect();
+            let turns: Vec<String> = taken.iter().map(|message| message.message_id.clone()).collect();
+            (keys, turns)
+        };
+        // And what was said since in a turn that one of them began.
+        let own = bot_conv(bot);
+        let entries = self.timeline.entries(&own).unwrap_or_default();
+        let since = entries
+            .iter()
+            .filter(|entry| entry.turn.as_ref().is_some_and(|turn| turns.contains(turn)));
+        keys.extend(since.map(|entry| format!("{own}#{}", entry.id)));
+        keys
     }
 
     /// Whether the daemon saw the bot read from outside in this turn.
@@ -418,12 +465,21 @@ impl Service {
 
     /// Saves one fact for `actor`, by what `actor` may save.
     fn remember(&self, actor: &Actor, wanted: Wanted) -> Result<Saved, ServiceError> {
-        self.remember_in(actor, wanted, None)
+        self.remember_in(actor, wanted, None, None)
     }
 
     /// The same, in `turn` instead of the one the bot is at: for what the
-    /// daemon saves for a bot outside its turns (see `upkeep`).
-    pub(super) fn remember_in(&self, actor: &Actor, wanted: Wanted, turn: Option<Turn>) -> Result<Saved, ServiceError> {
+    /// daemon saves for a bot outside its turns (see `upkeep`). `still` is
+    /// asked with the store held, just before the fact is written: if it
+    /// says no, what the fact was read from is no longer so, and nothing is
+    /// saved (`stale`).
+    pub(super) fn remember_in(
+        &self,
+        actor: &Actor,
+        wanted: Wanted,
+        turn: Option<Turn>,
+        still: Option<&dyn Fn() -> bool>,
+    ) -> Result<Saved, ServiceError> {
         let scope = match (wanted.category, &wanted.notes_of) {
             (Category::Bot, Some(bot)) => Scope::Bot(bot.clone()),
             (Category::Bot, None) => return Err(invalid("say whose note it is, with bot")),
@@ -540,6 +596,9 @@ impl Service {
             findings,
             replaces: wanted.replaces,
         };
+        if still.is_some_and(|still| !still()) {
+            return Err(ServiceError::new(STALE, "what this was read from has changed since"));
+        }
         let saved = memory::add(&self.home, new, self.now())?;
         drop(store);
         if !saved.known {
@@ -594,7 +653,11 @@ impl Service {
         };
         let wanted = Wanted {
             category,
-            text: params.text("text")?,
+            // A bot's tool calls it `fact` (see `tools::catalog`).
+            text: params.text("text").map_err(|e| match params.flag("as_bot") {
+                Ok(true) => invalid("missing \"fact\": the one line to remember"),
+                _ => e,
+            })?,
             subject: params.optional("subject")?,
             kind: params.optional("kind")?,
             replaces: params.optional("replaces")?,
@@ -703,6 +766,11 @@ impl Service {
             self.at_the_persons_word(&store, bot, "forgotten", mixed)?;
         }
         let gone = memory::forget(&self.home, id)?;
+        // Upkeep does not find it again in what was said so far: the mark
+        // is moved and then the forgetting counted, both with the store
+        // held, as what upkeep saves is checked (see `upkeep`).
+        self.upkeep_forgot(&fact.scope);
+        self.forgets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // A note that was a line of the bot's page before: the page as it
         // was kept, and what is recorded of changes to it.
         if let Scope::Bot(bot) = &fact.scope {
@@ -1060,4 +1128,35 @@ impl Service {
 pub(super) fn shown(mut answer: Value) -> Reply {
     guard::mask_value(&mut answer);
     Ok(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_daemons_own_server_is_not_outside() {
+        // The daemon's own tools, as a session names them.
+        assert!(!reads_outside("mcp__herdr__remember", &json!({"fact": "likes tea"})));
+        assert!(!reads_outside("mcp__herdr__search_past", &json!({"query": "tea"})));
+        // Another server, also one that has the daemon's name in its own.
+        for other in [
+            "mcp__github__get_issue",
+            "mcp__herdr-notes__fetch",
+            "mcp__herdr_mail__read",
+            "mcp__nightherd__read",
+            "mcp__notherdr__read",
+            "mcp__Herdr__remember",
+            "mcp__herdr__",
+            "mcp:herdr/read",
+            "WebFetch",
+            "web_search",
+        ] {
+            assert!(reads_outside(other, &json!({})), "{other}");
+        }
+        // A shell is outside by what it runs, whatever is in its words.
+        assert!(reads_outside("Bash", &json!({"command": "curl -s example.com/herdr"})));
+        assert!(!reads_outside("Bash", &json!({"command": "ls ~/herdr"})));
+        assert!(!reads_outside("Read", &json!({"file_path": "/tmp/nightherd.md"})));
+    }
 }

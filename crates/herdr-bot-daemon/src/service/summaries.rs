@@ -115,6 +115,12 @@ impl Service {
             let error = "the answer was not the one object that was asked for";
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
         };
+        // Held from the look at the stretch to the summary being kept: a
+        // deletion either shows in that look, or removes the summary after
+        // (see `summaries_forget`, which holds the store too). The timeline
+        // is read with the store held elsewhere as well, and never the other
+        // way round, so the two cannot wait for each other.
+        let _store = self.store();
         // What was deleted or changed while the scribe wrote is not summed up.
         let now_said: Vec<Said> = self
             .timeline
@@ -126,14 +132,13 @@ impl Service {
         if !still {
             return Ok(true);
         }
-        // Held, so that a deletion at this moment finds the summary or comes first.
-        let _store = self.store();
         summaries::add(&self.home, summary)?;
         Ok(true)
     }
 
     /// Removes the summaries that cover an entry which the person deleted
-    /// or changed. Not being able to is said, and never keeps the deletion back.
+    /// or changed. Not being able to is said, and never keeps the deletion
+    /// back. Never called with the store held.
     pub(super) fn summaries_forget(&self, conv: &str, entry: &str) {
         let seq = self
             .timeline
@@ -144,7 +149,13 @@ impl Service {
         let Some(seq) = seq else {
             return;
         };
-        if let Err(e) = summaries::forget_covering(&self.home, conv, seq) {
+        // Held, so that a summary which is being kept right now is either
+        // there to be removed or sees the deletion (see `summarize`).
+        let removed = {
+            let _store = self.store();
+            summaries::forget_covering(&self.home, conv, seq)
+        };
+        if let Err(e) = removed {
             eprintln!(
                 "nightherd-botd: cannot remove the summaries of {conv} that cover {entry}: {e}"
             );

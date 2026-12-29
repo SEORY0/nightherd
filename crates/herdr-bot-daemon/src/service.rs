@@ -390,6 +390,11 @@ pub struct Service {
     /// Whether the background work is under way, and when it was last begun.
     background: AtomicBool,
     background_looked_ms: AtomicU64,
+    /// How many times a fact was forgotten since the daemon started: what
+    /// memory upkeep looks at to see that nothing was while it read.
+    forgets: AtomicU64,
+    /// Held while `upkeep.json` is read, changed and written.
+    upkeep_marks: Mutex<()>,
 }
 
 impl Service {
@@ -454,6 +459,8 @@ impl Service {
             looked: Mutex::default(),
             background: AtomicBool::new(false),
             background_looked_ms: AtomicU64::new(0),
+            forgets: AtomicU64::new(0),
+            upkeep_marks: Mutex::default(),
         };
         // Deliveries of room messages that a crash kept from being queued.
         {
@@ -722,6 +729,10 @@ impl Service {
             let embedder = params.optional::<crate::search::embed::Config>("embedder")?;
             if let Some(embedder) = &embedder {
                 embedder.validate()?;
+            }
+            // Vectors are made from the daemon's next look on, not a minute later.
+            if embedder.is_some() {
+                self.background_soon();
             }
             settings.embedder = embedder;
         }
@@ -2196,6 +2207,14 @@ impl Service {
         for bot in ready {
             self.deliver_apart(bot);
         }
+    }
+
+    /// Has the background work begin at the daemon's next look instead of
+    /// after the usual wait: the person set a model for the search by
+    /// meaning, or a round made vectors and more are missing. Only a mark,
+    /// so that whoever asks does not wait for the work.
+    pub(crate) fn background_soon(&self) {
+        self.background_looked_ms.store(0, Ordering::Relaxed);
     }
 
     /// The work that waits for a model, on a thread of its own and one at a

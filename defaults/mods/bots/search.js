@@ -1,9 +1,11 @@
 // One search over what is known and what was said: the facts of memory and
 // the earlier conversations, the best match first. The sidebar's field leads
 // here with what was typed there. A fact that is chosen opens in memory, and
-// something said opens its chat at that message. Below the filters it says
-// whether search also goes by meaning, with a model on this machine, and lets
-// the person turn that on or off. `host` is the Bots view, `ui` is what gpui gives.
+// something said opens its chat at that message. At the end of the filters a
+// small switch says whether search also goes by meaning, with a model on this
+// machine, and turns that on or off: it stays in sight above any results. The
+// card below says the same at length, with the models to choose from and what
+// to install. `host` is the Bots view, `ui` is what gpui gives.
 
 import { WIDE, avatar, card, dropdown, flip, label, lit, pill, plate, toggle } from "./look.js";
 import { CATEGORIES, FROM_BEFORE, categoryName, factNote, placeOf } from "./memory.js";
@@ -58,6 +60,18 @@ export function meaningSaid(status) {
 }
 
 /**
+ * The same in a few words, for the switch among the filters: `[state, bad]`.
+ * How far the vectors are is said while they are being made.
+ */
+export function meaningShort(status) {
+  if (!status) return ["", false];
+  const { on, ready, texts = 0, vectors = 0 } = status;
+  if (!on) return ["off", false];
+  if (ready === false) return ["not ready", true];
+  return [texts > 0 && vectors < texts ? `on · ${vectors} of ${texts}` : "on", false];
+}
+
+/**
  * Whether search also goes by meaning, kept for the pages that show it: the search page and a bot's settings.
  * Null from a daemon that cannot say.
  */
@@ -98,6 +112,27 @@ export class Meaning {
 
   again(cx) {
     this.host.act(cx, "meaning:look", () => this.load(true));
+  }
+
+  /**
+   * The small switch for a row of filters: "By meaning" with its state, lit when it is on and in the color of
+   * what is wrong when its model does not answer. A press turns it on with the model that is here, or off; with
+   * nothing to turn it on with it says so, and the card says what to install.
+   */
+  chip(ui, t, where) {
+    const { div } = ui, { host, status } = this;
+    if (!status) return null;
+    const { on, suggested } = status, busy = host.doing.has("meaning"), can = on || Boolean(suggested);
+    const [state, bad] = meaningShort(status), [said] = meaningSaid(status), id = `bots-meaning-${where}-chip`;
+    const tip = can ? `Search by meaning. ${said}` : `Search by meaning is off, and no model for it was found on this machine: see "How it searches" below.`;
+    const press = (_e, cx) => {
+      if (busy) return;
+      if (can) return this.set(cx, on ? null : suggested.model);
+      host.notice = { text: status.needs ?? "No model for search by meaning was found on this machine.", bad: false };
+      cx.notify();
+    };
+    const dot = div().size(7).flex_none().rounded(4).bg(bad ? t.blocked : on ? t.accent : t.dim);
+    return pill(ui, t, id, { mark: dot, label: `By meaning: ${busy ? "…" : state}`, tip, on: Boolean(on), onClick: press });
   }
 
   /**
@@ -275,7 +310,9 @@ export class SearchPage {
       .child(menu("bots-find-bot", bot ? this.name(bot) : "Any bot", "Only what one bot saved, said or was told", bots))
       .child(menu("bots-find-when", SPANS.find(([key]) => key === span)?.[1] ?? "Any time", "When it was said or saved", spans, 220))
       .when(span === "between", (el) => el.child(day(this.since)).child(this.ui.div().text_size(12).text_color(t.dim).child("to")).child(day(this.until)))
-      .child(pill(this.ui, t, "bots-find-literal", { label: "Word for word", tip: "Only what has these words exactly as typed", on: literal, onClick: (_e, cx) => this.narrow({ literal: !literal }, cx) }));
+      .child(pill(this.ui, t, "bots-find-literal", { label: "Word for word", tip: "Only what has these words exactly as typed", on: literal, onClick: (_e, cx) => this.narrow({ literal: !literal }, cx) }))
+      // Not a filter, but how it searches: at the end of the row, in sight above the results.
+      .children([this.meaning.chip(this.ui, t, "search")].filter(Boolean));
   }
 
   view(t) {

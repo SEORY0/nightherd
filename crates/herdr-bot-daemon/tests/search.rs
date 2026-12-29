@@ -42,6 +42,17 @@ fn turn(rig: &Rig, bot: &str, terminal: &str, said: &str, answer: &str) -> Strin
     format!("m-{}", sent["message"]["message_id"].as_str().unwrap())
 }
 
+/// The start of a turn: the person says something, and the bot has it
+/// before it and has not answered yet. A bot's search of earlier
+/// conversations leaves out the turn it is at, or its last one where the
+/// daemon cannot tell that it is over.
+fn asks(rig: &Rig, bot: &str, terminal: &str, said: &str) -> String {
+    rig.advance(5_000);
+    let sent = rig.ok("message.send", json!({"bot": bot, "text": said}));
+    rig.deliver(bot, terminal);
+    format!("m-{}", sent["message"]["message_id"].as_str().unwrap())
+}
+
 fn results(found: &Value) -> Vec<Value> {
     found["results"].as_array().unwrap().clone()
 }
@@ -480,6 +491,9 @@ fn a_bot_finds_what_is_shared_its_own_notes_and_its_own_conversations() {
         ["서버실 열쇠는 관리실에 맡겨 둔다."]
     );
     // `search_past` looks in its own chat and the rooms it is in.
+    // The room's message was a turn of its own before the one that asks.
+    rig.deliver("a", &a);
+    asks(&rig, "a", &a, "전에 한 얘기를 찾아봐 줘");
     let past = sorted(tool(&rig, "a", "search_past", json!({"query": "서버"})).unwrap());
     assert_eq!(
         past,
@@ -812,6 +826,7 @@ fn results_and_relevant_memory_show_no_secrets() {
             && shown.contains("배포 서버에 넣어 줘"),
         "{shown}"
     );
+    asks(&rig, "a", &a, "전에 한 얘기를 찾아봐 줘");
     let said = tool_says(&rig, "a", "search_past", json!({"query": "배포 토큰"}));
     assert!(
         !said.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789")
@@ -1529,4 +1544,242 @@ fn the_window_is_told_whether_search_goes_by_meaning_and_what_it_needs() {
         rig.ask("embedder.status", json!({"url": quiet, "caller": a})),
         Err("not_allowed".into())
     );
+}
+
+#[test]
+fn a_bot_does_not_find_the_turn_it_is_at_in_its_past() {
+    let rig = Rig::new();
+    let a = rig.bot("a", json!({}));
+    let earlier = turn(
+        &rig,
+        "a",
+        &a,
+        "주문 ORD-88231 배송이 늦어져.",
+        "ORD-88231 은 이틀 늦습니다.",
+    );
+    // A new turn: the person asks, and the bot has not answered yet.
+    let asking = asks(&rig, "a", &a, "ORD-88231 에 대해 전에 뭐라고 했지?");
+    let entries = |found: &Value| -> Vec<String> {
+        let entry = |result: &Value| result["entry"].as_str().unwrap().to_owned();
+        results(found).iter().map(entry).collect()
+    };
+    let past = tool(&rig, "a", "search_past", json!({"query": "ORD-88231"})).unwrap();
+    let found = entries(&past);
+    assert!(
+        found.contains(&earlier) && !found.contains(&asking),
+        "{past:#}"
+    );
+    assert_eq!(found.len(), 2, "{past:#}");
+    // The person finds it, and so does a search that is not of the past.
+    let all = search(&rig, json!({"query": "ORD-88231", "scope": "chats"}));
+    assert!(entries(&all).contains(&asking), "{all:#}");
+    let own = rig.ok(
+        "search",
+        json!({"query": "ORD-88231", "scope": "chats", "bot": "a", "as_bot": true}),
+    );
+    assert!(entries(&own).contains(&asking), "{own:#}");
+    // Nor what the bot itself said in this turn so far.
+    rig.ok(
+        "bot.reply",
+        json!({"bot": "a", "text": "ORD-88231 을 찾아보겠습니다."}),
+    );
+    let past = tool(&rig, "a", "search_past", json!({"query": "ORD-88231"})).unwrap();
+    assert_eq!(entries(&past), found, "{past:#}");
+    // In the next turn that one is the past.
+    asks(&rig, "a", &a, "고마워.");
+    let past = tool(&rig, "a", "search_past", json!({"query": "ORD-88231"})).unwrap();
+    assert!(
+        entries(&past).contains(&asking) && entries(&past).len() == 4,
+        "{past:#}"
+    );
+}
+
+#[test]
+fn remember_takes_a_fact_under_the_names_models_give_it() {
+    let rig = Rig::new();
+    rig.bot("a", json!({}));
+    let saved = tool(
+        &rig,
+        "a",
+        "remember",
+        json!({"content": "Likes green tea."}),
+    )
+    .unwrap();
+    assert_eq!(saved["fact"]["text"], "Likes green tea.");
+    let saved = tool(&rig, "a", "remember", json!({"text": "Works from Busan."})).unwrap();
+    assert_eq!(saved["fact"]["text"], "Works from Busan.");
+    // With none of them, the error names what the tool calls it.
+    let request = catalog::request("remember", &json!({"category": "profile"}), "a").unwrap();
+    let response = rig.service().handle(&request);
+    let error = response.error.unwrap_or_default();
+    assert!(
+        !response.ok && error.contains("\"fact\"") && !error.contains("\"text\""),
+        "{error}"
+    );
+    // The person's own command still says what it calls it.
+    let request = herdr_bot_daemon::Request::new("know.save").with("category", "profile");
+    let error = rig.service().handle(&request).error.unwrap_or_default();
+    assert!(error.contains("\"text\""), "{error}");
+}
+
+#[test]
+fn a_summary_of_what_was_deleted_meanwhile_is_not_kept() {
+    let (rig, scribe) = Rig::with_scribe();
+    let a = rig.bot("a", json!({"reflect_every": 0}));
+    let mut asked = Vec::new();
+    for n in 1..=20 {
+        let said = format!("질문 {n}: 배포 일정");
+        asked.push(turn(&rig, "a", &a, &said, &format!("답 {n}")));
+    }
+    let kept = |rig: &Rig| {
+        rig.ok("summary.list", json!({"conv": "bot:a"}))["summaries"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    // The person deletes a message of the stretch while the scribe writes.
+    let (service, entry) = (rig.service().clone(), asked[2].clone());
+    scribe.during(move || {
+        let deleted = herdr_bot_daemon::Request::new("message.delete")
+            .with("conv", "bot:a")
+            .with("entry", entry);
+        assert!(service.handle(&deleted).ok);
+    });
+    scribe.answer(r#"{"summary": "Twenty questions, the third among them.", "open_threads": []}"#);
+    rig.service().summaries_tend();
+    assert_eq!(kept(&rig), 0);
+    // The next look sums up what is left, and that is kept.
+    scribe.answer(r#"{"summary": "Questions about the release plan.", "open_threads": []}"#);
+    assert_eq!((rig.service().summaries_tend(), kept(&rig)), (1, 1));
+    let (_, input) = scribe.asked().pop().unwrap();
+    assert!(
+        !input.contains("질문 3:") && input.contains("질문 4:"),
+        "{input}"
+    );
+}
+
+#[test]
+fn upkeep_drops_a_look_that_a_forgetting_or_a_deletion_overtook() {
+    let (rig, scribe) = Rig::with_scribe();
+    let a = rig.bot("a", json!({"reflect_every": 2, "memory_updates": "auto"}));
+    let b = rig.bot("b", json!({"reflect_every": 1, "memory_updates": "auto"}));
+    let known = |rig: &Rig| -> Vec<String> {
+        let facts = rig.ok("know.list", json!({"scope": "all", "bot": "a"}))["facts"].clone();
+        let text = |fact: &Value| fact["text"].as_str().unwrap().to_owned();
+        facts.as_array().unwrap().iter().map(text).collect()
+    };
+    let saved = rig.ok(
+        "know.save",
+        json!({"category": "profile", "text": "겨울마다 삿포로에 간다."}),
+    );
+    let id = saved["fact"]["id"].as_str().unwrap().to_owned();
+    turn(&rig, "a", &a, "나는 겨울마다 삿포로에 가.", "알겠습니다.");
+    turn(&rig, "a", &a, "출시는 3월로 미뤘어.", "네.");
+    turn(&rig, "b", &b, "삿포로 항공권을 알아봐 줘.", "네.");
+
+    // The person forgets a fact while the scribe reads a's chat: nothing of
+    // that look is saved, also not what has nothing to do with the fact.
+    let service = rig.service().clone();
+    let forget = herdr_bot_daemon::Request::new("know.forget").with("id", id.clone());
+    scribe.during(move || assert!(service.handle(&forget).ok));
+    scribe.answer(
+        r#"{"facts":[{"category":"project","text":"출시는 3월로 미뤄졌다."},{"category":"profile","text":"겨울마다 삿포로에 간다."}]}"#,
+    );
+    let asked = scribe.asked().len();
+    assert_eq!(rig.service().memory_upkeep(), 0);
+    assert_eq!(known(&rig), Vec::<String>::new());
+    // Both chats count as looked at up to there, so that nothing brings the
+    // fact back from them: the scribe is not asked about either again.
+    assert_eq!(
+        (rig.service().memory_upkeep(), scribe.asked().len()),
+        (0, asked + 1)
+    );
+    // What is kept for that has how far, and no word of the fact.
+    let marks = rig.read(".state/upkeep.json");
+    let looked: Value = serde_json::from_str(&marks).unwrap();
+    assert!(
+        looked["a"]["seq"].as_u64() > Some(0) && looked["b"]["seq"].as_u64() > Some(0),
+        "{marks}"
+    );
+    assert!(!marks.contains("삿포로") && !marks.contains(&id), "{marks}");
+    // What is said from then on is looked at as before.
+    turn(&rig, "a", &a, "나는 채식을 해.", "알겠습니다.");
+    let deleted = turn(&rig, "a", &a, "우리 팀은 금요일에 쉰다.", "네.");
+    // A message that is deleted while the scribe reads: that look is
+    // dropped too, and the next one is of what is left.
+    let service = rig.service().clone();
+    let delete = herdr_bot_daemon::Request::new("message.delete")
+        .with("conv", "bot:a")
+        .with("entry", deleted);
+    scribe.during(move || assert!(service.handle(&delete).ok));
+    scribe.answer(
+        r#"{"facts":[{"category":"profile","text":"채식을 한다."},{"category":"world","text":"팀은 금요일에 쉰다."}]}"#,
+    );
+    assert_eq!(rig.service().memory_upkeep(), 0);
+    assert_eq!(known(&rig), Vec::<String>::new());
+    turn(&rig, "a", &a, "회의는 화요일이야.", "네.");
+    scribe.answer(r#"{"facts":[{"category":"profile","text":"채식을 한다."}]}"#);
+    assert_eq!(rig.service().memory_upkeep(), 1);
+    let (_, input) = scribe.asked().pop().unwrap();
+    assert!(
+        input.contains("채식") && !input.contains("금요일") && !input.contains("삿포로"),
+        "{input}"
+    );
+    assert_eq!(known(&rig), ["채식을 한다."]);
+    // An edit while it reads does the same.
+    let edited = turn(&rig, "a", &a, "점심은 12시에 먹어.", "네.");
+    turn(&rig, "a", &a, "저녁은 7시야.", "네.");
+    let service = rig.service().clone();
+    let edit = herdr_bot_daemon::Request::new("message.edit")
+        .with("conv", "bot:a")
+        .with("entry", edited)
+        .with("text", "점심은 1시에 먹어.");
+    scribe.during(move || assert!(service.handle(&edit).ok));
+    scribe.answer(r#"{"facts":[{"category":"profile","text":"점심은 12시에 먹는다."}]}"#);
+    assert_eq!(rig.service().memory_upkeep(), 0);
+    assert_eq!(known(&rig), ["채식을 한다."]);
+}
+
+#[test]
+fn vectors_are_made_at_once_when_the_embedder_is_set_and_until_none_is_missing() {
+    let topics = Topics::new();
+    let mut rig = Rig::new();
+    rig.embedder = Some(topics.clone());
+    rig.restart();
+    // More than one round of the background work makes.
+    let many = 140;
+    for n in 0..many {
+        let text = format!("강아지 {n}번은 동물병원에 다녀왔다.");
+        rig.ok("know.save", json!({"category": "world", "text": text}));
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flusher = {
+        let (service, stop) = (rig.service().clone(), stop.clone());
+        thread::spawn(move || service.run_flusher(&stop))
+    };
+    let made = || topics.asked.load(Ordering::Relaxed);
+    // The clock of the tests stands still: no round is begun by time
+    // passing, only because more was missing after the one before.
+    until(&rig, "all vectors made", || made() == many);
+    // What is saved now waits, as time does not pass...
+    rig.ok(
+        "know.save",
+        json!({"category": "world", "text": "수의사는 월요일에 쉰다."}),
+    );
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(made(), many);
+    // ...until the person sets the model: then it is made at the next look.
+    let embedder = json!({"kind": "ollama", "model": "bge-m3", "url": "http://127.0.0.1:11434"});
+    rig.ok("settings.update", json!({ "embedder": embedder }));
+    until(&rig, "the new vector made", || made() == many + 1);
+    // Turning it off begins nothing.
+    rig.ok(
+        "know.save",
+        json!({"category": "world", "text": "동물병원은 역 앞에 있다."}),
+    );
+    rig.ok("settings.update", json!({ "embedder": null }));
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(made(), many + 1);
+    stop.store(true, Ordering::Relaxed);
+    flusher.join().unwrap();
 }

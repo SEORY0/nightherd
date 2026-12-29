@@ -2990,10 +2990,13 @@ nightherd-botd settings set summaries off
 | Tool | Arguments | What it does |
 | --- | --- | --- |
 | `recall` | `query`, `category`, `subject`, `id`, `history` | with a `query`, a search in memory (shared facts and its own notes); without, the list as before |
-| `search_past` | `query`, `conv`, `since`, `until`, `literal` | a search in its own chat and the rooms it is in |
+| `search_past` | `query`, `conv`, `since`, `until`, `literal` | a search in its own chat and the rooms it is in, without what was said in the turn it is at (`search` with `past`) |
 
 Both only look, so no harness asks before them. What `search_past` returns is headed as a record and not as
-instructions.
+instructions. It leaves out the messages that began the present turn or were taken into it, and what the bot said
+in it so far: the bot has those before it, and they are not the past. Where the daemon cannot tell that a turn in
+a terminal is over, that is the bot's last turn. `remember` takes its fact as `fact`, and also as `content` or
+`text`, which some models send; without any, the error names `fact`.
 
 **"Possibly relevant memory"**: when the message that begins a bot's turn fits a fact well (an id of the fact, or
 enough of the words that say what it is about; one common word is not enough), up to three such facts are put before
@@ -3032,16 +3035,31 @@ known already, and answers with at most five facts.
   nothing with a secret or a contact detail, what reads like an instruction waits for the person, and with
   `memory_updates: review` all of it does. It corrects and forgets nothing.
 - `reflect_every: 0` or `memory_updates: off` turns it off for a bot.
+- What changes while the scribe reads is not saved. Each fact is written with the store held, after a look that
+  nothing was forgotten since the look began (a count of forgettings) and that every message the scribe was shown is
+  still there with the same text; otherwise the facts of that look are dropped, and the chat is looked at again from
+  what is left.
+- Forgetting a fact moves the mark in `upkeep.json` past what was said so far: in the bot's chat for one of its
+  notes, in every bot's chat for a shared fact. So a later look does not bring the fact back from what was said
+  before. Only how far is kept, never a word of the fact; what else was said in those turns is not looked at either.
+
+A summary is kept the same way: the look that its stretch is unchanged and the writing of it are done with the
+store held, and removing the summaries that cover a deleted message holds it too, so a deletion at that moment
+either shows in the look or removes the summary after. The timeline is only ever read with the store held, never
+the store taken while the timeline is, so the two cannot wait for each other.
 
 The embedding, the summaries and the upkeep run on one background thread of the daemon, one look at a time, and hold
-nothing while a model is asked.
+nothing while a model is asked. A round begins once a minute. `settings.update` with an embedder only marks the
+next round as due, so vectors are made from the daemon's next look on and the request does not wait; and a round
+that made vectors while more are missing marks the next one the same way, until none is missing. A model that does
+not answer is tried again after the minute.
 
 ### Rules for a turn that is not only the person's
 
 Two additions to "Who may write what" of the first part:
 
 - **A turn that read from outside.** If the daemon saw the bot use a tool that reads from outside in the turn
-  (`WebFetch`, `WebSearch`, an MCP server that is not the daemon's, a shell command with `curl`, `wget` or a URL), a
+  (`WebFetch`, `WebSearch`, an MCP server that is not the daemon's own, which is `mcp__herdr__…` and no other name with `herdr` in it, a shell command with `curl`, `wget` or a URL), a
   rule saved in that turn waits for the person (finding `read_outside_in_this_turn`), also when they began the turn.
   The daemon sees the tools of sessions (Phase 16); what a bot in a terminal does there it does not see.
 - **A mixed turn.** A turn that took in more messages after the one that began it is the person's own, for rules,
@@ -3117,6 +3135,9 @@ One search over memory and earlier conversations (`search ... --limit 40 -- <que
   search"). Something said opens its chat or room at that message (`reveal`, which reads further back until it is
   there), and the message stands out until another chat is chosen.
 - Over the results it says whether they were found "by words" or "by words and by meaning".
+- At the end of the filters a small switch, "By meaning: on / off / on · 5 of 12 / not ready", says whether search
+  goes by meaning and turns it on or off with one press, in sight above the results however many there are. With no
+  model to turn it on with, a press says what to install, and the card below has the rest.
 
 ### Search by meaning
 

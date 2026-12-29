@@ -51,11 +51,18 @@ pub struct Scripted {
     pub answers: Mutex<VecDeque<String>>,
     /// The instructions and the input of each question.
     pub asked: Mutex<Vec<(String, String)>>,
+    /// What happens once while it writes its next answer, if a test says so.
+    pub during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Scripted {
     pub fn answer(&self, text: impl Into<String>) {
         self.answers.lock().unwrap().push_back(text.into());
+    }
+
+    /// Has `happen` take place while the next answer is written.
+    pub fn during(&self, happen: impl FnOnce() + Send + 'static) {
+        *self.during.lock().unwrap() = Some(Box::new(happen));
     }
 
     pub fn asked(&self) -> Vec<(String, String)> {
@@ -66,6 +73,10 @@ impl Scripted {
 impl Scribe for Scripted {
     fn write(&self, instructions: &str, input: &str) -> std::io::Result<String> {
         self.asked.lock().unwrap().push((instructions.to_owned(), input.to_owned()));
+        let during = self.during.lock().unwrap().take();
+        if let Some(during) = during {
+            during();
+        }
         let answer = self.answers.lock().unwrap().pop_front();
         answer.ok_or_else(|| std::io::Error::other("nothing to answer"))
     }
