@@ -133,18 +133,20 @@ impl<R> Tracker<R> {
         let text = text.map(str::to_owned).or(so_far).unwrap_or_default();
         if !text.is_empty() {
             let part = part.into();
-            self.emit(HarnessEvent::TextDone { part, text });
+            let partial = false;
+            self.emit(HarnessEvent::TextDone { part, text, partial });
         }
     }
 
     /// Ends the parts that were written to; for protocols that don't say when.
     pub fn all_text_done(&self) {
-        self.flush_text(&mut self.state());
+        self.flush_text(&mut self.state(), false);
     }
 
-    fn flush_text(&self, state: &mut State<R>) {
+    /// `partial`: they were not written to their end.
+    fn flush_text(&self, state: &mut State<R>, partial: bool) {
         for (part, text) in state.parts.drain(..) {
-            self.emit(HarnessEvent::TextDone { part, text });
+            self.emit(HarnessEvent::TextDone { part, text, partial });
         }
     }
 
@@ -235,7 +237,8 @@ impl<R> Tracker<R> {
         let Some(turn) = state.turn.take() else {
             return;
         };
-        self.flush_text(state);
+        // A turn that ends well has said what it had to say.
+        self.flush_text(state, !matches!(outcome, Outcome::Completed));
         for call in std::mem::take(&mut state.tools) {
             self.emit(HarnessEvent::ToolDone {
                 call,

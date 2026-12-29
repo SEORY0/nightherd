@@ -62,11 +62,16 @@ fn answer(line: &str, ask: impl Fn(&Request) -> Result<Value>, bot: &str, coding
             let Some(request) = catalog::request(name, &params["arguments"], bot) else {
                 return Some(error(id, -32602, format!("unknown tool {name:?}")));
             };
+            let began = Instant::now();
             let (text, failed) = match ask(&request) {
                 Ok(body) => (catalog::said(name, &body, bot), false),
                 // For the model to read, not a protocol error.
                 Err(Failure::Usage(e) | Failure::Failed(_, e)) => (e, true),
             };
+            // For the chat of a bot in a terminal. The tool is run either way.
+            if let Some(note) = tools::note(name, &params["arguments"], bot, !failed, &text, began) {
+                let _ = ask(&note);
+            }
             json!({ "content": [{ "type": "text", "text": text }], "isError": failed })
         }
         Some(method) => return Some(error(id, -32601, format!("unknown method {method:?}"))),

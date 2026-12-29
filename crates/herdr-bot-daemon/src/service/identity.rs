@@ -32,7 +32,7 @@ use crate::time;
 /// What a bot may ask at the endpoint of its session, and the parameter that
 /// says who acts there: it is always the bot. Everything else is the person's,
 /// or the daemon's own.
-const BOT_OPS: [(&str, Option<&str>); 36] = [
+const BOT_OPS: [(&str, Option<&str>); 37] = [
     ("ping", None),
     ("whoami", None),
     // What it answered.
@@ -42,6 +42,9 @@ const BOT_OPS: [(&str, Option<&str>); 36] = [
     ("task.list", Some("bot")),
     ("task.show", None),
     ("task.stop", None),
+    // That it used one of them, for the person's chat. Never the chat itself:
+    // timelines and events are the person's, and not taken here.
+    ("tool.note", Some("bot")),
     // `stop_all`: its own work, and nobody else's.
     ("bot.stop", Some("bot")),
     ("bot.list", None),
@@ -80,7 +83,7 @@ const BOT_OPS: [(&str, Option<&str>); 36] = [
 
 /// Operations in which a parameter says who acts. A bot or a subagent acts
 /// only as itself; the person may act for any of them, as they always could.
-const ACTS_AS: [(&str, &str); 8] = [
+const ACTS_AS: [(&str, &str); 9] = [
     ("dm", "from"),
     ("room.send", "from"),
     ("bot.reply", "bot"),
@@ -89,6 +92,7 @@ const ACTS_AS: [(&str, &str); 8] = [
     ("memory.propose", "bot"),
     ("skill.propose", "bot"),
     ("task.report", "id"),
+    ("tool.note", "bot"),
 ];
 
 /// The record of what was refused is begun anew beyond this size.

@@ -115,6 +115,8 @@ impl Service {
     /// that work afterwards.
     pub(super) fn mark_stop(&self, bot: &str) -> Result<Marked, ServiceError> {
         registry::load(&self.home, bot)?;
+        // From here on it is being stopped, and not yet stopped.
+        self.tell(bot, "stopping", json!({}));
         let now = self.now();
         let active = self.active_turns();
         let mut store = self.store();
@@ -295,7 +297,7 @@ impl Service {
                 }
             }
         }
-        json!({
+        let report = json!({
             "bot": bot,
             "stopped": remaining.is_empty(),
             "turns": turns,
@@ -303,7 +305,10 @@ impl Service {
             "runs": marked.runs,
             "messages": marked.messages,
             "remaining": remaining,
-        })
+        });
+        // Only now: everything is confirmed, or it is said what is not.
+        self.tell(bot, "stopped", json!({ "report": report }));
+        report
     }
 
     /// Stops what the bot is at and returns once it has stopped. With `only`,
@@ -339,7 +344,7 @@ impl Service {
         }
         match structured {
             true => self.interrupt_session(bot),
-            false => self.stop_terminal(&config),
+            false => self.stop_terminal(&config, false),
         }
     }
 

@@ -17,6 +17,7 @@ use herdr_bot_daemon::{BotHome, Request, Response, Service, VERSION, autostart, 
 
 mod approvals;
 mod background;
+mod chat;
 mod choices;
 mod knowledge;
 mod harness;
@@ -397,7 +398,8 @@ fn run(mut args: Vec<String>) -> Result<()> {
         out(&HELP.replace(
             "%MORE%",
             &format!(
-                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                chat::HELP,
                 choices::HELP,
                 approvals::HELP,
                 knowledge::HELP,
@@ -471,6 +473,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
         ("bot", "start") => bot_start(context, args),
         ("bot", "stop") => bot_stop(context, args),
         ("bot", "interrupt") => bot_interrupt(context, args),
+        ("bot", "continue") => chat::bot_continue(context, args),
         ("bot", "delete") => bot_delete(context, args),
         ("send", _) => send(context, args),
         ("dm", _) => dm(context, args),
@@ -479,6 +482,8 @@ fn run(mut args: Vec<String>) -> Result<()> {
         ("queue", "list") => queue_list(context, args),
         ("queue", "flush") => queue_flush(context, args),
         ("history", _) => history(context, args),
+        ("events", _) => chat::events(context, args),
+        ("timeline", _) => chat::timeline(context, args),
         ("reply", _) => reply(context, args),
         ("hook", _) => hook(context, args),
         ("room", "create") => room_write(context, args, "room.create"),

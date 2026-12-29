@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::chat::Ending;
 use super::choices::checked_questions;
 use super::{Flushed, Flushing, Outcome, Params, Reply, Service, ServiceError, Slots, to_json};
 use crate::config::{BotConfig, Driver};
@@ -53,6 +54,10 @@ use crate::store::{
     validate_message_id,
 };
 use crate::time;
+use crate::timeline::{Kind as EntryKind, MAX_APPROVAL_BYTES, NewEntry, Shows, bot_conv, clip_value};
+
+/// Text that a harness writes is passed on as events about this often.
+const DELTA_EVERY: Duration = Duration::from_millis(80);
 
 /// What a session's processes have in their environment: `session:<bot>:<key>`.
 /// A command run from there says so, the way one in a terminal says which
@@ -110,6 +115,9 @@ struct LiveState {
     turn: Option<Running>,
     /// The daemon ends it, so its end is no failure.
     closing: bool,
+    /// The person's message that was given to it while it worked, and whether
+    /// its turn was stopped for that message since.
+    redirect: Option<(String, bool)>,
 }
 
 struct Running {
@@ -120,6 +128,37 @@ struct Running {
     mixed: bool,
     /// What the bot gave as its answer with the tool `reply`.
     reply: Option<String>,
+    /// Text that is being written, by its parts.
+    writing: Vec<Writing>,
+    /// The entries of the texts it wrote in the timeline, by their parts.
+    shown: Vec<(String, String)>,
+    /// The tools it uses now: the entry of each, and when it began.
+    tools: HashMap<String, (String, u64)>,
+}
+
+impl Running {
+    fn new(id: String) -> Self {
+        Self {
+            id,
+            parts: Vec::new(),
+            mixed: false,
+            reply: None,
+            writing: Vec::new(),
+            shown: Vec::new(),
+            tools: HashMap::new(),
+        }
+    }
+}
+
+/// A part of a text while it is written.
+struct Writing {
+    part: String,
+    /// All of it so far.
+    text: String,
+    /// What nobody was told of yet.
+    pending: String,
+    /// When it was last passed on.
+    told: Option<Instant>,
 }
 
 /// A harness waits for the person's word on a tool.
@@ -312,13 +351,19 @@ impl Service {
                 turn: self.began_by(&bot, &turn, false),
                 by_routine: false,
                 screen: false,
+                // The end of the turn says it.
+                shows: Shows::Nothing,
+                via: Some("session"),
             };
             let mut store = self.store();
             match store.reply(&bot, new, self.now()) {
-                Ok(_) => {
+                Ok((_, fresh)) => {
                     self.bring_answers(&mut store);
                     drop(store);
                     self.write_saved(&config.id, &saved);
+                    if fresh {
+                        self.turn_over(&bot, &turn, Ending::Disconnected, Some(text));
+                    }
                 }
                 Err(e) => eprintln!("nightherd-botd: cannot note the end of a turn of {bot}: {e}"),
             }
@@ -509,6 +554,7 @@ impl Service {
             recall: !resumed,
             turn: None,
             closing: false,
+            redirect: None,
         };
         Ok(Arc::new(Live {
             harness: config.harness.clone(),
@@ -543,11 +589,7 @@ impl Service {
             live.state.lock().unwrap().turn = None;
             self.save(bot, &live);
         }
-        self.sessions
-            .approvals
-            .lock()
-            .unwrap()
-            .retain(|approval| approval.bot != bot);
+        self.approvals_expire(bot);
         true
     }
 
@@ -650,11 +692,7 @@ impl Service {
             // which goes on with the conversation.
             self.close_session(bot, true);
         }
-        self.sessions
-            .approvals
-            .lock()
-            .unwrap()
-            .retain(|approval| approval.bot != bot);
+        self.approvals_expire(bot);
         Ok(stopped)
     }
 
@@ -833,6 +871,11 @@ impl Service {
             })?;
         }
         let (text, told) = self.session_text(&live, config, &message);
+        if at_work && message.kind == Kind::Message {
+            // It goes into work under way: the events say whether the harness
+            // took it in, or its turn was stopped for it.
+            live.state.lock().unwrap().redirect = Some((message.message_id.clone(), false));
+        }
         let give = |live: &Live, text: &str| match message.kind {
             // The person's message never waits: the work under way stops for it.
             Kind::Message => live.session.steer(&message.message_id, text),
@@ -857,6 +900,7 @@ impl Service {
                         m.session = true;
                     })?;
                     let (text, again) = self.session_text(&reopened, config, &message);
+                    reopened.state.lock().unwrap().redirect = Some((message.message_id.clone(), true));
                     sent = reopened.session.send(&message.message_id, &format!("{}\n\n{text}", harness::REDIRECTED));
                     (live, told) = (reopened, again);
                 }
@@ -890,6 +934,7 @@ impl Service {
                 };
             }
             Err(HarnessError::Busy) => {
+                live.state.lock().unwrap().redirect = None;
                 let at = self.now() + self.options.retry.defer_ms;
                 self.record(&message, Event::Deferred, |m| {
                     m.state = State::Queued;
@@ -900,6 +945,7 @@ impl Service {
                 flushed.outcome = Outcome::NotReady;
             }
             Err(e) => {
+                live.state.lock().unwrap().redirect = None;
                 let error = e.to_string();
                 self.fail(&message, &error, 0)?;
                 flushed.outcome = Outcome::Failed;
@@ -983,6 +1029,31 @@ impl Service {
             .collect();
         for (bot, live) in live {
             self.take_in(&bot, &live);
+            self.pass_on(&bot, &live, false);
+        }
+    }
+
+    /// Tells whoever follows the bot's chat of the text that was written
+    /// since they were last told: about every 80 ms, or all of it with `all`.
+    fn pass_on(&self, bot: &str, live: &Live, all: bool) {
+        let ready: Vec<(String, String, String)> = {
+            let mut state = live.state.lock().unwrap();
+            let Some(turn) = state.turn.as_mut() else {
+                return;
+            };
+            let id = turn.id.clone();
+            let due = |writing: &&mut Writing| {
+                let waited = writing.told.is_none_or(|at| at.elapsed() >= DELTA_EVERY);
+                !writing.pending.is_empty() && (all || waited)
+            };
+            let ready = turn.writing.iter_mut().filter(due).map(|writing| {
+                writing.told = Some(Instant::now());
+                (id.clone(), writing.part.clone(), std::mem::take(&mut writing.pending))
+            });
+            ready.collect()
+        };
+        for (turn, part, text) in ready {
+            self.tell(bot, "delta", json!({ "turn": turn, "part": part, "text": text }));
         }
     }
 
@@ -1006,38 +1077,130 @@ impl Service {
         live.state.lock().unwrap().last_active_ms = now;
         match event {
             HarnessEvent::Accepted { message_id } => {
-                if let Some(turn) = live
-                    .state
-                    .lock()
-                    .unwrap()
-                    .turn
-                    .as_mut()
-                    .filter(|turn| turn.id != message_id)
-                {
-                    turn.mixed = true;
-                }
+                let steered = {
+                    let mut state = live.state.lock().unwrap();
+                    let into = state.turn.as_mut().filter(|turn| turn.id != message_id);
+                    let mixed = into.map(|turn| turn.mixed = true).is_some();
+                    // Taken into the turn that was under way, which goes on.
+                    let asked = state.redirect.as_ref().is_some_and(|(id, stopped)| *id == message_id && !stopped);
+                    if mixed && asked {
+                        state.redirect = None;
+                    }
+                    mixed && asked
+                };
                 self.accepted(bot, &message_id)?;
+                if steered {
+                    self.steered(bot, &message_id, "steered");
+                }
                 self.save(bot, live);
             }
             HarnessEvent::TurnStarted { turn } => {
-                live.state.lock().unwrap().turn = Some(Running {
-                    id: turn.clone(),
-                    parts: Vec::new(),
-                    mixed: false,
-                    reply: None,
-                });
+                let redirected = {
+                    let mut state = live.state.lock().unwrap();
+                    state.turn = Some(Running::new(turn.clone()));
+                    let own = state.redirect.as_ref().is_some_and(|(id, _)| *id == turn);
+                    let asked = if own { state.redirect.take() } else { None };
+                    asked.is_some_and(|(_, stopped)| stopped)
+                };
                 // It works on it, so it has it, whether or not it says so.
                 self.accepted(bot, &turn)?;
+                self.turn_starts(bot, &turn);
+                if redirected {
+                    self.steered(bot, &turn, "redirected");
+                }
                 self.save(bot, live);
             }
-            HarnessEvent::TextDone { part, text } => {
-                let mut state = live.state.lock().unwrap();
-                if let Some(turn) = state.turn.as_mut() {
-                    match turn.parts.iter_mut().find(|(id, _)| *id == part) {
-                        Some((_, known)) => *known = text,
-                        None => turn.parts.push((part, text)),
+            HarnessEvent::TextDelta { part, text } => {
+                {
+                    let mut state = live.state.lock().unwrap();
+                    let Some(turn) = state.turn.as_mut() else {
+                        return Ok(());
+                    };
+                    match turn.writing.iter_mut().find(|writing| writing.part == part) {
+                        Some(writing) => {
+                            writing.text.push_str(&text);
+                            writing.pending.push_str(&text);
+                        }
+                        None => turn.writing.push(Writing { part, text: text.clone(), pending: text, told: None }),
                     }
                 }
+                // The first of a part at once, the rest when it is time.
+                self.pass_on(bot, live, false);
+            }
+            HarnessEvent::TextDone { part, text, partial } => {
+                let (turn, known) = {
+                    let mut state = live.state.lock().unwrap();
+                    let Some(turn) = state.turn.as_mut() else {
+                        return Ok(());
+                    };
+                    match turn.parts.iter_mut().find(|(id, _)| *id == part) {
+                        Some((_, known)) => *known = text.clone(),
+                        None => turn.parts.push((part.clone(), text.clone())),
+                    }
+                    // The whole of it is an entry from here on.
+                    turn.writing.retain(|writing| writing.part != part);
+                    let known = turn.shown.iter().find(|(id, _)| *id == part);
+                    (turn.id.clone(), known.map(|(_, entry)| entry.clone()))
+                };
+                let text = replies::clipped(&text);
+                if let Some(entry) = known {
+                    // The harness said it once more, whole.
+                    let mut patch = json!({ "text": text });
+                    if partial {
+                        patch["partial"] = json!(true);
+                    }
+                    self.chat_update(bot, &entry, patch);
+                } else if !text.trim().is_empty() {
+                    let mut body = json!({ "text": text, "part": part });
+                    if partial {
+                        body["partial"] = json!(true);
+                    }
+                    let new = NewEntry {
+                        id: None,
+                        author: bot_conv(bot),
+                        kind: EntryKind::Text,
+                        turn: Some(turn),
+                        reply_to: None,
+                        body,
+                    };
+                    if let Some(entry) = self.chat_add(bot, new)
+                        && let Some(turn) = live.state.lock().unwrap().turn.as_mut()
+                    {
+                        turn.shown.push((part, entry.id));
+                    }
+                }
+            }
+            HarnessEvent::ToolStarted { call, name, args } => {
+                let turn = live.state.lock().unwrap().turn.as_ref().map(|turn| turn.id.clone());
+                let mut body = Self::tool_body(&name, &args, None);
+                body["call"] = json!(call);
+                let new = NewEntry {
+                    id: None,
+                    author: bot_conv(bot),
+                    kind: EntryKind::Tool,
+                    turn,
+                    reply_to: None,
+                    body,
+                };
+                if let Some(entry) = self.chat_add(bot, new)
+                    && let Some(turn) = live.state.lock().unwrap().turn.as_mut()
+                {
+                    turn.tools.insert(call, (entry.id, now));
+                }
+            }
+            HarnessEvent::ToolDone { call, ok, output } => {
+                let began = live.state.lock().unwrap().turn.as_mut().and_then(|turn| turn.tools.remove(&call));
+                if let Some((entry, began)) = began {
+                    let done = Self::tool_done(ok, &output, now.saturating_sub(began));
+                    self.chat_update(bot, &entry, Value::Object(done));
+                }
+            }
+            HarnessEvent::Status { status, detail } => {
+                let mut said = json!({ "status": word(status), "source": "reported" });
+                if let Some(detail) = detail {
+                    said["detail"] = json!(detail);
+                }
+                self.status_changed(bot, said);
             }
             HarnessEvent::ApprovalRequested {
                 req,
@@ -1049,21 +1212,30 @@ impl Service {
                 self.question_asked(bot, live, &req, questions)
             }
             HarnessEvent::TurnEnded { turn, outcome } => {
-                let ran = live.state.lock().unwrap().turn.take();
-                let ran = ran.filter(|ran| ran.id == turn).unwrap_or(Running {
-                    id: turn,
-                    parts: Vec::new(),
-                    mixed: false,
-                    reply: None,
-                });
+                let (ran, redirected) = {
+                    let mut state = live.state.lock().unwrap();
+                    let ran = state.turn.take();
+                    let stopped = outcome == harness::Outcome::Interrupted;
+                    // Stopped for a message of the person, which begins the next turn.
+                    let redirected = stopped && state.redirect.is_some();
+                    if let Some((_, stopped)) = state.redirect.as_mut().filter(|_| redirected) {
+                        *stopped = true;
+                    }
+                    (ran, redirected)
+                };
+                let ran = ran.filter(|ran| ran.id == turn).unwrap_or(Running::new(turn));
                 // Nobody waits for an answer any more.
-                self.sessions
-                    .approvals
-                    .lock()
-                    .unwrap()
-                    .retain(|approval| approval.bot != bot);
+                self.approvals_expire(bot);
                 self.save(bot, live);
-                self.turn_ended(bot, ran, outcome)?;
+                let ending = match &outcome {
+                    harness::Outcome::Completed => Ending::Completed,
+                    harness::Outcome::Interrupted if redirected => Ending::Redirected,
+                    harness::Outcome::Interrupted => Ending::InterruptedByUser,
+                    // Its program is gone, which is another matter than a turn that went wrong.
+                    harness::Outcome::Failed(_) if live.session.status() == SessionStatus::Exited => Ending::Disconnected,
+                    harness::Outcome::Failed(_) => Ending::Failed,
+                };
+                self.turn_ended(bot, ran, outcome, ending)?;
             }
             HarnessEvent::Compacted => {
                 // claude and codex keep what they were told apart from the
@@ -1083,11 +1255,7 @@ impl Service {
                         all.remove(bot);
                     }
                 }
-                self.sessions
-                    .approvals
-                    .lock()
-                    .unwrap()
-                    .retain(|approval| approval.bot != bot);
+                self.approvals_expire(bot);
                 let closing = live.state.lock().unwrap().closing;
                 if !closing {
                     let how = code.map_or("its program was ended".to_owned(), |code| {
@@ -1115,12 +1283,7 @@ impl Service {
                     })?;
                 }
             }
-            // For a chat that shows work as it happens.
-            HarnessEvent::TextDelta { .. }
-            | HarnessEvent::ToolStarted { .. }
-            | HarnessEvent::ToolDone { .. }
-            | HarnessEvent::Status { .. }
-            | HarnessEvent::Usage { .. } => {}
+            HarnessEvent::Usage { .. } => {}
         }
         Ok(())
     }
@@ -1152,17 +1315,40 @@ impl Service {
         bot: &str,
         ran: Running,
         outcome: harness::Outcome,
+        ending: Ending,
     ) -> Result<(), ServiceError> {
+        // What was written and never said to be whole stays, as far as it got.
+        for writing in &ran.writing {
+            let text = writing.text.as_str();
+            if !text.trim().is_empty() && !ran.shown.iter().any(|(part, _)| *part == writing.part) {
+                let body = json!({ "text": replies::clipped(text), "part": writing.part, "partial": true });
+                let new = NewEntry { id: None, author: bot_conv(bot), kind: EntryKind::Text, turn: Some(ran.id.clone()), reply_to: None, body };
+                self.chat_add(bot, new);
+            }
+        }
         // What it gave as its answer itself, else what it wrote last.
-        let said = ran.reply.as_deref().map(str::trim).filter(|text| !text.is_empty());
-        let said = said
-            .or_else(|| {
-                let texts = ran.parts.iter().rev().map(|(_, text)| text.trim());
-                texts.into_iter().find(|text| !text.is_empty())
-            })
-            .unwrap_or_default();
+        let given = ran.reply.as_deref().map(str::trim).filter(|text| !text.is_empty());
+        let last = ran.parts.iter().rev().find(|(_, text)| !text.trim().is_empty());
+        let said = given.or(last.map(|(_, text)| text.trim())).unwrap_or_default();
+        // In the timeline each text it wrote is there already. Only an answer
+        // that it handed in is one more.
+        let shows = match (given, last) {
+            (Some(_), _) => Shows::Bubble,
+            (None, Some((part, _))) => {
+                let shown = ran.shown.iter().find(|(id, _)| id == part);
+                shown.map_or(Shows::Nothing, |(_, entry)| Shows::Entry(entry.clone()))
+            }
+            (None, None) => Shows::Nothing,
+        };
+        let error = match &outcome {
+            harness::Outcome::Failed(why) => Some(why.clone()),
+            _ => None,
+        };
         let (text, failed) = match outcome {
-            harness::Outcome::Completed if said.is_empty() => return Ok(()),
+            harness::Outcome::Completed if said.is_empty() => {
+                self.turn_over(bot, &ran.id, ending, None);
+                return Ok(());
+            }
             harness::Outcome::Completed => (said.to_owned(), false),
             harness::Outcome::Interrupted if said.is_empty() => (INTERRUPTED.to_owned(), false),
             harness::Outcome::Interrupted => (format!("{said}\n\n{INTERRUPTED}"), false),
@@ -1171,21 +1357,27 @@ impl Service {
         };
         let turn = self.began_by(bot, &ran.id, ran.mixed);
         let config = registry::load(&self.home, bot)?;
-        let mut store = self.store();
-        store.reply(
-            bot,
-            NewReply {
+        let recorded = {
+            let mut store = self.store();
+            let new = NewReply {
                 id: None,
                 text: replies::clipped(&text),
                 failed,
                 turn,
                 by_routine: false,
                 screen: false,
-            },
-            self.now(),
-        )?;
-        self.bring_answers(&mut store);
-        self.reflect(&mut store, &config)?;
+                shows,
+                via: Some(if given.is_some() { "reply" } else { "session" }),
+            };
+            let recorded = store.reply(bot, new, self.now());
+            if recorded.is_ok() {
+                self.bring_answers(&mut store);
+            }
+            recorded.and_then(|_| self.reflect(&mut store, &config))
+        };
+        // Also when the answer could not be recorded: the turn is over.
+        self.turn_over(bot, &ran.id, ending, error.as_deref());
+        recorded?;
         Ok(())
     }
 
@@ -1223,7 +1415,43 @@ impl Service {
             at: time::rfc3339(now),
             told: false,
         };
+        // A card in the chat: all that it asks for, as far as that can be shown.
+        let (args, cut) = clip_value(&approval.args, MAX_APPROVAL_BYTES);
+        let mut body = json!({ "tool": approval.tool, "args": args, "reason": approval.reason, "state": "pending" });
+        if cut {
+            body["args_clipped"] = json!(true);
+        }
+        let new = NewEntry {
+            id: Some(approval.id.clone()),
+            author: bot_conv(bot),
+            kind: EntryKind::Approval,
+            turn: live.state.lock().unwrap().turn.as_ref().map(|turn| turn.id.clone()),
+            reply_to: None,
+            body,
+        };
         self.sessions.approvals.lock().unwrap().push(approval);
+        self.chat_add(bot, new);
+    }
+
+    /// Nobody waits for the person's word on the bot's tools any more: what
+    /// was not decided shows as expired.
+    fn approvals_expire(&self, bot: &str) {
+        let expired: Vec<Approval> = {
+            let mut approvals = self.sessions.approvals.lock().unwrap();
+            let (expired, waiting) = std::mem::take(&mut *approvals).into_iter().partition(|approval| approval.bot == bot);
+            *approvals = waiting;
+            expired
+        };
+        for approval in expired {
+            self.chat_update(bot, &approval.id, json!({ "state": "expired" }));
+        }
+    }
+
+    /// The ids of what waits for the person's word on the bot's tools.
+    pub(super) fn approval_ids(&self, bot: &str) -> Vec<String> {
+        let approvals = self.sessions.approvals.lock().unwrap();
+        let waiting = approvals.iter().filter(|approval| approval.bot == bot);
+        waiting.map(|approval| approval.id.clone()).collect()
     }
 
     /// A harness's own question to the person becomes a card in the chat, as
@@ -1331,9 +1559,24 @@ impl Service {
         } else {
             Decision::Deny { reason }
         };
+        let denied = match &decision {
+            Decision::Deny { reason } => reason.clone(),
+            _ => None,
+        };
         match live.session.decide(&approval.req, decision) {
-            Ok(()) => Ok(json!({ "approval": to_json(&approval)?, "allowed": allow })),
-            Err(HarnessError::NotWaiting(_)) => Err(gone()),
+            Ok(()) => {
+                let state = if allow { "allowed" } else { "denied" };
+                let mut patch = json!({ "state": state });
+                if let Some(reason) = denied {
+                    patch["denied_because"] = json!(reason);
+                }
+                self.chat_update(&approval.bot, &approval.id, patch);
+                Ok(json!({ "approval": to_json(&approval)?, "allowed": allow }))
+            }
+            Err(HarnessError::NotWaiting(_)) => {
+                self.chat_update(&approval.bot, &approval.id, json!({ "state": "expired" }));
+                Err(gone())
+            }
             Err(e) => {
                 // It still waits.
                 self.sessions.approvals.lock().unwrap().push(approval);

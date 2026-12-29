@@ -188,10 +188,11 @@ pub enum HarnessEvent {
         part: String,
         text: String,
     },
-    /// All of a part, also if its turn was cut short.
+    /// All of a part, also if its turn was cut short: then it is `partial`.
     TextDone {
         part: String,
         text: String,
+        partial: bool,
     },
     ToolStarted {
         call: String,

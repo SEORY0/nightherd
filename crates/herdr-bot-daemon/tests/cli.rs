@@ -72,10 +72,51 @@ fn version_and_help_print() {
     assert!(text(tmp.path(), &["version"]).starts_with("nightherd-botd "));
     assert!(json(tmp.path(), &["version"])["version"].is_string());
     let help = text(tmp.path(), &["--help"]);
-    for word in ["serve", "status", "core ensure", "bot create", "send", "dm", "queue flush", "history", "room send"] {
+    for word in ["serve", "status", "core ensure", "bot create", "send", "dm", "queue flush", "history", "room send", "timeline <conv>", "timeline seen", "events [--cursor", "bot continue"] {
         assert!(help.contains(word), "{word}");
     }
     assert_eq!(text(tmp.path(), &["bot", "create", "--help"]), help);
+}
+
+#[test]
+fn a_conversation_from_the_command_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    text(home, &["bot", "create", "ada"]);
+    text(home, &["send", "ada", "Hello"]);
+    let shown = text(home, &["timeline", "bot:ada"]);
+    assert!(shown.contains("\tuser\ttext\tHello [queued]"), "{shown}");
+    let listed = json(home, &["timeline", "bot:ada", "--limit", "1"]);
+    assert_eq!(listed["entries"][0]["body"]["text"], "Hello", "{listed}");
+    assert!(listed["cursor"].is_string() && listed["live"].is_object(), "{listed}");
+    assert_eq!(json(home, &["timeline", "bot:ada", "--before", "1"])["entries"], json!([]));
+
+    // Without a daemon nothing happens that could be waited for.
+    let begun = json(home, &["events"]);
+    assert_eq!(begun["events"], json!([]), "{begun}");
+    let cursor = begun["cursor"].as_str().unwrap();
+    let start = Instant::now();
+    let next = json(home, &["events", "--cursor", cursor, "--conv", "bot:ada", "--wait", "8000"]);
+    assert!(start.elapsed() < Duration::from_secs(6), "{:?}", start.elapsed());
+    assert_eq!(next["reset"], true, "{next}");
+    assert!(text(home, &["events", "--cursor", cursor]).starts_with("reset: "));
+
+    assert_eq!(text(home, &["timeline", "seen"]), "bot:ada\tseen 0\tlast 0\n");
+    assert_eq!(text(home, &["timeline", "seen", "bot:ada"]), "bot:ada\tseen 1\tlast 0\n");
+    assert_eq!(json(home, &["timeline", "seen"])["seen"]["bot:ada"], 1);
+    // Nothing broke that could be gone on with.
+    assert_eq!(json(home, &["bot", "continue", "ada"])["code"], "not_found");
+    let wrong = [
+        &["timeline"][..],
+        &["timeline", "bot:ada", "more"],
+        &["timeline", "seen", "--seq", "1"],
+        &["events", "--wait", "soon"],
+        &["bot", "continue"],
+    ];
+    for wrong in wrong {
+        assert_eq!(run(home, wrong).status.code(), Some(2), "{wrong:?}");
+    }
+    assert_eq!(run(home, &["timeline", "bot:nobody"]).status.code(), Some(1));
 }
 
 #[test]
