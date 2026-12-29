@@ -450,6 +450,7 @@ impl Service {
                     hop: 0,
                     turn_id: None,
                     via: Some(Via { messenger: title.into(), link: link.name.clone(), from: message.from.clone() }),
+                    attachments: Vec::new(),
                 };
                 self.post(&mut store, room, new).map(drop)
             }

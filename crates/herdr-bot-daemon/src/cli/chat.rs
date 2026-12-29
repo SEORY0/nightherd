@@ -72,9 +72,16 @@ fn entry_line(entry: &Value) -> String {
         Some("choice") => format!("{} ({})", word(&body["question"]), word(&body["state"])),
         Some("system") if body["type"] == "turn" => format!("turn {}", word(&body["outcome"])),
         _ => {
-            let text: String = word(&body["text"]).split_whitespace().collect::<Vec<_>>().join(" ");
+            let text = body["text"].as_str().unwrap_or_default();
+            let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
             let start: String = text.chars().take(160).collect();
             let mut gist = if start.len() < text.len() { format!("{start}…") } else { start };
+            // The files that came with it, or that it is.
+            let files: Vec<String> = items(&body["attachments"]).map(blob_line).collect();
+            if !files.is_empty() {
+                let gap = if gist.is_empty() { "" } else { " " };
+                gist.push_str(&format!("{gap}[{}]", files.join(", ")));
+            }
             for (name, says) in [("delivery", ""), ("steered", "")] {
                 if let Some(value) = body[name].as_str().filter(|value| *value != "delivered") {
                     gist.push_str(&format!(" [{says}{value}]"));
@@ -85,6 +92,38 @@ fn entry_line(entry: &Value) -> String {
     };
     let (at, author, kind) = (word(&entry["at"]), word(&entry["author"]), word(&entry["kind"]));
     format!("{}\t{at}\t{author}\t{kind}\t{gist}", entry["seq"])
+}
+
+/// A file of a chat in a few words: its name, kind and size.
+fn blob_line(blob: &Value) -> String {
+    let bytes = blob["bytes"].as_u64().unwrap_or_default();
+    let size = herdr_bot_daemon::blobs::size(bytes);
+    format!("{} ({}, {size})", word(&blob["name"]), word(&blob["mime"]))
+}
+
+/// `blob add` and `blob get`: the files of chats, kept by what is in them.
+pub(super) fn blob(context: &mut Context, action: &str, args: Vec<String>) -> Result<()> {
+    let one = |body: &Value| {
+        let blob = &body["blob"];
+        format!("{}\t{}\t{}", word(&blob["id"]), blob_line(blob), word(&blob["path"]))
+    };
+    match action {
+        "add" => {
+            let ([path], args) = plain(context, args, ["path"], &["name"], &[])?;
+            let request = Request::new("blob.add").with("path", whole_path(&path)?);
+            let request = match args.value("name") {
+                Some(name) => request.with("name", name),
+                None => request,
+            };
+            context.show(&by_caller(request), one)
+        }
+        "get" => {
+            let ([id], _) = plain(context, args, ["id"], &[], &[])?;
+            context.show(&by_caller(Request::new("blob.get").with("id", id)), one)
+        }
+        "" => usage("blob needs a subcommand: add or get"),
+        other => usage(format!("unknown command \"blob {other}\"")),
+    }
 }
 
 pub(super) fn timeline(context: &mut Context, args: Vec<String>) -> Result<()> {

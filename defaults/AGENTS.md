@@ -1304,6 +1304,16 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   `timeline seen [<conv>]` has up to where the person has read. `bot continue <id>` has a bot go on with a turn
   that failed or was cut off, not with one that the person stopped. These are the person's: a bot's session is
   refused them.
+  Files go with a message: `nightherd-botd send <bot> [<text>] --attach <path>` (several times for several; also
+  `room send`), or `--attach <blob id>` for one kept before with `nightherd-botd blob add <path>` (`blob get <id>`
+  says what it is). They are kept once by what is in them under `.state/blobs`, which is the person's: a bot reads
+  its own copy, whose path it is told with the message, and a harness that takes images (claude, codex, ACP agents
+  that say so) is shown the image itself. A bot puts a file or image it made into its chat with the tool `attach`
+  (`nightherd-botd tool attach path=<file>`; a file in its folder always, elsewhere as far as it may read there,
+  never the vault, the daemon's records or a place for keys), and sends a short message while it still works with
+  `say` (`nightherd-botd tool say text=<text>`). In `timeline --json` a message has its files as
+  `body.attachments` (`id`, `name`, `mime`, `bytes`, `path`, `sha256`), and what a bot attached is an entry of
+  kind `attachment`.
   A bot's chat in the window is that timeline, followed as it happens: what the bot writes shows while it writes
   it, each tool is a line that opens to what it was given and what it returned, and what it asks to be allowed
   is a card with Allow, Deny and Details. A message to a bot at work goes out at once and says below it how it

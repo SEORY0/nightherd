@@ -152,6 +152,30 @@ pub struct McpServer {
     pub env: BTreeMap<String, String>,
 }
 
+/// An image that comes with a message, for a session whose capabilities say
+/// [`ImageInput::Inline`]. Its file has a name that ends as its kind does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    pub path: PathBuf,
+    /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
+    pub mime: String,
+}
+
+impl Image {
+    /// The image itself as base64, for a protocol that takes it in the message.
+    fn encoded(&self) -> Result<String, HarnessError> {
+        let bytes = std::fs::read(&self.path).map_err(|e| {
+            HarnessError::Invalid(format!("cannot read the image {}: {e}", self.path.display()))
+        })?;
+        Ok(crate::blobs::base64(&bytes))
+    }
+}
+
+/// Why a session that is only told where files are was given an image.
+fn takes_no_images() -> HarnessError {
+    HarnessError::Invalid("this harness takes no images in a message".into())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionStatus {
@@ -326,6 +350,24 @@ pub trait Session: Send + Sync {
     /// Changes the direction of the work under way, or begins a turn when there is
     /// none. With [`Steer::InterruptAndRedirect`] this waits for the turn to stop.
     fn steer(&self, message_id: &str, text: &str) -> Result<(), HarnessError>;
+
+    /// As [`Session::send`], with images that the harness sees beside the
+    /// text. Only a session that takes them inline does; any other refuses,
+    /// so that none is lost without a word.
+    fn send_with(&self, message_id: &str, text: &str, images: &[Image]) -> Result<(), HarnessError> {
+        match images {
+            [] => self.send(message_id, text),
+            _ => Err(takes_no_images()),
+        }
+    }
+
+    /// As [`Session::steer`], with images.
+    fn steer_with(&self, message_id: &str, text: &str, images: &[Image]) -> Result<(), HarnessError> {
+        match images {
+            [] => self.steer(message_id, text),
+            _ => Err(takes_no_images()),
+        }
+    }
 
     /// Returns only once the work has stopped: after `deadline` by ending the
     /// harness and all it started.

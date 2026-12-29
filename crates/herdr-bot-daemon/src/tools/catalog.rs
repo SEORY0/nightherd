@@ -17,6 +17,11 @@ use crate::time;
 /// not report its answers needs it, so the others are not shown it.
 pub const REPLY: &str = "reply";
 
+/// A message while the work goes on, and a file for the chat. What they do
+/// shows in the chat by itself, so no line there says that a tool was used.
+pub const SAY: &str = "say";
+pub const ATTACH: &str = "attach";
+
 /// One tool, as a harness is told of it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tool {
@@ -224,6 +229,22 @@ pub fn all() -> Vec<Tool> {
             &["kind", "body"],
         ),
         tool(
+            SAY,
+            "Send the person a short message now, while you go on working: what you found so far, or that something takes longer.              It shows in their chat at once. Not for your answer, which is what you write at the end of your turn, and not for every step.",
+            json!({ "text": text("The message, in Markdown. A few lines at most") }),
+            &["text"],
+        ),
+        tool(
+            ATTACH,
+            "Put a file or an image that you made into the person's chat with you, where they see it: an image is shown, any other              file is there to open. The file is copied as it is now. Only files in the folder where you work can always be attached.",
+            json!({
+                "path": text("The file. A relative path is in the folder where you work"),
+                "name": text("Another name to show it under, if the file's own says little"),
+                "text": text("A line to stand below it, if it needs one"),
+            }),
+            &["path"],
+        ),
+        tool(
             "read_skill",
             "Read one of your skills before doing the job it is for, or a file that a skill names.",
             json!({ "name": text("The skill's name"), "file": text("Such a file, by its path from the skill") }),
@@ -298,6 +319,11 @@ pub fn request(tool: &str, given: &Value, bot: &str) -> Option<Request> {
                 .with("bot", bot)
                 .with("coding", true);
             pass(start, &names)
+        }
+        SAY => pass(Request::new("chat.say").with("bot", bot), &[("text", "text")]),
+        ATTACH => {
+            let names = ["path", "name", "text"].map(|name| (name, name));
+            pass(Request::new("chat.attach").with("bot", bot), &names)
         }
         "stop_all" => Request::new("bot.stop").with("bot", bot),
         "list_bots" => Request::new("bot.list"),
@@ -407,6 +433,11 @@ pub fn said(tool: &str, body: &Value, bot: &str) -> String {
             "Started coding agent {} ({}). Its report will reach you as a message when it is over; tell the person that it is at work, and end your turn.",
             word(&body["task"]["id"]),
             word(&body["task"]["harness"])
+        ),
+        SAY => "The person sees it in the chat now. Go on with your work.".into(),
+        ATTACH => format!(
+            "{} is in the chat now, where the person sees it. Do not paste its contents or its path into your answer as well.",
+            word(&body["attachment"]["name"])
         ),
         "ask_bot" => format!(
             "Asked {}. Its answer will reach you as a message; go on with something else or end your turn.",

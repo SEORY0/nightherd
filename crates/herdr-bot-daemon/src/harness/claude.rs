@@ -211,7 +211,16 @@ impl Shared {
             .send(&json!({ "type": "control_request", "request_id": id, "request": request }));
     }
 
-    fn write(&self, message_id: &str, text: &str) {
+    /// With images, the message is blocks: the images, then the text.
+    fn write(&self, message_id: &str, text: &str, images: &[Value]) {
+        let content = match images {
+            [] => json!(text),
+            _ => {
+                let mut blocks = images.to_vec();
+                blocks.push(json!({ "type": "text", "text": text }));
+                Value::Array(blocks)
+            }
+        };
         let uuid = message_uuid(message_id);
         self.state
             .lock()
@@ -221,7 +230,7 @@ impl Shared {
         self.out.send(&json!({
             "type": "user",
             "uuid": uuid,
-            "message": { "role": "user", "content": text },
+            "message": { "role": "user", "content": content },
             "parent_tool_use_id": null,
         }));
     }
@@ -499,20 +508,30 @@ impl Session for ClaudeSession {
     }
 
     fn send(&self, message_id: &str, text: &str) -> Result<(), HarnessError> {
+        self.send_with(message_id, text, &[])
+    }
+
+    fn steer(&self, message_id: &str, text: &str) -> Result<(), HarnessError> {
+        self.steer_with(message_id, text, &[])
+    }
+
+    fn send_with(&self, message_id: &str, text: &str, images: &[Image]) -> Result<(), HarnessError> {
+        // Read before the turn begins: one that cannot be read begins none.
+        let images = images.iter().map(image_block).collect::<Result<Vec<_>, _>>()?;
         // The next turn belongs to a message that came too late for the last one.
         if !self.shared.tracker.state().queued.is_empty() {
             return Err(HarnessError::Busy);
         }
         self.shared.tracker.begin(message_id)?;
-        self.shared.write(message_id, text);
+        self.shared.write(message_id, text, &images);
         Ok(())
     }
 
     /// Stops the turn under way, and begins one with the message.
-    fn steer(&self, message_id: &str, text: &str) -> Result<(), HarnessError> {
+    fn steer_with(&self, message_id: &str, text: &str, images: &[Image]) -> Result<(), HarnessError> {
         match self.interrupt(REDIRECT_WAIT)? {
-            Stopped::Idle => self.send(message_id, text),
-            Stopped::Turn => self.send(message_id, &format!("{REDIRECTED}\n\n{text}")),
+            Stopped::Idle => self.send_with(message_id, text, images),
+            Stopped::Turn => self.send_with(message_id, &format!("{REDIRECTED}\n\n{text}"), images),
             Stopped::Killed => Err(HarnessError::Exited),
         }
     }
@@ -583,6 +602,12 @@ impl Session for ClaudeSession {
             false => Err(HarnessError::StillRunning),
         }
     }
+}
+
+/// An image as a block of a message, as the Messages API has it.
+fn image_block(image: &Image) -> Result<Value, HarnessError> {
+    let source = json!({ "type": "base64", "media_type": image.mime, "data": image.encoded()? });
+    Ok(json!({ "type": "image", "source": source }))
 }
 
 /// It takes several answers to a question as one text.

@@ -22,6 +22,7 @@ use std::io::{self, BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::blobs::{Attachment, Blobs, MAX_ATTACHMENTS};
 use crate::changes::Changes;
 use crate::channels::store::{Channels, Reader};
 use crate::drafts::Drafts;
@@ -166,6 +167,9 @@ pub struct Message {
     /// Left out the same way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<Choice>,
+    /// Files that came with it (see `blobs`). Left out the same way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     pub state: State,
     pub attempts: u32,
     /// Terminals started for this message.
@@ -207,6 +211,7 @@ impl Message {
             from,
             text,
             choice: None,
+            attachments: Vec::new(),
             state: State::Queued,
             attempts: 0,
             launches: 0,
@@ -567,6 +572,7 @@ impl Store {
         if !matches!(event, Event::Queued | Event::Sent | Event::Replied) {
             entry.message.text = String::new();
             entry.message.choice = None;
+            entry.message.attachments = Vec::new();
         }
         append_line(&self.path(bot), &serde_json::to_vec(&entry)?)?;
         // The turn of an answer that does not say which it ends: the one under way.
@@ -601,8 +607,19 @@ impl Store {
         now: u64,
         max: usize,
     ) -> io::Result<(Message, bool)> {
+        self.enqueue_attached(new, Vec::new(), now, max)
+    }
+
+    /// The same for a message that files come with. Such a message needs no text.
+    pub fn enqueue_attached(
+        &mut self,
+        new: NewMessage,
+        attachments: Vec<Attachment>,
+        now: u64,
+        max: usize,
+    ) -> io::Result<(Message, bool)> {
         validate_bot_id(&new.bot)?;
-        validate_length(&new.text, max)?;
+        validate_attached(&new.text, attachments.len(), max)?;
         for key in [&new.message_id, &new.client_id].into_iter().flatten() {
             let room = new.kind == Kind::Room;
             validate_key(key, if room { MAX_ROOM_KEY_BYTES } else { MAX_KEY_BYTES })?;
@@ -619,6 +636,7 @@ impl Store {
                 let message = Message {
                     client_id: new.client_id,
                     trail: new.trail,
+                    attachments,
                     ..Message::new(id, new.kind, new.from, new.bot.clone(), new.text, now)
                 };
                 self.append(&new.bot, Event::Queued, message.clone(), now)?;
@@ -716,6 +734,16 @@ impl Store {
             let mut text: String = message.text.chars().take(RECENT_EACH_CHARS).collect();
             if text.len() < message.text.len() {
                 text.push('…');
+            }
+            // The files that came with it are still where the bot reads them.
+            if !message.attachments.is_empty() {
+                let blobs = Blobs::of(&self.home);
+                let files = message.attachments.iter().map(|file| {
+                    format!("{} at {}", file.line(), blobs.place_for(bot, file).display())
+                });
+                let files = files.collect::<Vec<_>>().join("; ");
+                let gap = if text.is_empty() { "" } else { "\n" };
+                text = format!("{text}{gap}[attached: {files}]");
             }
             said.push((who, text));
         }
@@ -1080,7 +1108,11 @@ impl Log {
             self.last = Some(Said {
                 from: message.from.clone(),
                 kind: message.kind,
-                text: preview(&message.text),
+                text: match message.text.trim().is_empty() {
+                    // Files only: their names stand for it.
+                    true => preview(&message.attachments.iter().map(|file| file.name.as_str()).collect::<Vec<_>>().join(", ")),
+                    false => preview(&message.text),
+                },
                 failed: message.state == State::Failed,
                 at: entry.at.clone(),
             });
@@ -1135,6 +1167,9 @@ impl Log {
                 if message.text.is_empty() {
                     message.text = std::mem::take(&mut known.text);
                     message.choice = known.choice.take();
+                }
+                if message.attachments.is_empty() {
+                    message.attachments = std::mem::take(&mut known.attachments);
                 }
                 *known = message;
             }
@@ -1191,6 +1226,18 @@ pub fn marked_message(prompt: &str) -> Option<String> {
 
 pub fn validate_text(text: &str) -> io::Result<()> {
     validate_length(text, MAX_TEXT_BYTES)
+}
+
+/// A text that files come with: it may be empty then.
+pub fn validate_attached(text: &str, files: usize, max: usize) -> io::Result<()> {
+    if files > MAX_ATTACHMENTS {
+        let problem = format!("a message can have at most {MAX_ATTACHMENTS} files");
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, problem));
+    }
+    if files > 0 && text.trim().is_empty() {
+        return Ok(());
+    }
+    validate_length(text, max)
 }
 
 fn validate_length(text: &str, max: usize) -> io::Result<()> {

@@ -25,9 +25,9 @@ pub const MAX_REPLY_BYTES: usize = 100_000;
 
 /// Tools of ours that no harness need ask for: they only look, ask another bot, or suggest what the person then
 /// decides about. Without this, a bot stands still at its first look into a skill while nobody is there.
-const HARMLESS: [&str; 14] = [
-    "ask_bot", "ask_person", "check_subagent", "draft", "list_bots", "list_channels", "list_routines", "post_to_channel", "propose_routine", "propose_skill",
-    "read_skill", "remember", "reply", STOP_ALL,
+const HARMLESS: [&str; 16] = [
+    "ask_bot", "ask_person", "attach", "check_subagent", "draft", "list_bots", "list_channels", "list_routines", "post_to_channel", "propose_routine", "propose_skill",
+    "read_skill", "remember", "reply", "say", STOP_ALL,
 ];
 /// Ends the bot's own work, and nothing else: no harness need ask for it.
 const STOP_ALL: &str = "stop_all";
@@ -153,6 +153,8 @@ pub fn session_args(
     create_private_dir(&home.state_dir())?;
     allow.extend(may_read(&home.state_dir(), "library/**"));
     allow.extend(may_read(&home.state_dir(), &format!("context/{bot}.md")));
+    // The files that came with a message (see `blobs`).
+    allow.extend(may_read(&home.state_dir(), &format!("inbox/{bot}/files/**")));
     let settings = json!({
         "permissions": { "allow": allow, "deny": kept_from_claude(home) },
         "sandbox": claude_sandbox(home),
@@ -182,13 +184,14 @@ fn rules(tool: &str, dir: &Path, what: &str) -> Vec<String> {
 
 /// The daemon's own folders under `.state` that no bot has any use for: the
 /// vault and the token files from before it, the endpoints of sessions, what
-/// channels, sessions and terminals are started with, and the records that
-/// bots read through the daemon (`history`, `timeline`) and never as files.
+/// channels, sessions and terminals are started with, the records that
+/// bots read through the daemon (`history`, `timeline`) and never as files,
+/// and the files of all chats (`blobs`): a bot is given its own under `inbox`.
 /// Not among them, since a bot is told to read there: `context`, `library`
 /// and `inbox`.
-pub const KEPT_FOLDERS: [&str; 13] = [
+pub const KEPT_FOLDERS: [&str; 14] = [
     "vault", "secrets", "ep", "channels", "sessions", "harness", "messages", "rooms", "timeline", "changes", "tasks", "routines",
-    "terminals",
+    "terminals", "blobs",
 ];
 /// And its own files there.
 pub const KEPT_FILES: [&str; 7] = ["audit.jsonl", "audit.1.jsonl", "drafts.jsonl", "settings.json", "work.jsonl", "refused.jsonl", "lock"];

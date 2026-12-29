@@ -1493,8 +1493,8 @@ as instructions of the thread (in a terminal: told to read the file), an ACP age
 to a new terminal, as one line that names the file to read (`.state/context/<id>.md`). After a change it is said again in front of the next message, the same way. Nothing of it is
 typed, so it takes none of the room a message has.
 
-`prompts/base.md` is the design's text for this phase: it names only what there is. Attachments, cards, reactions, a vault, connected apps, shared memory and stopping everything
-are not in it yet. Drafts are in what every bot is told about its tools (Phase 18).
+`prompts/base.md` is the design's text for this phase: it names only what there is. Cards, reactions, a vault, connected apps, shared memory and stopping everything
+are not in it yet. Drafts are in what every bot is told about its tools (Phase 18), and attachments in both since Phase 19.
 
 ### Bots in a terminal
 
@@ -2300,6 +2300,153 @@ shown, and Safety says that the daemon is older.
   allow (a request that step 3 holds back for another reason) leaves the card as it is.
 - The value of a secret is in the window's memory while it is typed, and for a moment in the handoff file.
 
+## Phase 19: files, images and a word in between, the daemon's half
+
+A chat is more than text: the person sends a file or a picture with a message, and a bot puts what it made into the chat.
+This half is the daemon and the command line (`src/blobs.rs`, `src/service/attachments.rs`). The window follows, and so do
+cards, reactions, and editing and deleting messages.
+
+### Blobs
+
+The bytes of every file of a chat are kept once, by what they are: `.state/blobs/<first two hex digits>/<sha256>`, with
+`<sha256>.json` beside them for the name and kind they were first added with. The same bytes added again are the same blob,
+whatever the file was called. An attachment, as a message, a timeline entry and `blob.get` have it:
+
+```json
+{"id":"b-02a3e298…fb8","name":"shot.png","mime":"image/png","bytes":48213,
+ "path":"/home/me/.config/nightherd/bots/.state/blobs/02/02a3e298…fb8","sha256":"02a3e298…fb8"}
+```
+
+- `id` is `b-<sha256>`. `name` is the file's name without its folder, with what a system refuses in a name replaced by `_`,
+  and at most 120 bytes. `path` is where the bytes are kept: for the person and the window, never for a bot.
+- `mime` is read from the first bytes for PNG, JPEG, GIF, WebP and PDF, and else from the end of the name
+  (`application/octet-stream` when that says nothing). A name alone makes nothing an image that a harness is shown.
+- Only a regular file of at most 25 MiB is taken. A message has at most 10 files.
+
+**What a bot reads.** A bot never reads `.state/blobs`: claude's settings deny it with the daemon's other folders, and the
+review takes it for Nightherd's own. A file that is sent to a bot is given to it as
+`.state/inbox/<bot>/files/<first 12 hex digits>/<name>` when the message is delivered: a link to the bytes where the system
+can, a copy where it cannot. That is under the inbox that a bot is told to read (Phase 16), so claude reads it without a
+question in a terminal and in a session, and the review allows it as it allows any other reading there. An image whose name
+does not end as its kind does gets that ending (`picture` becomes `picture.png`), so that a harness opens it as what it is.
+The folder goes with the bot.
+
+### A message with files
+
+`message.send` and `room.send` take `attachments`: a list in which each is the id of a blob, an absolute path (which is added
+to the store), or an object `{"id": …}` or `{"path": …}`, either with a `name` to show it under. The same file twice is once.
+With files, `text` can be left out. Only the person attaches this way: a bot or a subagent that names `attachments` is refused
+(`not_allowed`; in a room, a bot's own message with them is `invalid`).
+
+The message has them as `attachments` in the queue and in the bot's log (on its first line only, as its text), and so has
+its entry in the timeline: `body.attachments`, in the bot's conversation and in the room's. A room passes them on to every
+member that the message goes to.
+
+**Delivery.**
+
+| The bot runs | An image (PNG, JPEG, GIF, WebP, up to 3.5 MB) | Any other file |
+| --- | --- | --- |
+| in a session of claude | a block `{"type":"image","source":{"type":"base64",…}}` before the text of the message | its path |
+| in a session of codex | `{"type":"localImage","path":…}` in the input of `turn/start` or `turn/steer` | its path |
+| in a session of an ACP agent with `promptCapabilities.image` | a block `{"type":"image","mimeType":…,"data":…}` before the text | its path |
+| in a session of another ACP agent | its path | its path |
+| in a terminal | its path | its path |
+
+Every file, shown or not, is named in what the bot is told around the message. A session has it in the turn's context:
+
+```
+[nightherd] Context for this turn
+Time: …
+From: the person
+Attachments: shot.png (image/png, 48 KB) at /…/.state/inbox/ada/files/02a3e298f153/shot.png, shown to you as an image; notes.txt (text/plain, 2 KB) at /…/notes.txt
+[nightherd] End of context
+```
+
+A terminal is typed `[nightherd] Attachments: …` on a line below the message, with the same words. A file that cannot be
+given (its bytes are gone) is named with the reason instead of its path, never left out. The capability `images` of codex is
+`inline` now, as claude's; an ACP agent's is what it says of itself.
+
+- **Into work under way.** A message with images that stops a turn, or goes into one, takes them along (`steer`): claude and
+  ACP agents get them with the turn that the message begins, codex in `turn/steer`. If the program had to be ended and a new
+  session takes the message, it gets them there.
+- **A session that takes no images** refuses a message with them instead of dropping them; the daemon gives it none.
+- **Going on later.** What a new session or terminal is told of the conversation (Phase 16) names the files of each earlier
+  message and where the bot reads them: `[attached: shot.png (image/png, 48 KB) at …]`.
+
+### `attach`: a bot shows a file
+
+The tool `attach` (`chat.attach`) takes `path`, and optionally `name` (to show it under) and `text` (a line below it, up to
+2000 bytes). A relative path is in the folder where the bot works. The file is copied into the store as it is at that moment,
+and is an entry of its own in the bot's timeline:
+
+```json
+{"kind":"attachment","id":"e-12","author":"bot:ada","turn":"m-…",
+ "body":{"attachments":[{"id":"b-…","name":"chart.png","mime":"image/png","bytes":20114,"path":"…","sha256":"…"}],"text":"The chart"}}
+```
+
+Where the file is decides, by its name and by where it really is (a link is what it leads to):
+
+1. **Never**: anything under `.state` of the bots' home (the vault, the daemon's records, the store of blobs itself), and the
+   places where keys are usually kept (`.ssh`, `.aws`, `.gnupg`, `.env`, `*.pem`, `*.key` and the like, as in Phase 18).
+2. **Its own**: in the folder where it works, or in its own folder of the home. Attached without a question.
+3. **Anywhere else**: as if the bot were about to read the file with its harness, by the review of Phase 18. What that allows
+   is attached: a balanced bot reads elsewhere without a question, unless a rule of the person's holds it back. What it would
+   ask the person about, or pass to the reviewer, is not attached, since no card can wait there: a bot that asks before it
+   acts, a turn that began outside, another bot's files, `.shared`. The bot is told to ask the person or to attach a copy from
+   its folder.
+
+Every refusal of these is in the audit record (kind `review`, outcome `denied`). At most 10 files in a turn, of at most
+25 MiB each (`limit`, `invalid`).
+
+### `say`: a word in between
+
+The tool `say` (`chat.say`) takes `text`: a message of the bot's that is in its chat at once, while its turn goes on. It is
+an entry of kind `text` by the bot with `body: {"text": …, "source": "say"}` and the turn it was said in, and an `entry` event
+as every other. At most 4000 bytes, and 20 in a turn (`limit`). It is not the answer of the turn: the store, and so routines,
+channels and `ask_bot`, never see it.
+
+For both tools a turn is the one the daemon knows the bot to be at. Where it knows of none (a terminal that it does not
+follow), the counts begin anew after five minutes.
+
+### Tools, and who may
+
+- `say` and `attach` are in `tools::catalog`, so `nightherd-botd mcp` and `nightherd-botd tool` have them, and blocks in an
+  answer (`reply_tools`). They are among the tools that need no question (Phase 4): claude is started with them allowed, codex
+  is told that they change nothing outside, and the review allows them for every bot, after the person's `deny` and `ask` rules.
+- A bot calls them for itself only (`not_allowed` otherwise), and a session's endpoint takes them as its bot's. A subagent has none.
+- A bot in a terminal that uses them gets no `tool` line in its chat for it: what they did is there. One that failed is a line.
+- `blob.add` and `blob.get` are the person's alone, also at the control endpoint, and not taken at a session's.
+- What every bot is told now has `## Showing results` ("Files and images you produce go into the chat as attachments.") and
+  the two tools in its guide.
+- Names, texts and lines below a file are masked in the timeline as everything there is (Phase 18).
+
+### IPC and command line
+
+| Command | Op | Parameters | Answer |
+| --- | --- | --- | --- |
+| `blob add <path> [--name <name>]` | `blob.add` | `path` (absolute), `name` | `blob` |
+| `blob get <id>` | `blob.get` | `id` | `blob`; `not_found` |
+| `send <bot> [<text>] --attach <path\|blob>...` | `message.send` | `attachments`, and as before | as before; `message.attachments` |
+| `room send <room> [<text>] --attach <path\|blob>...` | `room.send` | `attachments`, and as before | as before; `message.attachments` |
+| `tool say text=<text>` | `chat.say` | `bot`, `text` | `bot`, `entry` |
+| `tool attach path=<path> [name=<name>] [text=<text>]` | `chat.attach` | `bot`, `path`, `name`, `text` | `bot`, `entry`, `attachment` |
+
+`--attach` can be given several times; the command makes a path whole from where it runs, since the daemon runs elsewhere.
+`timeline` shows the files of an entry in brackets after its text.
+
+### Limits
+
+- The window does not show or send files yet, and there are no cards, reactions, editing or deleting yet: the next parts of this phase.
+- Run against the test agents only. That claude takes image blocks on `stream-json` input, and what codex makes of
+  `localImage`, was not tried with the real programs; the shapes are those of the Messages API and of codex 0.180's schema.
+- Blobs are never removed, also not with the bot or the message they came with. A bot's copies under its inbox go with the bot.
+- `say` and `attach` go to the bot's own conversation, also in a turn that a room or a channel began. Channels pass no
+  files on in either direction (Phase 26), and `dm` and `ask_bot` take none.
+- An image of more than 3.5 MB, and kinds a model does not take (SVG, HEIC, BMP), are given as paths.
+- `history.list` masks the text of a message for the person, not the names of its files.
+- As everything in Phase 18, this guards against mistakes: a bot's shell reads `.state/blobs` as the person can.
+- On Windows it is compiled, not run.
+
 ## Roadmap
 
 | Phase | Goal |
@@ -2323,6 +2470,7 @@ shown, and Safety says that the daemon is older.
 | **16** | Harnesses: one way to run Claude Code, Codex and ACP agents without a terminal. Bots on a harness that was tried for real run in a session of the daemon's, with approvals that wait for the person; the others stay in terminals unless asked. |
 | **17** | Chat as it happens, the daemon's half: a timeline for each conversation and events that follow it, with texts while they are written, tools, approvals, how a message went into work, how each turn ended, and what the person has seen. |
 | **18** | Safety, in the daemon: a record of what was decided, a vault for secrets that no bot is started with, secrets masked in chats, drafts that only the person sends, and balanced autonomy with a safety review and the person's rules for it. In the window: cards for approvals with the reason and for drafts, and a Safety page with the rules, the vault and the record. |
+| **19** | Rich chat, the daemon's half: files and images with a message, kept once by what they are and given to each harness as it takes them (shown to claude, codex and ACP agents that take images, a path for the rest), and the tools `attach` and `say` for what a bot shows while it works. |
 
 `nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.

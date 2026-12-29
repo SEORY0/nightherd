@@ -28,7 +28,8 @@ fn capabilities() -> Capabilities {
     Capabilities {
         streaming: true,
         tool_events: true,
-        images: ImageInput::FilePath,
+        // `localImage` of its input: it reads the file itself.
+        images: ImageInput::Inline,
         steer: Steer::Native,
         approvals: Approvals::Inline,
         resume: Resume::Native,
@@ -417,8 +418,12 @@ impl CodexSession {
     }
 }
 
-fn input(text: &str) -> Value {
-    json!([{ "type": "text", "text": text }])
+/// The text, then each image as a file that it reads itself (`localImage`).
+fn input(text: &str, images: &[Image]) -> Value {
+    let mut input = vec![json!({ "type": "text", "text": text })];
+    let images = images.iter();
+    input.extend(images.map(|image| json!({ "type": "localImage", "path": image.path })));
+    Value::Array(input)
 }
 
 impl Session for CodexSession {
@@ -427,8 +432,16 @@ impl Session for CodexSession {
     }
 
     fn send(&self, message_id: &str, text: &str) -> Result<(), HarnessError> {
+        self.send_with(message_id, text, &[])
+    }
+
+    fn steer(&self, message_id: &str, text: &str) -> Result<(), HarnessError> {
+        self.steer_with(message_id, text, &[])
+    }
+
+    fn send_with(&self, message_id: &str, text: &str, images: &[Image]) -> Result<(), HarnessError> {
         self.shared.tracker.begin(message_id)?;
-        let params = json!({ "threadId": self.thread(), "input": input(text), "clientUserMessageId": message_id });
+        let params = json!({ "threadId": self.thread(), "input": input(text, images), "clientUserMessageId": message_id });
         let shared = self.shared.clone();
         self.shared
             .rpc
@@ -442,11 +455,11 @@ impl Session for CodexSession {
         Ok(())
     }
 
-    fn steer(&self, message_id: &str, text: &str) -> Result<(), HarnessError> {
+    fn steer_with(&self, message_id: &str, text: &str, images: &[Image]) -> Result<(), HarnessError> {
         // One that has just begun has yet to say which it is.
         let turn = self.turn(STEER_WAIT, |turn| turn.is_some());
         let Some(turn) = turn else {
-            return self.send(message_id, text);
+            return self.send_with(message_id, text, images);
         };
         self.shared
             .tracker
@@ -454,7 +467,7 @@ impl Session for CodexSession {
         let params = json!({
             "threadId": self.thread(),
             "expectedTurnId": turn,
-            "input": input(text),
+            "input": input(text, images),
             "clientUserMessageId": message_id,
         });
         let steered = self.shared.rpc.call("turn/steer", params, STEER_WAIT);
@@ -465,7 +478,7 @@ impl Session for CodexSession {
         // The turn had just ended, or is about to say so: the message begins the next one.
         let over = |now: Option<&str>| now != Some(turn.as_str());
         if over(self.turn(TURN_END_WAIT, over).as_deref()) {
-            return self.send(message_id, text);
+            return self.send_with(message_id, text, images);
         }
         // It goes on and takes nothing in, as during a review or while it makes
         // its conversation shorter: the person's word still comes first.
@@ -473,8 +486,8 @@ impl Session for CodexSession {
             .tracker
             .note(format!("it does not take a message now ({}), so it is stopped", error.message));
         match self.interrupt(REDIRECT_WAIT)? {
-            Stopped::Idle => self.send(message_id, text),
-            Stopped::Turn => self.send(message_id, &format!("{REDIRECTED}\n\n{text}")),
+            Stopped::Idle => self.send_with(message_id, text, images),
+            Stopped::Turn => self.send_with(message_id, &format!("{REDIRECTED}\n\n{text}"), images),
             Stopped::Killed => Err(HarnessError::Exited),
         }
     }

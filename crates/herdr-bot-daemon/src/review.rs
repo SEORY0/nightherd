@@ -239,6 +239,41 @@ impl Places {
     }
 }
 
+/// Where a file is that a bot wants to put into its chat with `attach`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attaching {
+    /// Never, and why: the daemon's own records, or a place where keys are kept.
+    Never(&'static str),
+    /// In the bot's own folder, or in the folder where it works.
+    Own,
+    /// Anywhere else: as if it were about to read it there (see [`decide`]).
+    Elsewhere,
+}
+
+/// A path that a bot names, made whole: a relative one is in `cwd`.
+pub fn named(path: &str, cwd: &Path) -> PathBuf {
+    whole(path, cwd)
+}
+
+/// Where `path` is for a bot that wants to attach it, by its name and by
+/// where it really is: a link in its folder that leads to the vault is the
+/// vault.
+pub fn attaching(places: &Places, cwd: &Path, path: &Path) -> Attaching {
+    const STATE: &str = "It is one of Nightherd's own records, which no bot puts into a chat.";
+    const KEYS: &str = "It is in a place where passwords or keys are usually kept.";
+    let state = places.root.join(".state");
+    if below(path, &state) {
+        return Attaching::Never(STATE);
+    }
+    if holds_keys(path) || holds_keys(&real(path)) {
+        return Attaching::Never(KEYS);
+    }
+    if inside(path, cwd) || inside(path, &places.own) {
+        return Attaching::Own;
+    }
+    Attaching::Elsewhere
+}
+
 /// What a harness asks to do, and for whom.
 #[derive(Clone, Debug)]
 pub struct Asked<'a> {

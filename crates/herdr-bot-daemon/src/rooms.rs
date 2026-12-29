@@ -13,6 +13,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
+use crate::blobs::Attachment;
 use crate::files::{append_line, read_lines, write_atomic};
 use crate::mentions;
 use crate::paths::validate_bot_id;
@@ -166,6 +167,9 @@ pub struct RoomMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<Via>,
     pub text: String,
+    /// Files that came with it (see `blobs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     pub mentions: Mentions,
     /// It addressed nobody and went to the default host.
     #[serde(default)]
@@ -199,6 +203,8 @@ pub struct NewRoomMessage {
     pub turn_id: Option<String>,
     /// Only with [`mentions::USER`] as `from`.
     pub via: Option<Via>,
+    /// Only from the person.
+    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -482,6 +488,7 @@ impl Rooms {
             from: new.from,
             via: new.via,
             text: new.text,
+            attachments: new.attachments,
             mentions,
             to_default_host,
             targets: targets.collect(),
@@ -724,6 +731,7 @@ mod tests {
             hop: 0,
             turn_id: None,
             via: None,
+            attachments: Vec::new(),
         }
     }
 

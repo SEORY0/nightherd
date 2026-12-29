@@ -325,11 +325,13 @@ impl Service {
         let config = registry::load(&self.home, &bot)?;
         let tool = params.text("tool")?;
         let own = self.owner(&params)?.is_some_and(|(_, owner)| owner == bot);
-        if !own || config.driver.is_some_and(Driver::structured) || catalog::find(&tool).is_none() || tool == catalog::REPLY {
+        let ok = params.optional("ok")?.unwrap_or(true);
+        // What a `say` or an `attach` that worked did is in the chat already.
+        let shows_itself = tool == catalog::REPLY || (ok && [catalog::SAY, catalog::ATTACH].contains(&tool.as_str()));
+        if !own || config.driver.is_some_and(Driver::structured) || catalog::find(&tool).is_none() || shows_itself {
             return Ok(json!({ "bot": bot, "noted": false }));
         }
         let args = params.optional::<Value>("args")?.unwrap_or(Value::Null);
-        let ok = params.optional("ok")?.unwrap_or(true);
         let output = params.optional::<String>("output")?.unwrap_or_default();
         let ms = params.optional("ms")?.unwrap_or(0);
         let mut body = Self::tool_body(&tool, &args, Some((ok, &output, ms)));

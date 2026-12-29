@@ -51,6 +51,8 @@ pub enum Kind {
     Text,
     /// A tool that a bot used.
     Tool,
+    /// Files or images that a bot put into the chat: `body.attachments`.
+    Attachment,
     /// A bot asks to be allowed something.
     Approval,
     /// A question with answers to pick from.
@@ -203,7 +205,7 @@ fn said(conv: &str, author: &str, kind: Kind, body: &Value) -> bool {
         // What the bot of this conversation says, not what others say to it.
         None => author == conv && body.get("to").is_none(),
     };
-    theirs && matches!(kind, Kind::Text | Kind::Choice | Kind::Approval | Kind::Draft)
+    theirs && matches!(kind, Kind::Text | Kind::Attachment | Kind::Choice | Kind::Approval | Kind::Draft)
 }
 
 impl Timeline {
@@ -524,6 +526,9 @@ impl Timeline {
             from => bot_conv(from),
         };
         let mut body = json!({ "text": message.text, "source": "room", "hop": message.hop });
+        if !message.attachments.is_empty() {
+            body["attachments"] = json!(message.attachments);
+        }
         if let Some(via) = &message.via {
             body["via"] = json!(via);
         }
@@ -626,6 +631,10 @@ fn records(
             }
             if message.from != USER {
                 body.insert("from".into(), json!(message.from));
+            }
+            // The files that came with it.
+            if !message.attachments.is_empty() {
+                body.insert("attachments".into(), json!(message.attachments));
             }
             if message.trail.is_some_and(|trail| trail.outside) || message.kind == K::Channel {
                 body.insert("outside".into(), json!(true));
