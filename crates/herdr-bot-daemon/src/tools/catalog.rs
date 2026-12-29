@@ -1,0 +1,636 @@
+//! The tools: what each is called, what it takes, which request to the daemon
+//! it is, and what the bot is told of the outcome.
+//!
+//! A tool always acts for the bot it is run for. Whether that bot is the one
+//! that asks is the daemon's to check (`service::identity`), not this list's.
+
+use serde_json::{Map, Value, json};
+use std::path::{Path, PathBuf};
+
+use crate::config::CODING_AGENTS;
+use crate::ipc::Request;
+use crate::replies::{self, CODING, SHOWN};
+use crate::store::new_message_id;
+use crate::time;
+
+/// The tool that gives the answer of a turn. Only a bot whose harness does
+/// not report its answers needs it, so the others are not shown it.
+pub const REPLY: &str = "reply";
+
+/// One tool, as a harness is told of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tool {
+    pub name: &'static str,
+    pub description: &'static str,
+    /// JSON Schema of each argument, by name.
+    pub properties: Value,
+    pub required: &'static [&'static str],
+}
+
+impl Tool {
+    /// As MCP lists it. `coding` is whether the person said who does the
+    /// coding work (see `replies::unasked`).
+    pub fn listed(&self, coding: bool) -> Value {
+        let mut tool = json!({
+            "name": self.name, "description": self.description,
+            "inputSchema": {
+                "type": "object", "properties": self.properties, "required": self.required,
+                "additionalProperties": false,
+            },
+        });
+        if replies::unasked(coding).any(|one| one == self.name) {
+            // codex stands still and asks before a tool that does not say so.
+            tool["annotations"] = json!({ "destructiveHint": false, "openWorldHint": false });
+        }
+        tool
+    }
+
+    /// For a list in words: the name, what it takes, and its first sentence.
+    pub fn line(&self) -> String {
+        let arguments = self.properties.as_object().into_iter().flatten();
+        let arguments = arguments.map(|(name, _)| {
+            if self.required.contains(&name.as_str()) {
+                name.clone()
+            } else {
+                format!("[{name}]")
+            }
+        });
+        let arguments = arguments.collect::<Vec<_>>().join(" ");
+        let about = self.description.split_inclusive(". ").next();
+        let about = about.unwrap_or(self.description).trim_end();
+        format!("{}\t{arguments}\t{about}", self.name)
+    }
+}
+
+fn text(description: &str) -> Value {
+    json!({ "type": "string", "description": description })
+}
+
+fn tool(
+    name: &'static str,
+    description: &'static str,
+    properties: Value,
+    required: &'static [&'static str],
+) -> Tool {
+    Tool {
+        name,
+        description,
+        properties,
+        required,
+    }
+}
+
+/// Every tool there is, in the order a harness is shown them.
+pub fn all() -> Vec<Tool> {
+    let id = text("The subagent's id, as task returned it");
+    vec![
+        tool(
+            "task",
+            "Start a subagent: another agent in a terminal of its own that does one job in the background. It knows nothing of this \
+             conversation, so put everything it needs in the prompt. Returns at once; its report comes as a message.",
+            json!({
+                "prompt": text("The whole job"),
+                "description": text("What it is about, in a few words"),
+                "model": text("Another model than yours"),
+                "working_directory": text("An absolute folder, if not yours"),
+                "outlive_parent": { "type": "boolean", "description": "Let it go on if your own terminal ends" },
+            }),
+            &["prompt", "description"],
+        ),
+        tool(
+            CODING,
+            "Hand coding work to the person's coding agent: writing, changing, testing or reviewing code. It works in the folder of the \
+             project, in a terminal of its own where the person can follow it. It knows nothing of this conversation, so put everything it \
+             needs in the job: what should be different in the end, what to leave alone, and how to check it. Returns at once; its report \
+             comes as a message.",
+            json!({
+                "job": text("The whole job"),
+                "description": text("What it is about, in a few words"),
+                "folder": text("The absolute folder of the project. Ask the person if you do not know it"),
+                "agent": { "type": "string", "enum": CODING_AGENTS, "description": "Only when the person asked for this one" },
+                "cloud": {
+                    "type": "boolean",
+                    "description": "In a cloud session of Claude Code, which goes on while the person's machine is off. Only if the person \
+                                    allowed it. It has only what is on GitHub, cannot ask anything, and pushes a branch",
+                },
+            }),
+            &["job", "description", "folder"],
+        ),
+        tool(
+            "check_subagent",
+            "How one of your subagents or coding agents is doing, or all of them that are under way.",
+            json!({ "id": id }),
+            &[],
+        ),
+        tool(
+            "stop_subagent",
+            "End one of your subagents or coding agents.",
+            json!({ "id": id }),
+            &["id"],
+        ),
+        tool(
+            "list_bots",
+            "The person's other bots, and what each is for.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "ask_bot",
+            "Ask another of the person's bots something, or give it something to do that it is for. It knows nothing of this conversation, \
+             so say all it needs. Returns at once; its answer comes as a message.",
+            json!({ "bot": text("Its id, as list_bots has it"), "question": text("The whole question or job") }),
+            &["bot", "question"],
+        ),
+        tool(
+            "ask_person",
+            "Ask the person to pick one of a few answers, when you cannot go on well without their decision. They see the question in their \
+             chat with you, with a button for each answer, and may write something else instead. Returns at once; the answer comes as a \
+             message, maybe much later. Not for what you can find out or decide yourself.",
+            json!({
+                "question": text("The whole question, in the person's language, with what depends on it"),
+                "options": {
+                    "type": "array", "minItems": 2, "maxItems": 6, "description": "The answers. If you would pick one, put it first and say so",
+                    "items": {
+                        "type": "object", "required": ["label"], "additionalProperties": false,
+                        "properties": { "label": text("A few words"), "description": text("What it comes down to, if the label does not say it") },
+                    },
+                },
+                "several": { "type": "boolean", "description": "They may pick more than one" },
+            }),
+            &["question", "options"],
+        ),
+        tool(
+            "remember",
+            "Suggest one fact for your long-term memory, which you see in every conversation. The person may have to accept it. No passwords, keys or private numbers.",
+            json!({ "fact": text("One line") }),
+            &["fact"],
+        ),
+        tool(
+            "propose_routine",
+            "Suggest something you should do by yourself at certain times, or when something happens in another terminal. Nothing \
+             happens until the person accepts it. Each time, you get the prompt as a message.",
+            json!({
+                "name": text("What it is about, in a few words"),
+                "prompt": text("What to do each time. Say all it needs: the conversation may be long gone by then"),
+                "when": text(
+                    "\"every 30m\", \"09:00\", \"weekdays 09:00\", \"mon,wed 18:00\" or cron (\"0 9 * * 1-5\"); or an event: \
+                     \"on done of <bot>\", also blocked, error, exited, or \"on label <key>=<value>\""
+                ),
+                "time_zone": text("Such as Asia/Seoul, if not this machine's"),
+                "check": text("A shell script asked first, which costs nothing: exit code 0 to go on (you see what it printed), 1 for nothing to do"),
+                "fresh": { "type": "boolean", "description": "In a new session each time instead of this one" },
+                "quiet": { "type": "boolean", "description": "Say nothing to the person when nothing is new" },
+            }),
+            &["name", "prompt", "when"],
+        ),
+        tool(
+            "list_routines",
+            "Your routines, with their state and last run.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "list_channels",
+            "Channels of messengers such as Slack that you are linked to. What people write there reaches you as messages, and your \
+             last message of that turn goes back by itself.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "post_to_channel",
+            "Suggest a message to post in one of your channels, when nobody there asked for it. The person reads it and decides whether it \
+             is posted. Not for answers.",
+            json!({ "channel": text("Its name, as list_channels has it"), "text": text("The whole message, in Markdown") }),
+            &["channel", "text"],
+        ),
+        tool(
+            "read_skill",
+            "Read one of your skills before doing the job it is for, or a file that a skill names.",
+            json!({ "name": text("The skill's name"), "file": text("Such a file, by its path from the skill") }),
+            &["name"],
+        ),
+        tool(
+            "propose_skill",
+            "Suggest a skill: instructions that you read before every job of a kind, so that it goes the same way each time. For work that \
+             was done once and went well. By the name of a skill you have, it is a better version of that one. The person may have to accept \
+             it. No passwords, keys or private numbers.",
+            json!({
+                "name": text("Lower case letters, digits and hyphens. /<name> starts it"),
+                "description": text("What it does and when to use it, in the person's words. It is all you see of it before you read it"),
+                "instructions": text("The whole text in Markdown: what is needed, the steps, how to check the result, what to hand over"),
+                "why": text("In a line, for the person"),
+            }),
+            &["name", "description", "instructions"],
+        ),
+        tool(
+            REPLY,
+            "Give your answer to what you were asked in this turn. The person, or whoever asked, gets this text and nothing else you \
+             wrote. Once in a turn, at its end.",
+            json!({ "text": text("The whole answer, in Markdown") }),
+            &["text"],
+        ),
+    ]
+}
+
+/// One tool by its name.
+pub fn find(name: &str) -> Option<Tool> {
+    all().into_iter().find(|tool| tool.name == name)
+}
+
+/// The list as MCP gives it. `reply` is whether the bot has to hand in its
+/// answers itself.
+pub fn listed(coding: bool, reply: bool) -> Value {
+    let shown = all().into_iter().filter(|tool| reply || tool.name != REPLY);
+    shown.map(|tool| tool.listed(coding)).collect()
+}
+
+/// The request to the daemon that a call of `tool` is, for `bot`. None for a
+/// tool nobody knows. A wrong type goes through, for the daemon to name.
+pub fn request(tool: &str, given: &Value, bot: &str) -> Option<Request> {
+    let pass = |mut request: Request, names: &[(&str, &str)]| {
+        for (name, param) in names {
+            if let Some(value) = given.get(*name).filter(|v| !v.is_null()) {
+                request = request.with(param, value.clone());
+            }
+        }
+        request
+    };
+    Some(match tool {
+        "task" => {
+            let names = [
+                ("prompt", "text"),
+                ("description", "title"),
+                ("model", "model"),
+                ("working_directory", "working_directory"),
+                ("outlive_parent", "outlive_parent"),
+            ];
+            pass(Request::new("task.start").with("bot", bot), &names)
+        }
+        CODING => {
+            let names = [
+                ("job", "text"),
+                ("description", "title"),
+                ("folder", "working_directory"),
+                ("agent", "harness"),
+                ("cloud", "cloud"),
+            ];
+            let start = Request::new("task.start")
+                .with("bot", bot)
+                .with("coding", true);
+            pass(start, &names)
+        }
+        "list_bots" => Request::new("bot.list"),
+        "ask_bot" => {
+            let asked = Request::new("dm")
+                .with("from", bot)
+                .with("ask", true)
+                .with("message_id", new_message_id(time::now_ms()));
+            pass(asked, &[("bot", "to"), ("question", "text")])
+        }
+        "ask_person" => {
+            let asked = ["question", "options", "several"].into_iter();
+            let asked = asked.filter(|key| !given[*key].is_null());
+            let asked: Map<_, _> = asked
+                .map(|key| (key.to_owned(), given[key].clone()))
+                .collect();
+            // Named here, so that a transport that has to ask twice records it once.
+            Request::new("choice.ask")
+                .with("bot", bot)
+                .with("questions", json!([asked]))
+                .with("message_id", new_message_id(time::now_ms()))
+        }
+        "check_subagent" if given["id"].is_string() => {
+            pass(Request::new("task.show"), &[("id", "id")])
+        }
+        "check_subagent" => Request::new("task.list").with("bot", bot),
+        "stop_subagent" => pass(Request::new("task.stop"), &[("id", "id")]),
+        "propose_routine" => {
+            let names = [
+                "name",
+                "prompt",
+                "when",
+                "time_zone",
+                "check",
+                "fresh",
+                "quiet",
+            ]
+            .map(|name| (name, name));
+            pass(Request::new("routine.propose").with("bot", bot), &names)
+        }
+        "list_routines" => Request::new("routine.list").with("bot", bot),
+        "remember" => pass(
+            Request::new("memory.propose").with("bot", bot),
+            &[("fact", "add")],
+        ),
+        "list_channels" => Request::new("channel.links").with("bot", bot),
+        "post_to_channel" => pass(
+            Request::new("channel.send").with("bot", bot),
+            &[("channel", "link"), ("text", "text")],
+        ),
+        "read_skill" => pass(
+            Request::new("skill.show").with("bot", bot),
+            &[("name", "name"), ("file", "file")],
+        ),
+        "propose_skill" => {
+            let said = |name: &str| given[name].as_str().unwrap_or_default().trim().to_owned();
+            // JSON's quotes are YAML's too, as long as it is one line.
+            let description = json!(
+                said("description")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            let text = format!(
+                "---\nname: {}\ndescription: {description}\n---\n\n{}\n",
+                said("name"),
+                said("instructions")
+            );
+            pass(
+                Request::new("skill.propose")
+                    .with("bot", bot)
+                    .with("text", text),
+                &[("name", "name"), ("why", "summary")],
+            )
+        }
+        REPLY => pass(
+            Request::new("bot.reply")
+                .with("bot", bot)
+                .with("current", true),
+            &[("text", "text")],
+        ),
+        _ => return None,
+    })
+}
+
+/// What the bot is told of the daemon's answer to a call of `tool`.
+pub fn said(tool: &str, body: &Value, bot: &str) -> String {
+    match tool {
+        CODING if body["task"]["cloud"].is_object() => format!(
+            "Handing {} to the cloud, from the branch {}.{} Its report will reach you as a message when it is over, which may take hours; \
+             tell the person that it goes on while this machine is off, and end your turn.",
+            word(&body["task"]["id"]),
+            word(&body["task"]["cloud"]["from_branch"]),
+            if body["task"]["cloud"]["uncommitted"] == true {
+                " It does not have the changes here that are not committed: tell the person."
+            } else {
+                ""
+            },
+        ),
+        CODING => format!(
+            "Started coding agent {} ({}). Its report will reach you as a message when it is over; tell the person that it is at work, and end your turn.",
+            word(&body["task"]["id"]),
+            word(&body["task"]["harness"])
+        ),
+        "ask_bot" => format!(
+            "Asked {}. Its answer will reach you as a message; go on with something else or end your turn.",
+            word(&body["message"]["bot"])
+        ),
+        "ask_person" => SHOWN.into(),
+        "list_bots" => {
+            let others = items(&body["bots"])
+                .filter(|other| other["id"] != bot)
+                .map(|other| {
+                    let more = [
+                        ("name", "name"),
+                        ("about", "is for"),
+                        ("working_directory", "works in"),
+                        ("primary", "main bot"),
+                    ];
+                    let more = more
+                        .iter()
+                        .filter(|(key, _)| !other[*key].is_null() && other[*key] != false);
+                    let more = more.map(|(key, how)| {
+                        if *key == "primary" {
+                            (*how).into()
+                        } else {
+                            format!("{how}: {}", word(&other[*key]))
+                        }
+                    });
+                    format!(
+                        "{}\t{}",
+                        word(&other["id"]),
+                        more.collect::<Vec<String>>().join("; ")
+                    )
+                });
+            let others: Vec<_> = others.collect();
+            if others.is_empty() {
+                "no other bots".into()
+            } else {
+                others.join("\n")
+            }
+        }
+        "task" => format!(
+            "Started subagent {}. Its report will reach you as a message when it is over; go on with something else or end your turn.",
+            word(&body["task"]["id"])
+        ),
+        "propose_routine" if body["routine"]["state"] == "proposed" => {
+            format!(
+                "Suggested as {}. It does nothing until the person accepts it; tell them what it is for.",
+                word(&body["routine"]["id"])
+            )
+        }
+        "post_to_channel" => {
+            "Suggested. It is posted if the person accepts it; go on without waiting for that."
+                .into()
+        }
+        "remember" if body["change"]["state"] == "pending" => {
+            "Suggested. The person decides whether to keep it.".into()
+        }
+        "remember" => "Remembered.".into(),
+        "read_skill" => {
+            let folder = PathBuf::from(word(&body["path"]));
+            let folder = folder.parent().unwrap_or(Path::new(""));
+            let files = items(&body["files"]).map(|file| {
+                let file = PathBuf::from(word(file));
+                let file = file.strip_prefix(folder).unwrap_or(&file);
+                file.to_string_lossy().replace('\\', "/")
+            });
+            let files = files.collect::<Vec<_>>().join(", ");
+            let mut text = word(&body["text"]).trim_end().to_owned();
+            if let Some(note) = body["note"].as_str() {
+                text = format!("{}\n\n---\n\n{text}", note.trim_end());
+            }
+            if files.is_empty() {
+                text
+            } else {
+                format!("{text}\n\n---\n\nFiles beside it, which you get with `file`: {files}")
+            }
+        }
+        "propose_skill" => {
+            "Suggested. It counts once the person accepts it; tell them what it is for and that /<name> starts it.".into()
+        }
+        REPLY => "Taken as your answer for this turn. End your turn now, without saying it again.".into(),
+        _ => format!("{body:#}"),
+    }
+}
+
+/// The arguments of a call from words on a command line: `key=value`, each
+/// read as the tool says that argument is. Text stays text; a number, a
+/// switch or a list is JSON.
+pub fn arguments(tool: &Tool, words: &[String]) -> Result<Value, String> {
+    let mut given = Map::new();
+    for word in words {
+        let Some((key, value)) = word.split_once('=') else {
+            return Err(format!(
+                "{word:?} is not <argument>=<value>; a longer call is easier with --json"
+            ));
+        };
+        let Some(kind) = tool.properties.get(key) else {
+            let known: Vec<_> = tool.properties.as_object().into_iter().flatten().collect();
+            let known: Vec<_> = known.iter().map(|(name, _)| name.as_str()).collect();
+            return Err(match known.is_empty() {
+                true => format!("{} takes no arguments", tool.name),
+                false => format!(
+                    "{} has no argument {key:?}; it takes {}",
+                    tool.name,
+                    known.join(", ")
+                ),
+            });
+        };
+        let value = match kind["type"].as_str() {
+            Some("string") => json!(value),
+            _ => serde_json::from_str(value).map_err(|e| {
+                format!("{key} of {} is not text: write it as JSON ({e})", tool.name)
+            })?,
+        };
+        given.insert(key.to_owned(), value);
+    }
+    Ok(Value::Object(given))
+}
+
+fn items(list: &Value) -> impl Iterator<Item = &Value> {
+    list.as_array().into_iter().flatten()
+}
+
+/// A string without its quotes; anything else as JSON.
+fn word(value: &Value) -> String {
+    value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_tool_is_a_request_for_the_bot_it_runs_for() {
+        for tool in all() {
+            let request = request(tool.name, &json!({ "bot": "bob", "from": "eve" }), "ada");
+            let request = request.unwrap_or_else(|| panic!("{} is no request", tool.name));
+            // Whoever is named in the arguments, it is never somebody else's.
+            for acting in ["bot", "from"] {
+                let named = request.params.get(acting);
+                assert!(
+                    named.is_none_or(|named| named == "ada"),
+                    "{}: {request:?}",
+                    tool.name
+                );
+            }
+            for required in tool.required {
+                assert!(
+                    tool.properties.get(*required).is_some(),
+                    "{} needs {required}",
+                    tool.name
+                );
+            }
+        }
+        assert!(request("rm", &json!({}), "ada").is_none());
+        assert!(find("stop_all").is_none());
+    }
+
+    #[test]
+    fn a_tool_says_when_it_needs_no_question() {
+        let quiet = |coding| {
+            let list = listed(coding, true);
+            let says = |t: &&Value| {
+                t["annotations"] == json!({ "destructiveHint": false, "openWorldHint": false })
+            };
+            let names = list.as_array().unwrap().iter().filter(says);
+            names
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let (before, after) = (quiet(false), quiet(true));
+        assert_eq!(before.len(), replies::unasked(false).count());
+        let asks = ["task", "start_coding", "stop_subagent"];
+        assert!(before.iter().any(|name| name == "ask_person"));
+        assert!(before.iter().any(|name| name == REPLY));
+        assert!(!before.iter().any(|name| asks.contains(&&**name)));
+        // Whoever the person chose for the coding work gets it without another question.
+        assert!(after.iter().any(|name| name == "start_coding") && after.len() == before.len() + 1);
+    }
+
+    #[test]
+    fn the_answer_of_a_turn_is_a_tool_only_for_who_needs_it() {
+        let names = |reply| {
+            let list = listed(false, reply);
+            let names = list.as_array().unwrap().iter();
+            names
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(!names(false).iter().any(|name| name == REPLY));
+        assert_eq!(names(true).last().map(String::as_str), Some(REPLY));
+        let asked = request(REPLY, &json!({ "text": "Done." }), "ada").unwrap();
+        assert_eq!(asked.op, "bot.reply");
+        assert_eq!(
+            json!(asked.params),
+            json!({ "bot": "ada", "current": true, "text": "Done." })
+        );
+    }
+
+    #[test]
+    fn words_on_a_command_line_are_read_as_the_tool_takes_them() {
+        let words = |tool: &str, words: &[&str]| {
+            let words: Vec<_> = words.iter().map(|word| (*word).to_owned()).collect();
+            arguments(&find(tool).unwrap(), &words)
+        };
+        assert_eq!(
+            words(
+                "task",
+                &[
+                    "prompt=Do it = now",
+                    "description=It",
+                    "outlive_parent=true"
+                ]
+            ),
+            Ok(json!({ "prompt": "Do it = now", "description": "It", "outlive_parent": true }))
+        );
+        // Text that looks like a number stays text.
+        assert_eq!(words("remember", &["fact=42"]), Ok(json!({ "fact": "42" })));
+        assert_eq!(
+            words(
+                "ask_person",
+                &[
+                    "question=Which?",
+                    r#"options=[{"label":"A"},{"label":"B"}]"#
+                ]
+            )
+            .unwrap()["options"][1]["label"],
+            "B"
+        );
+        assert!(words("task", &["prompt"]).unwrap_err().contains("--json"));
+        assert!(words("task", &["text=x"]).unwrap_err().contains("prompt"));
+        assert!(
+            words("list_bots", &["a=b"])
+                .unwrap_err()
+                .contains("no arguments")
+        );
+        assert!(
+            words("task", &["outlive_parent=yes"])
+                .unwrap_err()
+                .contains("JSON")
+        );
+    }
+
+    #[test]
+    fn a_list_in_words_names_what_each_takes() {
+        let line = find("ask_bot").unwrap().line();
+        assert_eq!(
+            line,
+            "ask_bot\tbot question\tAsk another of the person's bots something, or give it something to do that it is for."
+        );
+        assert!(find("check_subagent").unwrap().line().contains("[id]"));
+    }
+}

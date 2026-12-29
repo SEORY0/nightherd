@@ -161,6 +161,7 @@ fn short(events: &[HarnessEvent]) -> Vec<String> {
             HarnessEvent::QuestionAsked { .. } => "question?".into(),
             HarnessEvent::TurnEnded { outcome, .. } => format!("end {outcome:?}"),
             HarnessEvent::Exited { code } => format!("exited {code:?}"),
+            HarnessEvent::Compacted => "compacted".into(),
             HarnessEvent::Status { .. } | HarnessEvent::Usage { .. } => return None,
         })
     };
@@ -411,7 +412,11 @@ fn a_message_changes_the_work_under_way() {
                 assert_eq!(events.last().unwrap(), "end Interrupted");
                 events = short(&open.turn());
                 assert_eq!(events[..2], ["turn m2", "accepted m2"]);
-                let sent = rig.log().pop().unwrap()["params"]["prompt"][0]["text"].clone();
+                let sent = rig.log().pop().unwrap();
+                let sent = match protocol {
+                    "claude" => &sent["message"]["content"],
+                    _ => &sent["params"]["prompt"][0]["text"],
+                };
                 let sent = sent.as_str().unwrap();
                 assert!(sent.starts_with("[nightherd]") && sent.ends_with("\n\nhello"));
             }
@@ -547,20 +552,28 @@ fn a_session_starts_as_it_was_told() {
 
 // What only some do
 
-/// claude looks at a message between tools. When it only writes, that is too late.
+/// claude would look at a message only between tools. So its turn is stopped
+/// for one, and it says so of itself.
 #[test]
-fn a_message_too_late_for_a_turn_begins_the_next() {
+fn claude_is_stopped_for_a_message_and_not_left_to_find_it() {
     let rig = Rig::new("claude");
     let open = rig.open();
-    open.session.send("m1", "late").unwrap();
+    assert_eq!(
+        open.session.capabilities().steer,
+        Steer::InterruptAndRedirect
+    );
+    open.session.send("m1", "slow").unwrap();
     open.begun();
     open.session.steer("m2", "hello").unwrap();
-    assert_eq!(short(&open.turn()), ["text Hel", "end Completed"]);
+    assert_eq!(short(&open.turn()).last().unwrap(), "end Interrupted");
+    // Nothing else can come between the stop and what stopped it.
     let between = open.session.send("m3", "hello");
     assert!(matches!(between, Err(HarnessError::Busy)));
     let next = short(&open.turn());
     assert_eq!(next[..2], ["turn m2", "accepted m2"]);
     assert_eq!(next.last().unwrap(), "end Completed");
+    let asked: Vec<_> = rig.log().iter().map(|line| line["request"]["subtype"].clone()).collect();
+    assert!(asked.contains(&json!("interrupt")), "{asked:?}");
 }
 
 #[test]

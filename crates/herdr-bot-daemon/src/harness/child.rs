@@ -63,6 +63,7 @@ struct Exit {
 pub struct Child {
     group: Arc<group::Group>,
     exit: Arc<Exit>,
+    pid: u32,
 }
 
 impl Child {
@@ -80,6 +81,7 @@ impl Child {
             .stderr(Stdio::piped());
         hide_console(&mut command);
         let (mut process, group) = group::spawn(&mut command)?;
+        let pid = process.id();
         let group = Arc::new(group);
         let stdin = process.stdin.take().expect("piped");
         let stdout = process.stdout.take().expect("piped");
@@ -126,7 +128,12 @@ impl Child {
                 exit.changed.notify_all();
             });
         }
-        Ok(Self { group, exit })
+        Ok(Self { group, exit, pid })
+    }
+
+    /// The process that was started. What it starts descends from it.
+    pub fn pid(&self) -> u32 {
+        self.pid
     }
 
     /// Whether it ended within `timeout`, and all it wrote was read.

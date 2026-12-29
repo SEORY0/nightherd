@@ -220,6 +220,12 @@ impl<R> Tracker<R> {
         });
     }
 
+    /// The harness made its conversation shorter.
+    pub fn compacted(&self) {
+        let _state = self.state();
+        self.emit(HarnessEvent::Compacted);
+    }
+
     /// Ends the turn, and with it whatever in it had no end of its own.
     pub fn end(&self, outcome: Outcome) {
         self.end_as(&mut self.state(), outcome);

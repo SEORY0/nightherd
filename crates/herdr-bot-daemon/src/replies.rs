@@ -25,15 +25,15 @@ pub const MAX_REPLY_BYTES: usize = 100_000;
 
 /// Tools of ours that no harness need ask for: they only look, ask another bot, or suggest what the person then
 /// decides about. Without this, a bot stands still at its first look into a skill while nobody is there.
-const HARMLESS: [&str; 11] = [
+const HARMLESS: [&str; 12] = [
     "ask_bot", "ask_person", "check_subagent", "list_bots", "list_channels", "list_routines", "post_to_channel", "propose_routine", "propose_skill",
-    "read_skill", "remember",
+    "read_skill", "remember", "reply",
 ];
 /// One more, once the person said who does the coding work.
 pub const CODING: &str = "start_coding";
 
 /// What a bot may use without a question in its terminal. claude has it from its settings (`launch_args`),
-/// and codex from what the tools say of themselves (`cli/mcp.rs`). `coding` is as in `Runs::Bot`.
+/// and codex from what the tools say of themselves (`tools::catalog`). `coding` is as in `Runs::Bot`.
 pub fn unasked(coding: bool) -> impl Iterator<Item = &'static str> {
     HARMLESS.into_iter().chain(coding.then_some(CODING))
 }

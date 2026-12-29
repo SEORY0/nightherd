@@ -704,6 +704,13 @@ impl Store {
         }
     }
 
+    /// The turn that an answer the bot hands in itself belongs to: the one its
+    /// harness named, or else the one the last message typed in began.
+    pub fn turn_now(&self, bot: &str) -> Option<Turn> {
+        let named = self.logs.get(bot).and_then(|log| log.turn.clone());
+        named.or_else(|| self.began(bot).map(|message| Turn { message_id: Some(message.message_id.clone()), mixed: false }))
+    }
+
     /// Whether a message may come from somebody outside (see `channels`), also
     /// through other bots and jobs.
     fn is_from_outside(&self, message: &Message) -> bool {

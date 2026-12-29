@@ -3,18 +3,41 @@
 //!
 //! Unix uses a domain socket. Windows prefers a named pipe and falls back to
 //! localhost TCP with the chosen port written next to the bot home.
+//!
+//! Who asks is part of each request ([`Peer`]). The control endpoint is the
+//! person's, and says which process is at its other end where the system
+//! tells. A bot that runs in a session of the daemon's has an endpoint of its
+//! own ([`SessionEndpoint`]): whatever arrives there is that bot's.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use crate::core::CoreClient;
 use crate::paths::BotHome;
 use crate::service::{Service, ServiceOptions};
+
+/// What a process of a bot's session has in its environment: where its own
+/// endpoint is. Commands and the MCP server ask there instead of at the home's.
+pub const ENDPOINT_VARIABLE: &str = "HERDR_BOT_ENDPOINT";
+
+/// Who a request comes from, as far as the way it came says so.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Peer {
+    /// This process itself: a command that runs without a daemon.
+    #[default]
+    Local,
+    /// The control endpoint. With the calling process and what started it, the
+    /// nearest first, where the system tells: empty when that process was gone
+    /// already. `None` where it does not tell.
+    Control(Option<Vec<u32>>),
+    /// The endpoint of a bot's session, and the key of that session.
+    Session { bot: String, key: String },
+}
 
 /// Far above the largest message; a longer request is cut off and refused.
 const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
@@ -202,6 +225,8 @@ fn open_when_free(
 
 /// Answers requests and delivers queued messages until `stop`.
 pub fn serve_service(service: Arc<Service>, stop: Arc<AtomicBool>) -> io::Result<()> {
+    // From here on its sessions get endpoints of their own.
+    service.served();
     let ended = Arc::new(AtomicBool::new(false));
     let flusher = {
         let (service, ended) = (service.clone(), ended.clone());
@@ -252,7 +277,22 @@ fn read_port_file(home: &BotHome) -> Option<u16> {
 pub fn call(home: &BotHome, request: &Request) -> io::Result<Response> {
     let line = serde_json::to_string(request)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let reply = call_raw(home, &line, request.timeout())?;
+    answer(call_raw(home, &line, request.timeout())?)
+}
+
+/// The same at the endpoint of a bot's session, by the address that
+/// [`SessionEndpoint::address`] gave.
+pub fn call_session(address: &str, request: &Request) -> io::Result<Response> {
+    let line = serde_json::to_string(request)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    #[cfg(unix)]
+    let reply = call_unix(std::path::Path::new(address), &line, request.timeout())?;
+    #[cfg(windows)]
+    let reply = call_named_pipe(address, &line, request.timeout())?;
+    answer(reply)
+}
+
+fn answer(reply: String) -> io::Result<Response> {
     if reply.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -265,13 +305,7 @@ pub fn call(home: &BotHome, request: &Request) -> io::Result<Response> {
 fn call_raw(home: &BotHome, line: &str, timeout: Duration) -> io::Result<String> {
     #[cfg(unix)]
     {
-        let mut stream = std::os::unix::net::UnixStream::connect(home.socket_path())?;
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-        writeln!(stream, "{line}")?;
-        let mut reply = String::new();
-        BufReader::new(stream).read_line(&mut reply)?;
-        Ok(reply)
+        call_unix(&home.socket_path(), line, timeout)
     }
     #[cfg(windows)]
     {
@@ -279,14 +313,25 @@ fn call_raw(home: &BotHome, line: &str, timeout: Duration) -> io::Result<String>
     }
 }
 
-fn serve_connection<S: io::Read + Write>(stream: &mut S, service: &Arc<Service>) {
+#[cfg(unix)]
+fn call_unix(path: &std::path::Path, line: &str, timeout: Duration) -> io::Result<String> {
+    let mut stream = std::os::unix::net::UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    writeln!(stream, "{line}")?;
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply)?;
+    Ok(reply)
+}
+
+fn serve_connection<S: io::Read + Write>(stream: &mut S, service: &Arc<Service>, peer: &Peer) {
     let mut reader = BufReader::new(io::Read::take(stream, MAX_REQUEST_BYTES));
     let mut line = String::new();
     if reader.read_line(&mut line).is_err() {
         return;
     }
     let response = match parse_request(&line) {
-        Ok(request) => service.handle_served(&request),
+        Ok(request) => service.handle_served_from(&request, peer),
         Err(error) => Response::err("bad_request", error),
     };
     let stream = reader.into_inner().into_inner();
@@ -316,7 +361,9 @@ fn serve_unix(service: &Arc<Service>, stop: Arc<AtomicBool>) -> io::Result<()> {
                 // macOS accepted sockets inherit the listener's nonblocking flag.
                 let _ = stream.set_nonblocking(false);
                 let service = service.clone();
-                std::thread::spawn(move || serve_connection(&mut stream, &service));
+                // Looked up now: once it has its answer the caller may be gone.
+                let peer = Peer::Control(crate::peer::of_socket(&stream).map(crate::peer::ancestors));
+                std::thread::spawn(move || serve_connection(&mut stream, &service, &peer));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(50))
@@ -326,6 +373,90 @@ fn serve_unix(service: &Arc<Service>, stop: Arc<AtomicBool>) -> io::Result<()> {
     }
     let _ = std::fs::remove_file(&path);
     Ok(())
+}
+
+/// A bot's own endpoint, for as long as its session lives: a socket in a
+/// private folder of the home on Unix, a named pipe on Windows. Every request
+/// that arrives there is the bot's, whatever it says of itself. Dropping it
+/// closes it.
+pub struct SessionEndpoint {
+    address: String,
+    stop: Arc<AtomicBool>,
+}
+
+impl SessionEndpoint {
+    /// `name` tells it from every other one, and cannot be guessed. `service`
+    /// answers the requests for as long as it is there.
+    pub fn open(home: &BotHome, service: Weak<Service>, bot: &str, key: &str, name: &str) -> io::Result<Self> {
+        let peer = Peer::Session { bot: bot.to_owned(), key: key.to_owned() };
+        let stop = Arc::new(AtomicBool::new(false));
+        #[cfg(unix)]
+        let address = {
+            use std::os::unix::net::UnixListener;
+
+            // Short: a socket's path has to fit in about a hundred bytes.
+            let dir = home.state_dir().join("ep");
+            crate::store::create_private_dir(&dir)?;
+            let path = dir.join(format!("{name}.sock"));
+            let listener = UnixListener::bind(&path)?;
+            listener.set_nonblocking(true)?;
+            let (stop, gone) = (stop.clone(), path.clone());
+            std::thread::Builder::new().name("nightherd-botd-session".into()).spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let Some(service) = service.upgrade() else { break };
+                            let peer = peer.clone();
+                            std::thread::spawn(move || serve_connection(&mut stream, &service, &peer));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(25)),
+                        Err(_) => break,
+                    }
+                }
+                let _ = std::fs::remove_file(gone);
+            })?;
+            path.to_string_lossy().into_owned()
+        };
+        #[cfg(windows)]
+        let address = {
+            use std::os::windows::io::{FromRawHandle, IntoRawHandle};
+
+            let address = format!("{}-{name}", home.pipe_name());
+            let wide_name = wide(&address);
+            // The first instance is made here, so that a name that is taken fails now.
+            let first = create_named_pipe_instance(&wide_name, true)?;
+            // A handle is no `Send`; a file is.
+            let first = unsafe { std::fs::File::from_raw_handle(first as _) };
+            wake_pipe_on_stop(address.clone(), stop.clone());
+            let stop = stop.clone();
+            let each: PipeClients = Arc::new(move |mut file: std::fs::File| {
+                if let Some(service) = service.upgrade() {
+                    serve_connection(&mut file, &service, &peer);
+                }
+                file
+            });
+            std::thread::Builder::new().name("nightherd-botd-session".into()).spawn(move || {
+                let _ = pipe_loop(first.into_raw_handle() as _, &wide_name, &stop, &each);
+            })?;
+            address
+        };
+        Ok(Self { address, stop })
+    }
+
+    /// What [`call_session`] takes, and [`ENDPOINT_VARIABLE`] holds.
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+}
+
+impl Drop for SessionEndpoint {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // At once, not when its thread looks next: nobody finds it any more.
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&self.address);
+    }
 }
 
 #[cfg(windows)]
@@ -365,7 +496,8 @@ fn serve_localhost(service: &Arc<Service>, stop: Arc<AtomicBool>) -> io::Result<
             Ok((mut stream, _)) => {
                 let _ = stream.set_nonblocking(false);
                 let service = service.clone();
-                std::thread::spawn(move || serve_connection(&mut stream, &service));
+                // TCP does not say which process connected.
+                std::thread::spawn(move || serve_connection(&mut stream, &service, &Peer::Control(None)));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(50))
@@ -440,13 +572,18 @@ fn create_named_pipe_instance(
     Ok(handle)
 }
 
+/// What is done with each client of a pipe. It gives the pipe back, to be
+/// flushed and closed.
 #[cfg(windows)]
-fn serve_named_pipe_client(mut file: std::fs::File, service: &Arc<Service>) {
+type PipeClients = Arc<dyn Fn(std::fs::File) -> std::fs::File + Send + Sync>;
+
+#[cfg(windows)]
+fn serve_named_pipe_client(file: std::fs::File, each: &PipeClients) {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::FlushFileBuffers;
     use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
 
-    serve_connection(&mut file, service);
+    let file = each(file);
     let handle = file.as_raw_handle();
     // Wait until the client has read the reply; otherwise Windows reports
     // ERROR_PIPE_NOT_CONNECTED (233) on the next request.
@@ -463,16 +600,35 @@ fn serve_named_pipe(
     stop: Arc<AtomicBool>,
     started: Arc<AtomicBool>,
 ) -> io::Result<()> {
+    let home = service.home();
+    let name = wide(&home.pipe_name());
+    wake_pipe_on_stop(home.pipe_name(), stop.clone());
+    let handle = create_named_pipe_instance(&name, true)?;
+    started.store(true, Ordering::Relaxed);
+    eprintln!("nightherd-botd {} serving {}", crate::VERSION, home.pipe_name());
+    let service = service.clone();
+    let each: PipeClients = Arc::new(move |mut file: std::fs::File| {
+        // Looked up now: once it has its answer the caller may be gone.
+        let peer = Peer::Control(crate::peer::of_pipe(&file).map(crate::peer::ancestors));
+        serve_connection(&mut file, &service, &peer);
+        file
+    });
+    pipe_loop(handle, &name, &stop, &each)
+}
+
+/// Takes the clients of a pipe one after the other, from its first instance
+/// on, until `stop`.
+#[cfg(windows)]
+fn pipe_loop(
+    mut handle: windows_sys::Win32::Foundation::HANDLE,
+    name: &[u16],
+    stop: &AtomicBool,
+    each: &PipeClients,
+) -> io::Result<()> {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, DisconnectNamedPipe};
 
-    let home = service.home();
-    let name = wide(&home.pipe_name());
-    wake_pipe_on_stop(home.pipe_name(), stop.clone());
-    let mut handle = create_named_pipe_instance(&name, true)?;
-    started.store(true, Ordering::Relaxed);
-    eprintln!("nightherd-botd {} serving {}", crate::VERSION, home.pipe_name());
     loop {
         if stop.load(Ordering::Relaxed) {
             unsafe { CloseHandle(handle) };
@@ -504,17 +660,17 @@ fn serve_named_pipe(
         }
         // Create the next listener while this connected instance is still open,
         // so a fast worker cannot drop the last pipe name.
-        let next = match create_named_pipe_instance(&name, false) {
+        let next = match create_named_pipe_instance(name, false) {
             Ok(next) => next,
             Err(err) => {
                 let file = unsafe { std::fs::File::from_raw_handle(handle as _) };
-                serve_named_pipe_client(file, service);
+                serve_named_pipe_client(file, each);
                 return Err(err);
             }
         };
-        let service = service.clone();
+        let each = each.clone();
         let file = unsafe { std::fs::File::from_raw_handle(handle as _) };
-        std::thread::spawn(move || serve_named_pipe_client(file, &service));
+        std::thread::spawn(move || serve_named_pipe_client(file, &each));
         handle = next;
     }
 }

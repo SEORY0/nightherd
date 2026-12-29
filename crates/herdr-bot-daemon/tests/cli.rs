@@ -16,6 +16,10 @@ fn bin(home: &Path) -> Command {
         .env("HERDR_BOT_HOME", home)
         .env("HERDR_BOT_HC", home.join("no-hc-here"))
         .current_dir(home);
+    // The tests may themselves run in a terminal of herdr-core, or in a bot's session.
+    for said in ["HC_TERMINAL_ID", "HERDR_BOT_SESSION", "HERDR_BOT_ENDPOINT"] {
+        command.env_remove(said);
+    }
     command
 }
 
@@ -80,7 +84,9 @@ fn memory_and_skills_from_the_command_line() {
     let home = tmp.path();
     text(home, &["bot", "create", "ada", "--memory-updates", "auto", "--reflect-every", "5"]);
     assert_eq!(json(home, &["bot", "show", "ada"])["bot"]["reflect_every"], 5);
-    assert!(text(home, &["bot", "context", "ada"]).starts_with("nothing"));
+    // Without a persona, memory or skills there is still how any bot works, and its tools.
+    let bare = text(home, &["bot", "context", "ada"]);
+    assert!(bare.starts_with("# How you work") && bare.contains("# Tools in Nightherd") && !bare.contains("# Who you are"), "{bare}");
     text(home, &["soul", "write", "ada", "You are Ada."]);
     text(home, &["memory", "propose", "ada", "--add", "--summary", "--summary=why"]);
     assert_eq!(json(home, &["memory", "show", "ada"])["text"], "- --summary\n");
@@ -132,7 +138,8 @@ fn harnesses_from_the_command_line() {
         assert!(list.contains(line), "{line:?} in {list}");
     }
     let body = json(home, &["harness", "list"]);
-    assert_eq!(body["harnesses"][0]["capabilities"]["steer"], "native");
+    // claude would look at a message only between tools, so it is stopped for one.
+    assert_eq!(body["harnesses"][0]["capabilities"]["steer"], "interrupt_and_redirect");
     assert_eq!(body["harnesses"].as_array().unwrap().last().unwrap()["capabilities"], Value::Null);
     assert_eq!(body["problems"][0]["id"], "bad");
     for wrong in [&["harness"][..], &["harness", "list", "claude"], &["harness", "eat"]] {
@@ -709,7 +716,10 @@ esac
         assert!(start.elapsed() < Duration::from_secs(20));
         thread::sleep(Duration::from_millis(100));
     }
-    assert_eq!(std::fs::read_to_string(tmp.path().join("got")).unwrap(), "do it\n");
+    // A terminal that was there before is told how a bot works with its first message.
+    let got = std::fs::read_to_string(tmp.path().join("got")).unwrap();
+    assert!(got.starts_with("[herdr] Who you are, what you remember and which skills you have:\n\n# How you work\n"), "{got}");
+    assert!(got.ends_with("\n\n[herdr] The message:\n\ndo it\n"), "{got}");
 }
 
 #[cfg(unix)]
@@ -754,4 +764,99 @@ fn a_job_for_the_cloud_is_handed_over_once() {
     assert!(!out.status.success());
     let task = json(&home, &["task", "show", &id])["task"].clone();
     assert!(task["state"] == "failed" && task["error"].as_str().unwrap().contains("did not start a session"), "{task}");
+}
+
+#[test]
+fn a_bot_runs_the_daemons_tools_from_its_shell() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    text(home, &["bot", "create", "ada", "--driver", "terminal", "--memory-updates", "auto"]);
+    text(home, &["bot", "create", "bob", "--driver", "terminal", "--about", "finds papers"]);
+    let exit = |args: &[&str]| run(home, args).status.code();
+
+    // The same tools as by MCP, and the one for the answer of a turn.
+    let list = text(home, &["tool", "list"]);
+    assert!(list.contains("ask_bot\tbot question\tAsk another of the person's bots"), "{list}");
+    assert!(list.contains("\ncheck_subagent\t[id]\t") && list.contains("\nreply\ttext\t"), "{list}");
+    let listed = json(home, &["tool", "list"]);
+    assert_eq!(listed["tools"].as_array().unwrap().len(), list.lines().count());
+    assert_eq!(listed["tools"][0]["inputSchema"]["required"], json!(["prompt", "description"]));
+    assert_eq!(json(home, &["tool", "list"]), listed);
+    let also = run(home, &["tool", "list", "--json"]);
+    assert_eq!(serde_json::from_slice::<Value>(&also.stdout).unwrap(), listed);
+
+    // With words, with JSON, and with JSON from standard input.
+    assert_eq!(text(home, &["tool", "remember", "fact=Likes tea = green", "--bot", "ada"]), "Remembered.\n");
+    assert_eq!(json(home, &["memory", "show", "ada"])["text"], "- Likes tea = green\n");
+    assert_eq!(text(home, &["tool", "list_bots", "--bot", "ada"]), "bob\tname: bob; is for: finds papers\n");
+    let asked = text(home, &["tool", "ask_bot", "--json", r#"{"bot":"bob","question":"Anything new?"}"#, "--bot=ada"]);
+    assert!(asked.starts_with("Asked bob."), "{asked}");
+    let waits = &json(home, &["queue", "list", "--bot", "bob"])["messages"][0];
+    assert_eq!((&waits["from"], &waits["kind"], &waits["text"]), (&json!("ada"), &json!("question"), &json!("Anything new?")));
+    let mut piped = bin(home);
+    piped.args(["tool", "remember", "--json", "-", "--bot", "ada"]).stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut piped = piped.spawn().unwrap();
+    piped.stdin.take().unwrap().write_all(br#"{"fact": "--json"}"#).unwrap();
+    assert_eq!(piped.wait_with_output().unwrap().stdout, b"Remembered.\n");
+    let shown = json(home, &["tool", "list_bots", "--bot", "ada"]);
+    assert_eq!((&shown["tool"], &shown["result"]["bots"][1]["id"]), (&json!("list_bots"), &json!("bob")));
+    assert!(shown["text"].as_str().unwrap().starts_with("bob\t"));
+
+    // What is wrong with a call is said before anything is asked.
+    let wrong: [&[&str]; 8] = [
+        &["tool"],
+        &["tool", "nope", "--bot", "ada"],
+        &["tool", "task", "prompt=x", "--bot", "ada"],
+        &["tool", "remember", "note=x", "--bot", "ada"],
+        &["tool", "remember", "--json", "[1]", "--bot", "ada"],
+        &["tool", "remember", "--json", "{}", "fact=x", "--bot", "ada"],
+        &["tool", "remember", "fact=x", "--robot", "ada"],
+        // It is a bot that runs these, and nobody says which.
+        &["tool", "remember", "fact=x"],
+    ];
+    for args in wrong {
+        assert_eq!(exit(args), Some(2), "{args:?}");
+    }
+    let unknown = run(home, &["tool", "remember", "fact=x", "--bot", "eve"]);
+    assert_eq!(unknown.status.code(), Some(1), "{unknown:?}");
+
+    // What says it is of a session that is over is not the person, and no bot either.
+    let mut over = bin(home);
+    over.env("HERDR_BOT_SESSION", "session:ada:0123").env("HERDR_BOT_ENDPOINT", home.join("gone.sock"));
+    let over = over.args(["tool", "remember", "fact=x", "--bot", "bob"]).output().unwrap();
+    assert_eq!(over.status.code(), Some(1), "{over:?}");
+    assert!(String::from_utf8_lossy(&over.stderr).contains("session that is over"), "{over:?}");
+
+    // The same through a daemon, which sees for itself that this is no bot's process.
+    let _daemon = Daemon::start(home);
+    assert_eq!(text(home, &["tool", "remember", "fact=Daily", "--bot", "ada"]), "Remembered.\n");
+    // And what is the person's alone is still theirs there.
+    assert!(text(home, &["bot", "update", "ada", "--about", "x"]).starts_with("updated ada"));
+    text(home, &["soul", "write", "ada", "You are Ada."]);
+    assert_eq!(json(home, &["soul", "show", "ada"])["text"], "You are Ada.");
+}
+
+#[test]
+fn a_bot_hands_in_the_answer_of_its_turn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    text(home, &["bot", "create", "ada", "--driver", "terminal"]);
+    let said = text(home, &["reply", "Done.", "--bot", "ada"]);
+    assert!(said.starts_with("Taken as your answer for this turn."), "{said}");
+    // The way a harness's hook records one is as it was.
+    let id = text(home, &["reply", "ada", "--", "--by hand"]);
+    assert!(id.starts_with("m-"), "{id}");
+    let history = json(home, &["history", "ada"]);
+    let replies: Vec<_> = history["entries"].as_array().unwrap().iter().map(|entry| &entry["message"]).collect();
+    assert_eq!(replies.len(), 2, "{history}");
+    assert_eq!((&replies[0]["kind"], &replies[0]["text"]), (&json!("reply"), &json!("Done.")));
+    assert_eq!(replies[1]["text"], "--by hand");
+    assert_eq!(text(home, &["tool", "reply", "text=Again.", "--bot", "ada"]), said);
+    // Nobody says whose answer it is.
+    assert_eq!(run(home, &["reply", "Done."]).status.code(), Some(2));
+    assert_eq!(run(home, &["reply", "ada", "Done.", "--bot", "ada"]).status.code(), Some(2));
+    let help = text(home, &["--help"]);
+    for line in ["reply <text>", "tool list", "tool <name> [--json '<arguments>' | <argument>=<value>...]"] {
+        assert!(help.contains(line), "{line}");
+    }
 }

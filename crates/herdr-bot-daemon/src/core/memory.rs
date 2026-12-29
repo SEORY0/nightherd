@@ -22,6 +22,8 @@ pub struct MemoryState {
     pub start_error: Option<CoreError>,
     /// What the next look of `watch` passes on.
     pub events: Vec<CoreEvent>,
+    /// The processes of terminals, by their addresses, for those that have one.
+    pub pids: BTreeMap<String, u32>,
 }
 
 pub struct MemoryTerminal {
@@ -135,6 +137,12 @@ impl CoreClient for MemoryCore {
             ended.extend(children.map(|(address, _)| address.clone()));
         }
         Ok(())
+    }
+
+    fn processes(&self) -> Result<Vec<super::Process>, CoreError> {
+        let state = self.up()?;
+        let known = state.pids.iter().filter_map(|(address, pid)| Some((*pid, state.terminals.get(address)?.launch.labels.clone())));
+        Ok(known.collect())
     }
 
     fn watch(&self, each: &mut dyn FnMut(Option<CoreEvent>) -> bool) -> Result<(), CoreError> {

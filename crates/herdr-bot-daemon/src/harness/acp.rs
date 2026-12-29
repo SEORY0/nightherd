@@ -18,10 +18,6 @@ use crate::config::Autonomy;
 
 const VERSION: u64 = 1;
 const AUTH_REQUIRED: i64 = -32000;
-/// How long a turn has to stop before a message that redirects it.
-const REDIRECT_WAIT: Duration = Duration::from_secs(10);
-/// Comes before a message that stopped a turn.
-const REDIRECTED: &str = "[nightherd] This message came while you were working, and stopped you. Take it into account and carry on with your work:";
 
 pub struct AcpAdapter {
     /// Ways to sign in that need nobody, such as with a token that is already
@@ -64,7 +60,11 @@ impl HarnessAdapter for AcpAdapter {
         let rpc = &shared.rpc;
         let hello = json!({
             "protocolVersion": VERSION,
-            "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
+            // With `compaction` it says when it made the conversation shorter.
+            "clientCapabilities": {
+                "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false,
+                "session": { "compaction": {} },
+            },
             "clientInfo": { "name": "nightherd", "title": "Nightherd", "version": crate::VERSION },
         });
         let agent = rpc.call("initialize", hello, START_WAIT)?;
@@ -88,6 +88,7 @@ impl HarnessAdapter for AcpAdapter {
             let mut state = shared.state.lock().unwrap();
             state.session = id.clone();
             state.begun = spec.resume.is_some();
+            state.servers = spec.mcp.iter().map(|server| server.name.clone()).collect();
             // One that is resumed has it already.
             let prompt = spec.prompt.as_ref().filter(|_| spec.resume.is_none());
             state.prompt = prompt.map(|prompt| prompt.text.clone());
@@ -293,6 +294,8 @@ struct State {
     part: String,
     /// Tools it announced and has not used yet: more about them may follow.
     announced: HashMap<String, Value>,
+    /// The names of the MCP servers it was given.
+    servers: Vec<String>,
 }
 
 impl Shared {
@@ -351,6 +354,7 @@ impl Shared {
                 }
             }
             "tool_call_update" => self.tool_update(state, update),
+            "compaction_update" if update["status"] == "completed" => self.tracker.compacted(),
             _ => {}
         }
     }
@@ -400,8 +404,17 @@ impl Shared {
     fn asked(&self, id: Value, params: &Value) {
         let mut state = self.state.lock().unwrap();
         self.heard(&mut state);
-        let call = &params["toolCall"];
-        self.tool_started(&mut state, call);
+        // What it said of the call before, and what it says now.
+        let asked = &params["toolCall"];
+        let id_of_call = asked["toolCallId"].as_str().unwrap_or_default();
+        let mut call = state.announced.get(id_of_call).cloned().unwrap_or_else(|| json!({}));
+        for key in ["toolCallId", "name", "title", "kind", "rawInput"] {
+            if !asked[key].is_null() {
+                call[key] = asked[key].clone();
+            }
+        }
+        let call = &call;
+        self.tool_started(&mut state, asked);
         // Too late: the turn it belongs to was stopped.
         if self.tracker.state().turn.is_none() {
             self.rpc.answer(&id, cancelled());
@@ -410,7 +423,7 @@ impl Shared {
         let req = key(&id);
         let event = HarnessEvent::ApprovalRequested {
             req: req.clone(),
-            tool: tool_name(call),
+            tool: mcp_tool(call, &state.servers).unwrap_or_else(|| tool_name(call)),
             args: args(call),
             reason: call["title"].as_str().map(str::to_owned),
         };
@@ -471,6 +484,31 @@ fn tool_name(call: &Value) -> String {
         .iter()
         .find_map(|key| call[*key].as_str());
     name.unwrap_or("tool").into()
+}
+
+/// A tool of an MCP server that the session was given, under the name that
+/// claude and codex have for it: `mcp__<server>__<tool>`. ACP has no field for
+/// it, and each agent writes it its own way into the name or the title. Only
+/// those ways count that leave nothing over, and only for a call that is not
+/// one of the agent's own kinds, such as running a command.
+fn mcp_tool(call: &Value, servers: &[String]) -> Option<String> {
+    let own_kind = call["kind"].as_str().is_some_and(|kind| kind != "other");
+    if own_kind {
+        return None;
+    }
+    let names = ["name", "title"].into_iter().filter_map(|key| call[key].as_str());
+    names
+        .flat_map(|name| servers.iter().map(move |server| (name.trim(), server)))
+        .find_map(|(name, server)| {
+            let tool = name
+                .strip_prefix(&format!("mcp__{server}__"))
+                .or_else(|| ["__", "_", ".", "/", ":"].iter().find_map(|between| name.strip_prefix(&format!("{server}{between}"))))
+                .or_else(|| name.strip_suffix(&format!(" ({server} MCP Server)")))
+                .or_else(|| name.strip_suffix(&format!(" ({server})")))?;
+            let tool = tool.trim_start();
+            let plain = !tool.is_empty() && tool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            plain.then(|| format!("mcp__{server}__{tool}"))
+        })
 }
 
 fn args(call: &Value) -> Value {
@@ -567,6 +605,10 @@ impl Session for AcpSession {
         state.begun.then(|| state.session.clone())
     }
 
+    fn pid(&self) -> Option<u32> {
+        Some(self.child.pid())
+    }
+
     fn close(&self) -> Result<(), HarnessError> {
         self.shared.rpc.out.close();
         if self.child.wait(GRACE) || self.child.stop(GRACE) {
@@ -606,5 +648,22 @@ mod tests {
             params,
             json!({ "configId": "how", "value": "accept-edits" })
         );
+    }
+
+    #[test]
+    fn a_tool_of_the_daemon_is_known_by_each_agents_name_for_it() {
+        let servers = ["herdr".to_owned()];
+        let named = |call: Value| mcp_tool(&call, &servers);
+        let own = Some("mcp__herdr__read_skill".to_owned());
+        for name in ["mcp__herdr__read_skill", "herdr_read_skill", "herdr__read_skill", "herdr.read_skill", "herdr/read_skill", "herdr: read_skill"] {
+            assert_eq!(named(json!({ "name": name })), own, "{name}");
+            assert_eq!(named(json!({ "title": name, "kind": "other" })), own, "{name}");
+        }
+        assert_eq!(named(json!({ "title": "read_skill (herdr MCP Server)" })), own);
+        // A command is no tool of the daemon's, whatever it is called.
+        assert_eq!(named(json!({ "title": "herdr_read_skill", "kind": "execute" })), None);
+        for other in ["herdr_read_skill --force", "read_skill", "x_herdr_read_skill", "herdr_", "other_read_skill"] {
+            assert_eq!(named(json!({ "title": other })), None, "{other}");
+        }
     }
 }

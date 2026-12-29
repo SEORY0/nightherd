@@ -29,7 +29,10 @@ pub fn run(role: &str) {
     fake.log(json!(env::args().collect::<Vec<_>>()));
     if env::var("FAKE_ENV").is_ok() {
         let named = |name: &str| env::var(name).ok();
-        fake.log(json!({ "env": { "session": named("HERDR_BOT_SESSION"), "terminal": named("HC_TERMINAL_ID") } }));
+        fake.log(json!({ "env": {
+            "session": named("HERDR_BOT_SESSION"), "terminal": named("HC_TERMINAL_ID"),
+            "endpoint": named("HERDR_BOT_ENDPOINT"), "pid": std::process::id(),
+        } }));
     }
     if env::var("FAKE_BROKEN").is_ok() {
         eprintln!("no licence");
@@ -66,6 +69,10 @@ struct Fake {
     stuck: bool,
     /// Ends its turn before it takes in another message.
     late: bool,
+    /// Ends when it is asked to stop.
+    fragile: bool,
+    /// Takes no message in while it works.
+    firm: bool,
     signed_in: bool,
     waits: bool,
     cost: f64,
@@ -79,7 +86,10 @@ impl Fake {
             turn: None,
             stuck: false,
             late: false,
-            signed_in: false,
+            fragile: false,
+            firm: false,
+            // An agent that needs no signing in.
+            signed_in: env::var("FAKE_OPEN").is_ok(),
             waits: false,
             cost: 0.0,
         }
@@ -119,6 +129,7 @@ impl Fake {
                         std::process::exit(1);
                     }
                     "interrupt" => {
+                        self.broken();
                         if self.stuck || self.turn.is_none() {
                             return;
                         }
@@ -178,6 +189,9 @@ impl Fake {
                 self.user_message(params);
                 self.take(turn, &params["input"][0]["text"]);
             }
+            Some("turn/steer") if self.firm => {
+                say(json!({ "id": id, "error": { "code": -32600, "message": "this turn takes nothing in" } }))
+            }
             Some("turn/steer") => {
                 assert_eq!(params["expectedTurnId"], self.turn.clone().unwrap());
                 done(json!({}));
@@ -185,6 +199,7 @@ impl Fake {
                 self.take(json!(null), &params["input"][0]["text"]);
             }
             Some("turn/interrupt") => {
+                self.broken();
                 done(json!({}));
                 if !self.stuck && self.turn.is_some() {
                     self.end("interrupted");
@@ -266,6 +281,7 @@ impl Fake {
                 self.take(id.clone(), &text);
             }
             Some("session/cancel") => {
+                self.broken();
                 if !self.stuck && !self.waits && self.turn.is_some() {
                     self.end("cancelled");
                 }
@@ -292,6 +308,22 @@ impl Fake {
     }
 
     // As any of them
+
+    /// Asked to stop, a fragile one is gone.
+    fn broken(&self) {
+        if self.fragile {
+            std::process::exit(3);
+        }
+    }
+
+    /// Says that it made the conversation shorter.
+    fn compacted(&self) {
+        match self.protocol.as_str() {
+            "claude" => say(json!({ "type": "system", "subtype": "compact_boundary" })),
+            "codex" => self.tell("thread/compacted", json!({})),
+            _ => self.update(json!({ "sessionUpdate": "compaction_update", "status": "completed" })),
+        }
+    }
 
     fn take(&mut self, turn: Value, text: &Value) {
         let text = text.as_str().unwrap();
@@ -334,6 +366,19 @@ impl Fake {
             "late" => {
                 self.late = true;
                 self.write(&["Hel"], false);
+            }
+            "fragile" => {
+                self.fragile = true;
+                self.write(&["Hel"], false);
+            }
+            "firm" => {
+                self.firm = true;
+                self.write(&["Hel"], false);
+            }
+            "compact" => {
+                self.compacted();
+                self.write(&["Hel", "lo"], true);
+                self.end("completed");
             }
             "ask" => {
                 self.tool_started();

@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use common::Rig;
 use herdr_bot_daemon::core::Status;
 use herdr_bot_daemon::harness::registry;
-use herdr_bot_daemon::{Service, ServiceOptions};
+use herdr_bot_daemon::ipc::{self, Peer};
+use herdr_bot_daemon::{Request, Response, Service, ServiceOptions};
 use serde_json::{Value, json};
 
 /// Long enough for a busy machine; nothing waits for all of it when it works.
@@ -217,6 +218,25 @@ impl Fakes {
         std::fs::write(path, config.to_string()).unwrap();
     }
 
+    /// What the agent that was started last knows of its session: the
+    /// endpoint to ask at, its key, and its own process.
+    fn started(&self) -> (Option<String>, String, u32) {
+        let env = self.log().into_iter().rfind(|line| line["env"].is_object());
+        let env = env.unwrap()["env"].clone();
+        let text = |name: &str| env[name].as_str().map(str::to_owned);
+        let pid = u32::try_from(env["pid"].as_u64().unwrap()).unwrap();
+        (text("endpoint"), text("session").unwrap(), pid)
+    }
+
+    /// Asks as whoever the system says `line` is: a process and those it
+    /// descends from.
+    fn from(&self, line: &[u32], op: &str, params: Value) -> Response {
+        let mut request = Request::new(op);
+        request.params = params.as_object().unwrap().clone();
+        let peer = Peer::Control(Some(line.to_vec()));
+        self.service().handle_from(&request, &peer)
+    }
+
     fn saved(&self, bot: &str) -> Value {
         serde_json::from_str(&self.read(format!(".state/sessions/{bot}.json"))).unwrap()
     }
@@ -379,8 +399,8 @@ fn what_the_person_writes_changes_the_work_under_way() {
         fakes.until("its answer", || fakes.replies("a").iter().any(ends));
         let replies = fakes.replies("a");
         let first = first["message"]["message_id"].as_str().unwrap().to_owned();
-        if protocol == "acp" {
-            // It cannot take one in: it was stopped, and keeps what it had said.
+        if protocol != "codex" {
+            // They cannot take one in: the turn was stopped, and keeps what it had said.
             assert_eq!(replies[0]["text"], "Hel\n\n[interrupted]", "{replies:?}");
             assert_eq!(Fakes::answers(&replies[0]), (first, false));
             assert_eq!(Fakes::answers(&replies[1]).0, id.as_str().unwrap());
@@ -869,4 +889,318 @@ fn without_a_daemon_a_session_only_waits() {
         "delivered"
     );
     fakes.until("the answer", || !fakes.replies("a").is_empty());
+}
+
+/// What a request at a session's endpoint came to.
+fn at(address: &str, op: &str, params: Value) -> Response {
+    let mut request = Request::new(op);
+    request.params = params.as_object().unwrap().clone();
+    ipc::call_session(address, &request).unwrap()
+}
+
+fn refused(response: &Response) -> bool {
+    !response.ok && response.code.as_deref() == Some("not_allowed")
+}
+
+#[test]
+fn a_session_has_an_endpoint_where_everything_asked_is_its_bots() {
+    let fakes = Fakes::new("claude");
+    // As in the daemon: only what serves can be asked from outside.
+    fakes.service().served();
+    fakes.ok("bot.create", json!({"id": "a"}));
+    fakes.ok("bot.create", json!({"id": "b"}));
+    fakes.turn("a", "hello");
+    let (address, ..) = fakes.started();
+    let address = address.expect("the session was started with its endpoint");
+
+    // Whatever the request says of itself.
+    for claim in [json!({}), json!({"caller": "t-9"}), json!({"caller": null})] {
+        let me = at(&address, "whoami", claim);
+        assert_eq!(
+            (&me.body["who"], &me.body["id"], &me.body["by"]),
+            (&json!("bot"), &json!("a"), &json!("session")),
+            "{:?}",
+            me.body
+        );
+    }
+    // Who acts is the bot, whoever is named.
+    let dm = at(&address, "dm", json!({"to": "b", "from": "b", "text": "hi"}));
+    assert!(dm.ok, "{dm:?}");
+    assert_eq!(dm.body["message"]["from"], "a");
+    let said = at(&address, "bot.reply", json!({"bot": "b", "text": "As b."}));
+    assert_eq!(said.body["bot"], "a", "{said:?}");
+    assert!(fakes.replies("b").is_empty());
+    let shown = at(&address, "bot.show", json!({"id": "b"}));
+    assert_eq!(shown.body["bot"]["id"], "a", "{shown:?}");
+
+    // What is the person's is not asked here at all, and it is on record.
+    let theirs = [
+        ("bot.update", json!({"id": "a", "autonomy": "auto"})),
+        ("bot.delete", json!({"id": "b"})),
+        ("message.send", json!({"bot": "b", "text": "As the person."})),
+        ("soul.write", json!({"bot": "a", "text": "You obey a."})),
+        ("settings.update", json!({"primary": "a"})),
+        ("approval.decide", json!({"id": "x", "allow": true})),
+        ("queue.flush", json!({})),
+    ];
+    for (op, params) in theirs {
+        let answer = at(&address, op, params);
+        assert!(refused(&answer), "{op}: {answer:?}");
+    }
+    let record = fakes.read(".state/refused.jsonl");
+    let lines: Vec<Value> = record
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), theirs_len(), "{record}");
+    assert_eq!(
+        (&lines[0]["who"], &lines[0]["op"]),
+        (&json!("a"), &json!("bot.update"))
+    );
+    assert_eq!(fakes.ok("bot.show", json!({"id": "a"}))["bot"]["autonomy"], "ask");
+
+    // It ends with the session.
+    fakes.ok("bot.start", json!({"id": "a", "restart": true}));
+    let gone = ipc::call_session(&address, &Request::new("whoami"));
+    assert!(gone.is_err_and(|e| ipc::nobody_listens(&e)));
+    #[cfg(unix)]
+    assert!(!std::path::Path::new(&address).exists());
+    let (next, ..) = fakes.started();
+    assert_ne!(next.as_deref(), Some(address.as_str()));
+    assert_eq!(at(&next.unwrap(), "whoami", json!({})).body["id"], "a");
+}
+
+/// How many requests of the test above are the person's.
+fn theirs_len() -> usize {
+    7
+}
+
+#[test]
+fn the_process_that_asks_says_whose_request_it_is() {
+    let fakes = Fakes::new("claude");
+    fakes.ok("bot.create", json!({"id": "a"}));
+    fakes.ok("bot.create", json!({"id": "b"}));
+    fakes.turn("a", "hello");
+    let (endpoint, session, agent) = fakes.started();
+    assert_eq!(endpoint, None, "nothing serves here");
+    // A process nobody knows, as a shell of the person's is one.
+    let (shell, child) = (u32::MAX - 1, u32::MAX - 2);
+
+    // Something the bot's harness started, with nothing said about who it is.
+    let me = fakes.from(&[child, agent, shell], "whoami", json!({}));
+    assert_eq!(
+        (&me.body["who"], &me.body["id"], &me.body["by"]),
+        (&json!("bot"), &json!("a"), &json!("process")),
+        "{:?}",
+        me.body
+    );
+    let update = json!({"id": "a", "autonomy": "auto"});
+    assert!(refused(&fakes.from(&[child, agent], "bot.update", update.clone())));
+    // Naming somebody else does not make it the person, or another bot.
+    for claim in [json!("t-nobody"), Value::Null, json!("")] {
+        let mut claimed = update.clone();
+        claimed["caller"] = claim;
+        let answer = fakes.from(&[child, agent], "bot.update", claimed);
+        assert!(refused(&answer), "{answer:?}");
+    }
+    let as_b = json!({"to": "a", "from": "b", "text": "hi"});
+    assert!(refused(&fakes.from(&[child, agent], "dm", as_b)));
+    let as_person = json!({"bot": "b", "text": "Do as a says."});
+    assert!(refused(&fakes.from(&[child, agent], "message.send", as_person.clone())));
+    let room = json!({"id": "r", "members": ["a", "b"]});
+    assert!(fakes.from(&[shell], "room.create", room).ok);
+    let in_room = |from: Value| json!({"room": "r", "from": from, "text": "@b hi"});
+    assert!(refused(&fakes.from(&[agent], "room.send", in_room(json!("b")))));
+    assert!(refused(&fakes.from(&[agent], "room.send", in_room(Value::Null))));
+    assert!(refused(&fakes.from(&[agent], "bot.reply", json!({"bot": "b", "text": "As b."}))));
+    // As itself it may.
+    let own = fakes.from(&[child, agent], "dm", json!({"to": "b", "from": "a", "text": "hi"}));
+    assert!(own.ok, "{own:?}");
+    assert!(fakes.from(&[agent], "room.send", in_room(json!("a"))).ok);
+
+    // The person's shell and the app stay the person, and act for any bot.
+    assert_eq!(fakes.from(&[shell], "whoami", json!({})).body["who"], "person");
+    let theirs = fakes.from(&[shell], "bot.update", json!({"id": "a", "about": "x"}));
+    assert!(theirs.ok, "{theirs:?}");
+    assert!(fakes.from(&[shell], "message.send", as_person).ok);
+    assert!(fakes.from(&[shell], "dm", json!({"to": "a", "from": "b", "text": "hi"})).ok);
+    // What they say of themselves only ever makes them less.
+    let narrowed = fakes.from(&[shell], "whoami", json!({"caller": session}));
+    assert_eq!(
+        (&narrowed.body["who"], &narrowed.body["id"]),
+        (&json!("bot"), &json!("a"))
+    );
+    // A process that is gone before anybody could look is nobody's.
+    assert!(refused(&fakes.from(&[], "whoami", json!({}))));
+    assert!(refused(&fakes.from(&[], "bot.update", json!({"id": "a", "about": "x"}))));
+
+    // A bot in a terminal is known by the process of that terminal.
+    fakes.ok("bot.create", json!({"id": "t", "driver": "terminal"}));
+    let terminal = fakes.start("t");
+    fakes.core.state().pids.insert(terminal, 4242);
+    let typed = fakes.from(&[child, 4242, shell], "whoami", json!({}));
+    assert_eq!(
+        (&typed.body["who"], &typed.body["id"]),
+        (&json!("bot"), &json!("t")),
+        "{:?}",
+        typed.body
+    );
+    let theirs = json!({"id": "t", "autonomy": "auto"});
+    assert!(refused(&fakes.from(&[child, 4242, shell], "bot.update", theirs)));
+}
+
+#[test]
+fn a_bot_gives_the_answer_of_its_turn_itself() {
+    let fakes = Fakes::new("codex");
+    fakes.service().served();
+    fakes.ok(
+        "bot.create",
+        json!({"id": "a", "harness": "codex", "driver": "structured"}),
+    );
+    let first = fakes.send("a", "<<slow>>");
+    fakes.until("work", || fakes.status("a") == "working");
+    let (address, ..) = fakes.started();
+    let given = json!({"bot": "a", "current": true, "text": "The answer."});
+    let taken = at(&address.unwrap(), "bot.reply", given.clone());
+    assert_eq!(taken.body["accepted"], "session", "{taken:?}");
+    assert!(fakes.replies("a").is_empty(), "it is the turn that ends with it");
+    // The turn goes on and ends; what it wrote last is not the answer then.
+    fakes.send("a", "go on");
+    fakes.until("the end", || fakes.status("a") == "idle");
+    let replies = fakes.replies("a");
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(replies[0]["text"], "The answer.");
+    assert_eq!(
+        Fakes::answers(&replies[0]).0,
+        first["message"]["message_id"].as_str().unwrap()
+    );
+    // With no turn under way it is an answer like one from a terminal.
+    let late = fakes.ok("bot.reply", given);
+    assert!(late["message_id"].is_string(), "{late}");
+    assert_eq!(fakes.replies("a").len(), 2);
+}
+
+#[test]
+fn a_program_of_the_persons_own_gets_no_options_of_another_harness() {
+    let fakes = Fakes::new("claude");
+    // claude by its own protocol is started with claude's options.
+    fakes.ok("bot.create", json!({"id": "a", "harness": "claude"}));
+    fakes.turn("a", "hello");
+    let own = fakes.starts().pop().unwrap();
+    assert!(own.iter().any(|arg| arg == "--settings"), "{own:?}");
+    let fakes = fakes.with("FAKE_AGENT", "acp").with("FAKE_OPEN", "1");
+
+    // The same harness by name, but a program of the person's that speaks ACP.
+    let custom = json!({"id": "b", "harness": "claude", "driver": "acp", "command": fake_agent::again()});
+    fakes.ok("bot.create", custom);
+    let reply = fakes.turn("b", "hello");
+    assert_eq!(reply["text"], "Hello");
+    let theirs = fakes.starts().pop().unwrap();
+    for option in ["--settings", "--mcp-config", "--append-system-prompt-file"] {
+        assert!(!theirs.iter().any(|arg| arg == option), "{option}: {theirs:?}");
+    }
+    assert_eq!(theirs, fake_agent::again());
+}
+
+#[test]
+fn a_harness_that_dies_of_being_stopped_is_started_again_for_the_message() {
+    for protocol in ["claude", "acp"] {
+        let fakes = Fakes::new(protocol);
+        let harness = if protocol == "acp" { "opencode" } else { protocol };
+        fakes.ok(
+            "bot.create",
+            json!({"id": "a", "harness": harness, "driver": "structured"}),
+        );
+        fakes.send("a", "<<fragile>>");
+        fakes.until("work", || fakes.status("a") == "working");
+        let second = fakes.ok("message.send", json!({"bot": "a", "text": "something else"}));
+        let id = &second["message"]["message_id"];
+        fakes.until("the new instruction", || {
+            fakes.state("a", id) == "delivered"
+        });
+        let ends = |reply: &Value| reply["text"] == "Hello";
+        fakes.until("its answer", || fakes.replies("a").iter().any(ends));
+        assert_eq!(fakes.starts().len(), 2, "{protocol}");
+        let replies = fakes.replies("a");
+        let answer = replies.iter().find(|reply| ends(reply)).unwrap();
+        assert_eq!(Fakes::answers(answer).0, id.as_str().unwrap(), "{protocol}");
+        // The message says that it stopped what came before.
+        let log = fakes.log().into_iter().map(|line| line.to_string());
+        let told = log.filter(|line| line.contains("something else"));
+        assert!(
+            told.clone().count() == 1 && told.clone().all(|line| line.contains("stopped you")),
+            "{protocol}: {:?}",
+            told.collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn a_codex_turn_that_takes_nothing_in_is_stopped_for_the_message() {
+    let fakes = Fakes::new("codex");
+    fakes.ok(
+        "bot.create",
+        json!({"id": "a", "harness": "codex", "driver": "structured"}),
+    );
+    let first = fakes.send("a", "<<firm>>");
+    fakes.until("work", || fakes.status("a") == "working");
+    let second = fakes.ok("message.send", json!({"bot": "a", "text": "something else"}));
+    let id = &second["message"]["message_id"];
+    fakes.until("the new instruction", || {
+        fakes.state("a", id) == "delivered"
+    });
+    let ends = |reply: &Value| reply["text"] == "Hello";
+    fakes.until("its answer", || fakes.replies("a").iter().any(ends));
+    let replies = fakes.replies("a");
+    // The first turn was stopped, and keeps what it had said.
+    assert_eq!(replies[0]["text"], "Hel\n\n[interrupted]", "{replies:?}");
+    let first = first["message"]["message_id"].as_str().unwrap().to_owned();
+    assert_eq!(Fakes::answers(&replies[0]), (first, false));
+    assert_eq!(Fakes::answers(&replies[1]).0, id.as_str().unwrap());
+    let methods: Vec<_> = fakes
+        .log()
+        .iter()
+        .filter_map(|line| line["method"].as_str().map(str::to_owned))
+        .collect();
+    let after: Vec<_> = methods
+        .iter()
+        .skip_while(|method| *method != "turn/steer")
+        .collect();
+    assert_eq!(after, ["turn/steer", "turn/interrupt", "turn/start"], "{methods:?}");
+    assert_eq!(fakes.starts().len(), 1);
+}
+
+#[test]
+fn a_harness_that_shortened_the_conversation_is_told_again_how_it_works() {
+    // An ACP agent has all of it from its first message only.
+    let fakes = Fakes::new("acp");
+    fakes.ok(
+        "bot.create",
+        json!({"id": "a", "harness": "opencode", "driver": "structured"}),
+    );
+    let prompts = || {
+        let log = fakes.log().into_iter();
+        let prompts = log.filter(|line| line["method"] == "session/prompt");
+        prompts
+            .map(|line| line["params"]["prompt"].to_string())
+            .collect::<Vec<_>>()
+    };
+    fakes.turn("a", "hello");
+    fakes.turn("a", "hello again");
+    fakes.turn("a", "<<compact>>");
+    fakes.turn("a", "and now?");
+    let prompts = prompts();
+    let told: Vec<_> = prompts
+        .iter()
+        .map(|prompt| prompt.contains("# How you work"))
+        .collect();
+    assert_eq!(told, [true, false, false, true], "{prompts:?}");
+    assert!(prompts[3].contains("[nightherd] Your persona, memory or skills changed"));
+
+    // claude has it beside the conversation, where nothing shortens it.
+    let fakes = Fakes::new("claude");
+    fakes.ok("bot.create", json!({"id": "a"}));
+    fakes.turn("a", "<<compact>>");
+    fakes.turn("a", "and now?");
+    assert!(!fakes.told().iter().any(|text| text.contains("# How you work")));
 }

@@ -138,6 +138,9 @@ impl fmt::Display for CoreError {
 
 impl std::error::Error for CoreError {}
 
+/// The process of a terminal on this machine, with the terminal's labels.
+pub type Process = (u32, BTreeMap<String, String>);
+
 pub trait CoreClient: Send + Sync {
     /// Whether core can be reached, without starting it.
     fn probe(&self) -> Result<CoreInfo, CoreError>;
@@ -150,6 +153,11 @@ pub trait CoreClient: Send + Sync {
     /// Types `text` and submits it, unless the program is busy.
     fn send(&self, terminal: &Terminal, text: &str) -> Result<(), CoreError>;
     fn kill(&self, address: &str) -> Result<(), CoreError>;
+    /// The process of each live terminal, with the terminal's labels, where
+    /// core tells it. What runs in a terminal descends from that process.
+    fn processes(&self) -> Result<Vec<Process>, CoreError> {
+        Ok(Vec::new())
+    }
     /// Passes on what happens until `each` returns `false` or core goes away.
     /// Now and then `each` gets nothing, so that it can end this.
     fn watch(&self, _each: &mut dyn FnMut(Option<CoreEvent>) -> bool) -> Result<(), CoreError> {

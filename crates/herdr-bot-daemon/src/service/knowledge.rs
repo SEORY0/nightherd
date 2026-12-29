@@ -8,6 +8,7 @@ use super::{HERDR, Params, Reply, Service, ServiceError, to_json};
 use crate::changes::{BY_USER, Change, ChangeState, Edit, MAX_MEMORY_BYTES, MAX_SOUL_BYTES, Subject};
 use crate::config::{BotConfig, MemoryUpdates};
 use crate::context::{self, Context};
+use crate::prompt;
 use crate::core::Terminal;
 use crate::library::{self, Pack};
 use crate::paths::BotHome;
@@ -31,7 +32,7 @@ impl Service {
                 eprintln!("nightherd-botd: cannot write the skills of {}: {e}", pack.title);
             }
         }
-        context::compose(&self.home, store, config, &self.command(), &self.part(config), self.now())
+        prompt::compose(&self.home, store, config, &self.command(), &self.part(config), self.now())
     }
 
     /// The words to put before the bot's next message, and the context they
@@ -75,10 +76,10 @@ impl Service {
     /// its instructions a little too far, not one that sets out to deceive: it
     /// runs as the same user.
     pub(super) fn person_only(&self, params: &Params) -> Result<(), ServiceError> {
-        if self.owner(params)?.is_some() {
-            return Err(ServiceError::new("not_allowed", "only the person can do this, not a bot; ask them"));
+        match self.owner(params)? {
+            Some(owner) => Err(self.refuse_person_only(&owner)),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     pub(super) fn context_show(&self, params: Params) -> Reply {

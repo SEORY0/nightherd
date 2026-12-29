@@ -246,28 +246,6 @@ impl Service {
         self.finish(id, TaskState::Done, Some(text), None, true)
     }
 
-    /// The bot or subagent whose terminal, or one started from it, asks.
-    pub(super) fn owner(&self, params: &Params) -> Result<Option<(&'static str, String)>, ServiceError> {
-        let Some(mut address) = params.optional::<String>("caller")? else {
-            return Ok(None);
-        };
-        // A bot without a terminal: what runs in its session says so.
-        if let Some(session) = address.strip_prefix(super::SESSION_CALLER) {
-            return self.session_owner(session).map(Some);
-        }
-        for _ in 0..16 {
-            let Some(terminal) = self.core.get(&address)? else { break };
-            for label in [TASK_LABEL, BOT_LABEL] {
-                if let Some(id) = terminal.labels.get(label) {
-                    return Ok(Some((label, id.clone())));
-                }
-            }
-            let Some(parent) = terminal.parent else { break };
-            address = parent;
-        }
-        Ok(None)
-    }
-
     /// Ends every subagent of a bot that is being deleted.
     pub(super) fn end_subagents(&self, bot: &str) {
         let open: Vec<_> = self.store().tasks.of(bot).filter(|t| t.state.open() || !t.cleaned || t.keep_open).map(|t| t.id.clone()).collect();

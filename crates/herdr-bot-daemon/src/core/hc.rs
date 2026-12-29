@@ -130,6 +130,11 @@ impl CoreClient for HcCli {
         self.call(args.into(), CALL_TIMEOUT).map(drop)
     }
 
+    fn processes(&self) -> Result<Vec<super::Process>, CoreError> {
+        let list = self.call(["ls", "--json"].map(OsString::from).into(), CALL_TIMEOUT)?;
+        Ok(processes(&list))
+    }
+
     fn watch(&self, each: &mut dyn FnMut(Option<CoreEvent>) -> bool) -> Result<(), CoreError> {
         let hc = self.locate()?.hc;
         let unavailable = |e: io::Error| CoreError::Unavailable(format!("cannot run hc: {e}"));
@@ -198,6 +203,20 @@ fn first_terminal(list: &Value) -> Option<Terminal> {
             status: Status::from_word(word),
         })
     })
+}
+
+/// The live terminals of `hc ls --json` that say which process they run, with their labels.
+fn processes(list: &Value) -> Vec<super::Process> {
+    let terminals = list["terminals"].as_array().into_iter().flatten();
+    // Those of other machines are `machine/t7`, and their processes are not here.
+    let here = |t: &&Value| t["address"].as_str().is_some_and(|address| !address.contains('/'));
+    let live = terminals.filter(|t| t["state"] == "live").filter(here);
+    live.filter_map(|t| {
+        let pid = u32::try_from(t["pid"].as_u64()?).ok().filter(|pid| *pid > 1)?;
+        let labels = t["labels"].as_object()?.iter();
+        Some((pid, labels.filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect()))
+    })
+    .collect()
 }
 
 /// The parts of `hc get --json` that say whose a terminal is.

@@ -26,6 +26,10 @@ pub mod registry;
 mod rpc;
 mod tracker;
 
+/// How long a turn has to stop before a message that redirects it.
+pub(crate) const REDIRECT_WAIT: Duration = Duration::from_secs(10);
+/// Comes before a message that stopped a turn.
+pub const REDIRECTED: &str = "[nightherd] This message came while you were working, and stopped you. Take it into account and carry on with your work:";
 /// How long a harness may take to start, before it is given up.
 pub(crate) const START_WAIT: Duration = Duration::from_secs(60);
 /// A tool's output in an event is cut after this much; the harness has all of it.
@@ -223,6 +227,8 @@ pub enum HarnessEvent {
         turn: String,
         outcome: Outcome,
     },
+    /// It made its conversation shorter: what it was told in messages may be gone.
+    Compacted,
     Exited {
         code: Option<i32>,
     },
@@ -329,6 +335,11 @@ pub trait Session: Send + Sync {
 
     /// What to resume the conversation with. None until there is something in it.
     fn handle(&self) -> Option<String>;
+
+    /// The harness's process. What calls the daemon from below it is the bot's.
+    fn pid(&self) -> Option<u32> {
+        None
+    }
 
     /// Lets it end by itself, and sees to it that it does.
     fn close(&self) -> Result<(), HarnessError>;

@@ -21,7 +21,10 @@ pub mod library;
 pub mod mentions;
 pub mod notify;
 pub mod paths;
+pub mod peer;
 pub mod process;
+pub mod prompt;
+pub mod random;
 pub mod registry;
 pub mod replies;
 pub mod rooms;
@@ -34,6 +37,7 @@ pub mod skills;
 pub mod store;
 pub mod tasks;
 pub mod time;
+pub mod tools;
 
 pub use config::{BotConfig, BotManifest};
 pub use ipc::{Endpoint, Request, Response};

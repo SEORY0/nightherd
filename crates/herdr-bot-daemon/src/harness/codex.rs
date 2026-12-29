@@ -205,6 +205,7 @@ impl Shared {
                     .note(format!("trying again after an error: {error}"));
             }
             "serverRequest/resolved" => self.tracker.withdraw(&key(&params["requestId"])),
+            "thread/compacted" => self.tracker.compacted(),
             "turn/completed" => self.turn_completed(&mut state, &params["turn"]),
             _ => {}
         }
@@ -457,7 +458,16 @@ impl Session for CodexSession {
         if over(self.turn(TURN_END_WAIT, over).as_deref()) {
             return self.send(message_id, text);
         }
-        Err(HarnessError::Invalid(error.message))
+        // It goes on and takes nothing in, as during a review or while it makes
+        // its conversation shorter: the person's word still comes first.
+        self.shared
+            .tracker
+            .note(format!("it does not take a message now ({}), so it is stopped", error.message));
+        match self.interrupt(REDIRECT_WAIT)? {
+            Stopped::Idle => self.send(message_id, text),
+            Stopped::Turn => self.send(message_id, &format!("{REDIRECTED}\n\n{text}")),
+            Stopped::Killed => Err(HarnessError::Exited),
+        }
     }
 
     fn interrupt(&self, deadline: Duration) -> Result<Stopped, HarnessError> {
@@ -518,6 +528,10 @@ impl Session for CodexSession {
     fn handle(&self) -> Option<String> {
         let state = self.shared.state.lock().unwrap();
         state.begun.then(|| state.thread.clone())
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Some(self.child.pid())
     }
 
     fn close(&self) -> Result<(), HarnessError> {

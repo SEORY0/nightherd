@@ -39,6 +39,7 @@ use crate::context;
 use crate::core::BOT_LABEL;
 use crate::files::write_atomic;
 use crate::harness::acp::AcpAdapter;
+use crate::ipc::{ENDPOINT_VARIABLE, SessionEndpoint};
 use crate::harness::registry::Harness;
 use crate::harness::{
     self, Capabilities, Decision, HarnessAdapter, HarnessError, HarnessEvent, McpServer, Session,
@@ -89,6 +90,10 @@ pub(super) struct Live {
     driver: Driver,
     /// Shows that a caller is of this session.
     key: String,
+    /// Where what runs in the session asks the daemon, as this bot. None when
+    /// no daemon serves, or the system gave none: then it asks at the home's,
+    /// and is known by its process.
+    endpoint: Mutex<Option<SessionEndpoint>>,
     session: Box<dyn Session>,
     events: Mutex<Receiver<HarnessEvent>>,
     capabilities: Capabilities,
@@ -113,6 +118,8 @@ struct Running {
     parts: Vec<(String, String)>,
     /// Another message was taken in since it began.
     mixed: bool,
+    /// What the bot gave as its answer with the tool `reply`.
+    reply: Option<String>,
 }
 
 /// A harness waits for the person's word on a tool.
@@ -142,6 +149,11 @@ pub(super) struct Sessions {
     ended: Mutex<HashMap<String, (&'static str, String)>>,
     /// Held while events are taken in, so that they keep their order.
     pumping: Mutex<()>,
+}
+
+/// Whether the person said who does the coding work.
+fn coding_agent(home: &crate::paths::BotHome) -> bool {
+    Settings::load(home).is_ok_and(|settings| settings.coding.agent.is_some())
 }
 
 /// What goes before a message, and has to be remembered once the harness has it.
@@ -412,17 +424,31 @@ impl Service {
                 }
             };
 
-        let key = new_id('k', self.now());
+        // From the system: whoever knows it passes for this session.
+        let key = crate::random::token()?;
         let caller = format!("{SESSION_CALLER}{bot}:{key}");
         let mut env = self.options.session_env.clone();
         env.insert(SESSION_VARIABLE.into(), caller.clone());
+        let mut own = BTreeMap::from([(SESSION_VARIABLE.to_owned(), caller)]);
+        let endpoint = self.me.get().and_then(|me| {
+            let opened = crate::random::token()
+                .and_then(|name| SessionEndpoint::open(&self.home, me.clone(), bot, &key, &name[..16]));
+            // Without one it is still known by its process, where the system tells.
+            opened
+                .inspect_err(|e| eprintln!("nightherd-botd: no endpoint for the session of {bot}: {e}"))
+                .ok()
+        });
+        if let Some(endpoint) = &endpoint {
+            env.insert(ENDPOINT_VARIABLE.into(), endpoint.address().to_owned());
+            own.insert(ENDPOINT_VARIABLE.into(), endpoint.address().to_owned());
+        }
         let root = self.home.root().to_string_lossy().into_owned();
         let mcp = McpServer {
             name: "herdr".into(),
             command: self.program.clone(),
             args: ["--home", &root, "mcp", bot].map(String::from).into(),
             // Not every harness hands its own environment on.
-            env: BTreeMap::from([(SESSION_VARIABLE.to_owned(), caller)]),
+            env: own,
         };
         let text = self
             .context(&mut self.store(), config)
@@ -435,8 +461,12 @@ impl Service {
                 text: text.clone(),
             }),
         };
-        let coding =
-            Settings::load(&self.home).is_ok_and(|settings| settings.coding.agent.is_some());
+        // Claude's own options are for claude, not for a program of the person's
+        // that happens to stand in its place.
+        let args = match config.command {
+            None => replies::session_args(&self.home, &config.harness, bot, coding_agent(&self.home))?,
+            Some(_) => Vec::new(),
+        };
         let saved = self
             .saved(bot)
             .filter(|saved| saved.harness == config.harness && saved.driver == driver);
@@ -444,7 +474,7 @@ impl Service {
             bot: bot.to_owned(),
             harness: config.harness.clone(),
             argv,
-            args: replies::session_args(&self.home, &config.harness, bot, coding)?,
+            args,
             cwd: match &config.working_directory {
                 Some(dir) => dir.clone(),
                 None => self.home.bot(bot)?.dir,
@@ -483,6 +513,7 @@ impl Service {
             harness: config.harness.clone(),
             driver,
             key,
+            endpoint: Mutex::new(endpoint),
             capabilities: session.capabilities(),
             session,
             events: Mutex::new(events),
@@ -501,6 +532,7 @@ impl Service {
             return false;
         };
         live.state.lock().unwrap().closing = true;
+        live.endpoint.lock().unwrap().take();
         if let Err(e) = live.session.close() {
             eprintln!("nightherd-botd: the session of {bot}: {e}");
         }
@@ -638,6 +670,31 @@ impl Service {
         })
     }
 
+    /// The processes of the sessions that run, each with its bot.
+    pub(super) fn session_processes(&self) -> Vec<(String, u32)> {
+        let live = self.sessions.live.lock().unwrap();
+        let running = live.iter().filter(|(_, live)| live.session.status() != SessionStatus::Exited);
+        running
+            .filter_map(|(bot, live)| Some((bot.clone(), live.session.pid()?)))
+            .collect()
+    }
+
+    /// What a bot in a session gave as its answer itself (`reply`). `false`
+    /// when it has no turn under way that could end with it.
+    pub(super) fn session_reply(&self, bot: &str, text: &str) -> bool {
+        let Some(live) = self.live(bot) else {
+            return false;
+        };
+        let mut state = live.state.lock().unwrap();
+        match state.turn.as_mut() {
+            Some(turn) => {
+                turn.reply = Some(text.to_owned());
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The bot whose session a caller is of. One that names a session nobody
     /// knows is not the person either.
     pub(super) fn session_owner(
@@ -738,11 +795,36 @@ impl Service {
             })?;
         }
         let (text, told) = self.session_text(&live, config, &message);
-        // The person's message never waits: a harness that cannot take it in stops and begins again with it.
-        let sent = match message.kind {
-            Kind::Message => live.session.steer(&message.message_id, &text),
-            _ => live.session.send(&message.message_id, &text),
+        let give = |live: &Live, text: &str| match message.kind {
+            // The person's message never waits: the work under way stops for it.
+            Kind::Message => live.session.steer(&message.message_id, text),
+            _ => live.session.send(&message.message_id, text),
         };
+        let mut sent = give(&live, &text);
+        let (mut live, mut told) = (live, told);
+        if matches!(sent, Err(HarnessError::Exited)) {
+            // Its program did not stop in time and was ended, or ended by itself
+            // just now. The message is the person's word all the same: a new
+            // session goes on with the conversation and gets it.
+            self.pump();
+            self.close_session(bot, true);
+            match self.ensure_session(config, driver) {
+                Ok((reopened, _)) => {
+                    // The end of the old program took the message for lost.
+                    let now = self.now();
+                    self.store().change(bot, &message.message_id, Event::Delivering, now, |m| {
+                        m.state = State::Delivering;
+                        m.next_attempt_ms = None;
+                        m.last_error = None;
+                        m.session = true;
+                    })?;
+                    let (text, again) = self.session_text(&reopened, config, &message);
+                    sent = reopened.session.send(&message.message_id, &format!("{}\n\n{text}", harness::REDIRECTED));
+                    (live, told) = (reopened, again);
+                }
+                Err(e) => sent = Err(HarnessError::Start(e.message)),
+            }
+        }
         match sent {
             Ok(()) => {
                 {
@@ -794,7 +876,7 @@ impl Service {
     /// they changed since, they are said again; and a session that begins
     /// without the conversation is told the end of it.
     fn session_text(&self, live: &Live, config: &BotConfig, message: &Message) -> (String, Told) {
-        let body = self.prompt(message, config);
+        let body = format!("{}{}", envelope(message, self.now()), self.prompt(message, config));
         let context = self
             .context(&mut self.store(), config)
             .map(|context| context.text);
@@ -900,6 +982,7 @@ impl Service {
                     id: turn.clone(),
                     parts: Vec::new(),
                     mixed: false,
+                    reply: None,
                 });
                 // It works on it, so it has it, whether or not it says so.
                 self.accepted(bot, &turn)?;
@@ -929,6 +1012,7 @@ impl Service {
                     id: turn,
                     parts: Vec::new(),
                     mixed: false,
+                    reply: None,
                 });
                 // Nobody waits for an answer any more.
                 self.sessions
@@ -939,7 +1023,18 @@ impl Service {
                 self.save(bot, live);
                 self.turn_ended(bot, ran, outcome)?;
             }
+            HarnessEvent::Compacted => {
+                // claude and codex keep what they were told apart from the
+                // conversation. Any other was told in a message, which may be
+                // gone now: the next one says it again.
+                let apart = live.driver == Driver::Structured
+                    && [replies::CLAUDE, replies::CODEX].contains(&live.harness.as_str());
+                if !apart {
+                    live.state.lock().unwrap().prompt_hash.clear();
+                }
+            }
             HarnessEvent::Exited { code } => {
+                live.endpoint.lock().unwrap().take();
                 {
                     let mut all = self.sessions.live.lock().unwrap();
                     if all.get(bot).is_some_and(|known| Arc::ptr_eq(known, live)) {
@@ -1016,12 +1111,13 @@ impl Service {
         ran: Running,
         outcome: harness::Outcome,
     ) -> Result<(), ServiceError> {
-        let said = ran
-            .parts
-            .iter()
-            .rev()
-            .map(|(_, text)| text.trim())
-            .find(|text| !text.is_empty())
+        // What it gave as its answer itself, else what it wrote last.
+        let said = ran.reply.as_deref().map(str::trim).filter(|text| !text.is_empty());
+        let said = said
+            .or_else(|| {
+                let texts = ran.parts.iter().rev().map(|(_, text)| text.trim());
+                texts.into_iter().find(|text| !text.is_empty())
+            })
             .unwrap_or_default();
         let (text, failed) = match outcome {
             harness::Outcome::Completed if said.is_empty() => return Ok(()),
@@ -1225,6 +1321,26 @@ impl Service {
             approval.told = true;
         }
     }
+}
+
+/// What a session is told of a turn beside the message: when it is, and who
+/// writes. In a frame of its own, so that it is not taken for their words.
+fn envelope(message: &Message, now: u64) -> String {
+    let from = match message.kind {
+        Kind::Message => "the person".to_owned(),
+        Kind::Dm | Kind::Question => format!("the assistant {}", message.from),
+        Kind::Answer => format!("the assistant {}, answering you", message.from),
+        Kind::Room => "a room with other assistants".into(),
+        Kind::Task => "a background job of yours".into(),
+        Kind::Routine => "a routine of yours".into(),
+        Kind::Channel => "somebody outside, through a messenger".into(),
+        Kind::Choice => "the person, picking an answer".into(),
+        Kind::Reflection | Kind::Reply | Kind::Notice => "Nightherd".into(),
+    };
+    format!(
+        "[nightherd] Context for this turn\nTime: {}\nFrom: {from}\n[nightherd] End of context\n\n",
+        time::local(now)
+    )
 }
 
 /// What a tool is asked for, in a line.

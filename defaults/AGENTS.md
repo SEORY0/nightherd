@@ -1235,6 +1235,14 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   `bot status <id>` has the session (`idle`, `working`, `blocked`, `error`, `exited`, `none`). What such a bot's
   harness asks before it uses a tool waits in `nightherd-botd approval list`; `approval allow|deny <id>` is the
   person's alone: leave it to them.
+  A bot uses the daemon's tools (`task`, `ask_bot`, `ask_person`, `remember`, `read_skill`...) through its harness, or
+  from its shell: `nightherd-botd tool list`, then `nightherd-botd tool <name> --json '<arguments>'` or with
+  `<argument>=<value>` words. `nightherd-botd reply <text>` hands in the answer of its turn, for a bot whose program
+  does not report it. Both act for the bot that runs them; `--bot <id>` is for the person. The daemon knows a bot by
+  its process, so what is the person's (settings, approvals, another bot's files, writing as the person) is refused
+  to it and noted in `.state/refused.jsonl` of the bots' home.
+  Every bot is told how to work before anything else. The person can replace that text for all bots with
+  `.shared/prompts/base.md` in the bots' home; `nightherd-botd bot context <id>` shows what a bot is told.
   What a bot asks with answers to pick from is a card in its chat (`nightherd-botd choice list` has those that
   wait). Answering is the person's: leave it to them.
   A bot is drawn as a shape in a color whose eyes show what it is at. Clicking the picture beside its chat changes

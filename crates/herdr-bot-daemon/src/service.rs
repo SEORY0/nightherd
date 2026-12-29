@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use crate::config::{Autonomy, BotConfig, CODING_AGENTS, CONFIG_VERSION, Driver, 
 use crate::context;
 use crate::core::{BOT_LABEL, CoreClient, CoreError, Launch, SEEN_LABEL, Status, TASK_LABEL, Terminal, is_bare_shell};
 use crate::harness;
-use crate::ipc::{Endpoint, Request, Response};
+use crate::ipc::{Endpoint, Peer, Request, Response};
 use crate::library;
 use crate::paths::BotHome;
 use crate::registry;
@@ -42,6 +42,7 @@ mod assistant;
 mod channels;
 mod choices;
 mod cloud;
+mod identity;
 mod knowledge;
 mod overview;
 mod questions;
@@ -313,6 +314,8 @@ pub struct Service {
     /// This program, for the commands that prompts tell bots to run. Asked for
     /// once: after an update Linux says the running file is deleted.
     program: String,
+    /// Itself, once a daemon serves it: what answers at the endpoints of its sessions.
+    me: OnceLock<Weak<Service>>,
 }
 
 impl Service {
@@ -359,6 +362,7 @@ impl Service {
             turned: Turned::default(),
             sessions: sessions::Sessions::default(),
             program: program.unwrap_or_else(|_| "nightherd-botd".into()),
+            me: OnceLock::new(),
         };
         // Deliveries of room messages that a crash kept from being queued.
         {
@@ -383,24 +387,48 @@ impl Service {
         self.store.lock().unwrap()
     }
 
-    /// Everything the request asks for is done when this returns.
+    /// Says that a daemon serves this one. From then on each session it opens
+    /// has an endpoint of its own, where what arrives is the session's bot.
+    pub fn served(self: &Arc<Self>) {
+        // Endpoints of sessions that a daemon before this one could not remove.
+        let _ = std::fs::remove_dir_all(self.home.state_dir().join("ep"));
+        let _ = self.me.set(Arc::downgrade(self));
+    }
+
+    /// Everything the request asks for is done when this returns. For a caller
+    /// in this process: who asks is what the request says of itself.
     pub fn handle(&self, request: &Request) -> Response {
-        respond(self.dispatch(request))
+        self.handle_from(request, &Peer::Local)
+    }
+
+    /// The same for a request that came in from `peer`.
+    pub fn handle_from(&self, request: &Request, peer: &Peer) -> Response {
+        match self.bound(request, peer) {
+            Ok(request) => respond(self.dispatch(&request, peer)),
+            Err(e) => respond(Err(e)),
+        }
     }
 
     /// For the daemon, which outlives the request: the answer to a flush does
     /// not wait for slow deliveries.
     pub fn handle_served(self: &Arc<Self>, request: &Request) -> Response {
+        self.handle_served_from(request, &Peer::Local)
+    }
+
+    pub fn handle_served_from(self: &Arc<Self>, request: &Request, peer: &Peer) -> Response {
         match request.op.as_str() {
-            "queue.flush" => respond(self.queue_flush_served(Params(&request.params))),
-            _ => self.handle(request),
+            "queue.flush" if !matches!(peer, Peer::Session { .. }) => {
+                respond(self.queue_flush_served(Params(&request.params, peer)))
+            }
+            _ => self.handle_from(request, peer),
         }
     }
 
-    fn dispatch(&self, request: &Request) -> Reply {
-        let params = Params(&request.params);
+    fn dispatch(&self, request: &Request, peer: &Peer) -> Reply {
+        let params = Params(&request.params, peer);
         // What the sessions said meanwhile is known before anything is answered.
         self.pump();
+        self.acts_as_itself(&request.op, &params)?;
         match request.op.as_str() {
             "ping" => Ok(json!({ "pong": true })),
             "status" => self.status(),
@@ -416,6 +444,7 @@ impl Service {
             "bot.status" => self.bot_status(params),
             "bot.start" => self.bot_start(params),
             "bot.reply" => self.bot_reply(params),
+            "whoami" => self.whoami(params),
             "bot.prompt" => self.bot_prompt(params),
             "message.send" => self.message_send(params),
             "dm" => self.dm(params),
@@ -459,7 +488,7 @@ impl Service {
             "routine.preview" => self.routine_preview(params),
             "routine.notices" => self.routine_notices(params),
             // Whether the caller is somebody who may change what is the person's.
-            "person.may" => params.only(&["caller"]).and_then(|()| self.person_only(&params)).map(|()| json!({})),
+            "person.may" => params.only(&[]).and_then(|()| self.person_only(&params)).map(|()| json!({})),
             "channel.connect" => self.channel_connect(params),
             "channel.disconnect" => self.channel_disconnect(params),
             "channel.link" => self.channel_link(params),
@@ -1038,9 +1067,15 @@ impl Service {
 
     /// What a bot answered, for its transcript. Nothing is typed anywhere.
     fn bot_reply(&self, params: Params) -> Reply {
-        params.only(&["bot", "text", "message_id", "failed", "answers", "mixed"])?;
+        params.only(&["bot", "text", "message_id", "failed", "answers", "mixed", "current"])?;
         let bot = params.text("bot")?;
         let failed = params.flag("failed")?;
+        // The bot hands in the answer of its turn itself (`reply`). In a
+        // session it is what the turn ends with, in place of its last words.
+        let current = params.flag("current")?;
+        if current && self.session_reply(&bot, &params.text("text")?) {
+            return Ok(json!({ "bot": bot, "message_id": null, "duplicate": false, "accepted": "session" }));
+        }
         // A subagent's harness reports the same way, under the job's id.
         if self.store().tasks.find(&bot).is_some() {
             let new = self.take_report(&bot, params.text("text")?, failed)?;
@@ -1054,7 +1089,10 @@ impl Service {
             validate_message_id(message_id)?;
         }
         let mixed = params.flag("mixed")?;
-        let turn = answers.map(|id| Turn { message_id: Some(id).filter(|id| !id.is_empty()), mixed });
+        let mut turn = answers.map(|id| Turn { message_id: Some(id).filter(|id| !id.is_empty()), mixed });
+        if current && turn.is_none() {
+            turn = store.turn_now(&bot);
+        }
         let (id, new) = store.reply(&bot, NewReply { id, text: params.text("text")?, failed, turn, by_routine: false }, self.now())?;
         self.bring_answers(&mut store);
         self.reflect(&mut store, &config)?;
@@ -1827,13 +1865,25 @@ fn to_json(value: &impl Serialize) -> Reply {
     serde_json::to_value(value).map_err(|e| ServiceError::new("io", e.to_string()))
 }
 
-/// A request's parameters. Null means left out.
-struct Params<'a>(&'a Map<String, Value>);
+/// A request's parameters, and where the request came from. Null means left out.
+struct Params<'a>(&'a Map<String, Value>, &'a Peer);
+
+/// For what the daemon asks of itself.
+static OWN: Peer = Peer::Local;
+
+impl<'a> Params<'a> {
+    /// Parameters that nobody outside sent.
+    fn own(params: &'a Map<String, Value>) -> Self {
+        Self(params, &OWN)
+    }
+}
 
 impl Params<'_> {
-    /// A misspelled name fails instead of being ignored.
+    /// A misspelled name fails instead of being ignored. `caller` goes with
+    /// every request: it says who asks, not what for.
     fn only(&self, known: &[&str]) -> Result<(), ServiceError> {
-        match self.0.keys().find(|key| !known.contains(&key.as_str())) {
+        let unknown = |key: &&String| *key != "caller" && !known.contains(&key.as_str());
+        match self.0.keys().find(unknown) {
             Some(key) => Err(ServiceError::new(
                 "invalid",
                 format!("unknown parameter {key:?}; known: {}", known.join(", ")),

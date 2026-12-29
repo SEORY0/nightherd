@@ -25,6 +25,7 @@ mod mcp;
 mod channels;
 mod routines;
 mod tasks;
+mod tools;
 
 const HELP: &str = "\
 nightherd-botd: persistent bot daemon for the Nightherd app fork.
@@ -100,6 +101,19 @@ Messages
   reply <bot> <text>        record what a bot answered (text - reads standard input);
                             claude and codex do it by themselves. --answers <id>:
                             to the message with [herdr message <id>] at its end
+  reply <text>              run by a bot itself: the answer of its present turn.
+                            In a session it takes the place of its last words
+      [--bot <id>]          for you, in place of that bot
+
+Tools: what a bot can do with the daemon, the same as by `mcp`
+  tool list                 each tool with what it takes ([optional])
+  tool <name> [--json '<arguments>' | <argument>=<value>...]
+                            run one as the bot that calls. The arguments are one
+                            JSON object (- reads standard input), or words; text
+                            stays text, anything else is JSON
+      [--bot <id>]          for you, in place of that bot
+  mcp <bot>                 the same tools for a harness that speaks MCP, on
+                            standard input and output
   hook claude|codex <bot>   what they run for that, with their own JSON
 
 Rooms
@@ -203,9 +217,26 @@ impl Context {
 
     /// The daemon's answer, or without one this process's own. The store's lock
     /// decides: whoever is refused it asks the other again.
+    ///
+    /// A command run inside a bot's session asks at that session's endpoint,
+    /// where it counts as the bot's. Every request says where it was sent
+    /// from, which can only make the caller a bot, never the person.
     fn ask(&self, request: &Request) -> Result<Value> {
+        let request = &match request.params.contains_key("caller") {
+            true => request.clone(),
+            false => by_caller(request.clone()),
+        };
         let deadline = Instant::now() + Duration::from_secs(15);
+        let mut session = std::env::var(ipc::ENDPOINT_VARIABLE).ok().filter(|address| !address.is_empty());
         let response = loop {
+            if let Some(address) = &session {
+                match ipc::call_session(address, request) {
+                    Ok(response) => break response,
+                    // The session is over. The daemon then knows by `caller` that this is not the person.
+                    Err(e) if ipc::nobody_listens(&e) => session = None,
+                    Err(e) => return Err(failed("daemon", format!("the daemon did not answer: {e}"))),
+                }
+            }
             match ipc::call(&self.home, request) {
                 Ok(response) => break response,
                 Err(e) if ipc::nobody_listens(&e) => {}
@@ -454,6 +485,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
         ("settings", _) => background::settings(context, &action, args),
         ("autostart", _) => background::autostart(context, &action, args),
         ("mcp", _) => mcp::run(context, args),
+        ("tool", _) => tools::run(context, args),
         (_, "") if group => usage(format!("{command} needs a subcommand")),
         _ if group => usage(format!("unknown command \"{command} {action}\"")),
         _ => usage(format!("unknown argument {command:?}")),
@@ -716,7 +748,10 @@ fn by_caller(request: Request) -> Request {
     let named = |name: &str| std::env::var(name).ok().filter(|id| !id.is_empty());
     let caller =
         named("HC_TERMINAL_ID").or_else(|| named(herdr_bot_daemon::service::SESSION_VARIABLE));
-    request.with("caller", caller)
+    match caller {
+        Some(caller) => request.with("caller", caller),
+        None => request,
+    }
 }
 
 fn send(context: &mut Context, args: Vec<String>) -> Result<()> {
@@ -740,12 +775,25 @@ fn dm(context: &mut Context, args: Vec<String>) -> Result<()> {
 }
 
 fn reply(context: &mut Context, args: Vec<String>) -> Result<()> {
-    let (mut request, args) = message(context, args, "bot.reply", "bot", &["answers"], &[])?;
+    let mut args = Args::parse(args, &["answers", "bot"], &[])?;
+    context.json |= args.switch("json");
+    args.positional.extend(args.rest.take().unwrap_or_default());
+    // With the text alone it is the bot itself that gives the answer of its turn.
+    if args.positional.len() == 1 && args.value("answers").is_none() {
+        let [text] = args.exactly(["text"])?;
+        let bot = tools::calling_bot(context, args.value("bot"), "reply")?;
+        let given = json!({ "text": or_stdin(text)? });
+        return tools::call(context, tools::catalog::REPLY, &given, &bot);
+    }
+    if args.value("bot").is_some() {
+        return usage("--bot is for reply <text>, by the bot itself");
+    }
+    let [bot, text] = args.exactly(["bot", "text"])?;
+    let mut request = Request::new("bot.reply").with("bot", bot).with("text", or_stdin(text)?);
+    request = request.with("message_id", new_message_id(time::now_ms()));
     if let Some(id) = args.value("answers") {
         request = request.with("answers", id);
     }
-    // Its answers have no key of their own.
-    request.params.remove("client_id");
     context.show(&request, |body| word(&body["message_id"]))
 }
 

@@ -7,6 +7,11 @@
 //! this was tried with claude 2.1.355. A signal is no way to stop a turn: SIGINT
 //! ends the process with it.
 //!
+//! A message to one at work stops its turn and begins the next. By itself claude
+//! reads such a message only after the tool it is using, and while it writes
+//! not before its answer is finished, which is not what "now" means to the
+//! person who wrote it.
+//!
 //! `-p` asks nobody whether a folder is trusted. So only the person's own settings
 //! apply, and only the MCP servers it is given: a project's hooks and servers
 //! would run unseen. Without `--bare`, which cannot use a subscription.
@@ -66,7 +71,7 @@ fn capabilities() -> Capabilities {
         streaming: true,
         tool_events: true,
         images: ImageInput::Inline,
-        steer: Steer::Native,
+        steer: Steer::InterruptAndRedirect,
         approvals: Approvals::Inline,
         resume: Resume::Native,
         tools: ToolAccess::Mcp,
@@ -367,6 +372,7 @@ impl Shared {
             "status" if message["status"] == "compacting" => {
                 self.tracker.note("shortening the conversation".into());
             }
+            "compact_boundary" => self.tracker.compacted(),
             _ => {}
         }
     }
@@ -500,21 +506,13 @@ impl Session for ClaudeSession {
         Ok(())
     }
 
-    /// It reads the message after the tool it is using. If it uses none it first
-    /// finishes its answer, and then begins a turn with the message.
+    /// Stops the turn under way, and begins one with the message.
     fn steer(&self, message_id: &str, text: &str) -> Result<(), HarnessError> {
-        let joins = self.shared.tracker.change(|now| {
-            let working = now.turn.is_some() || !now.queued.is_empty();
-            if working {
-                now.queued.insert(message_uuid(message_id));
-            }
-            working
-        });
-        if !joins {
-            return self.send(message_id, text);
+        match self.interrupt(REDIRECT_WAIT)? {
+            Stopped::Idle => self.send(message_id, text),
+            Stopped::Turn => self.send(message_id, &format!("{REDIRECTED}\n\n{text}")),
+            Stopped::Killed => Err(HarnessError::Exited),
         }
-        self.shared.write(message_id, text);
-        Ok(())
     }
 
     fn interrupt(&self, deadline: Duration) -> Result<Stopped, HarnessError> {
@@ -566,6 +564,10 @@ impl Session for ClaudeSession {
     fn handle(&self) -> Option<String> {
         let state = self.shared.state.lock().unwrap();
         (state.begun || state.resumed).then(|| self.id.clone())
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Some(self.child.pid())
     }
 
     fn close(&self) -> Result<(), HarnessError> {
