@@ -1583,10 +1583,11 @@ impl Service {
         let clip = |text: &str| -> String { text.chars().take(MAX_SAID_CHARS).collect() };
         let store = self.store();
         let began = turn.filter(|turn| validate_message_id(turn).is_ok()).and_then(|turn| store.get(bot, turn));
-        let written = store.messages(bot).iter().rev().filter(|message| message.kind == Kind::Message);
+        // What the person deleted is not shown to anyone again, and has no words left.
+        let written = store.messages(bot).iter().rev().filter(|message| message.kind == Kind::Message && !message.deleted);
         let mut said: Vec<String> = written.take(3).map(|message| clip(&message.text)).collect();
         said.reverse();
-        let Some(began) = began else {
+        let Some(began) = began.filter(|began| !began.deleted) else {
             return (said, "the person");
         };
         match began.kind {

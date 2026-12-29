@@ -33,6 +33,18 @@ pub const MAX_INLINE_IMAGE_BYTES: u64 = 3_500_000;
 pub const MAX_VIEW_BYTES: u64 = 16 * 1024 * 1024;
 /// Where the window finds the images of chats, from its home.
 pub const VIEW_DIR: &str = "data/bots-images";
+/// Where the window finds the copies of files that the person opens, from
+/// its home: each in a folder of its own, under the name the chat shows.
+pub const FILES_DIR: &str = "data/bots-files";
+/// The endings of the kinds that a press in a chat opens: images, PDF, plain
+/// text, Markdown, CSV, JSON, and sound and video. Nothing that a system
+/// runs, and nothing that carries a program of its own (SVG, HTML, office
+/// files). Anything else is shown in its folder.
+pub const OPENED: [&str; 26] = [
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "pdf", "txt", "text", "log", "md", "markdown",
+    "csv", "json", "mp3", "wav", "m4a", "ogg", "oga", "flac", "aac", "mp4", "m4v", "mov", "webm",
+    "mkv",
+];
 /// The kinds of image that the harnesses take in a message.
 pub const INLINE_IMAGES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 const MAX_NAME_BYTES: usize = 120;
@@ -264,6 +276,26 @@ impl Blobs {
         )))
     }
 
+    /// The same blob under another name: what a file with these bytes is
+    /// called in the message at hand, when they were kept before as
+    /// something else. Its kind is read again, as the name has a say in it.
+    pub fn named(&self, attachment: Attachment, name: &str) -> Attachment {
+        let name = safe_name(name);
+        let mime = mime_of(&self.head(&attachment.sha256), &name).to_owned();
+        Attachment {
+            name,
+            mime,
+            ..attachment
+        }
+    }
+
+    /// The first bytes of what is kept, which say what kind of file it is.
+    fn head(&self, sha256: &str) -> Vec<u8> {
+        let mut head = [0; 32];
+        let read = File::open(self.body(sha256)).and_then(|mut file| file.read(&mut head));
+        head[..read.unwrap_or(0)].to_vec()
+    }
+
     /// Where `bot` reads the attachment, by its name. Nothing is made there.
     pub fn place_for(&self, bot: &str, attachment: &Attachment) -> PathBuf {
         let sha256: String = attachment.sha256.chars().take(12).collect();
@@ -336,6 +368,76 @@ impl Blobs {
         let name = format!("{}{ending}", attachment.sha256);
         copy_to(&body, &dir.join(&name), &attachment.sha256)?;
         Ok(format!("{VIEW_DIR}/{name}"))
+    }
+}
+
+impl Blobs {
+    /// Puts a copy of a file where the person opens it from, under its own
+    /// name and in a folder of its own:
+    /// `<app home>/data/bots-files/<sha256>/<name>`. Returns that path from
+    /// the app's home, with `/` between its parts, and whether it is of a
+    /// kind that is safe to open by a press (see [`OPENED`]): the ending of
+    /// its name is one of those, and the bytes do not say otherwise.
+    pub fn open(&self, app_home: &Path, attachment: &Attachment) -> io::Result<(String, bool)> {
+        if !is_id(&attachment.id) || attachment.id[2..] != attachment.sha256 {
+            return Err(invalid("the attachment names no blob"));
+        }
+        let body = self.body(&attachment.sha256);
+        fs::metadata(&body).map_err(|e| {
+            let gone = format!("the file {} is no longer kept: {e}", attachment.name);
+            io::Error::new(e.kind(), gone)
+        })?;
+        if !app_home.is_absolute() || !fs::metadata(app_home).is_ok_and(|home| home.is_dir()) {
+            return Err(invalid(format!(
+                "{} is not the folder of an app home",
+                app_home.display()
+            )));
+        }
+        // By what the bytes are under this name, not by what a message says.
+        let mime = mime_of(&self.head(&attachment.sha256), &attachment.name);
+        let named = Attachment {
+            mime: mime.to_owned(),
+            ..attachment.clone()
+        };
+        let name = on_disk(&named_for_harness(&named));
+        let mut dir = app_home.to_path_buf();
+        for part in FILES_DIR.split('/').chain([attachment.sha256.as_str()]) {
+            dir.push(part);
+            real_dir(&dir)?;
+        }
+        copy_to(&body, &dir.join(&name), &attachment.sha256)?;
+        let path = format!("{FILES_DIR}/{}/{name}", attachment.sha256);
+        Ok((path, opens(&name, mime)))
+    }
+}
+
+/// Whether a file of this name and kind is opened by a press: its ending is
+/// one of [`OPENED`], and the kind is the one that ending stands for. A
+/// picture's kind is only ever read from its bytes.
+pub fn opens(name: &str, mime: &str) -> bool {
+    let Some((_, ending)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let ending = ending.to_lowercase();
+    OPENED.contains(&ending.as_str()) && by_extension(&ending) == Some(mime)
+}
+
+/// A name that every system takes for a file: Windows keeps a few for its
+/// devices, whatever comes after a dot.
+fn on_disk(name: &str) -> String {
+    let stem = name.split('.').next().unwrap_or_default().trim();
+    let stem = stem.to_uppercase();
+    let numbered = |kind: &str| {
+        let digit = stem.strip_prefix(kind);
+        digit.is_some_and(|digit| {
+            digit.len() == 1 && digit != "0" && digit.as_bytes()[0].is_ascii_digit()
+        })
+    };
+    let device =
+        ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str()) || numbered("COM") || numbered("LPT");
+    match device {
+        true => format!("_{name}"),
+        false => name.to_owned(),
     }
 }
 
@@ -654,7 +756,11 @@ fn by_extension(extension: &str) -> Option<&'static str> {
         "mp3" => "audio/mpeg",
         "wav" => "audio/wav",
         "m4a" => "audio/mp4",
-        "mp4" => "video/mp4",
+        "ogg" | "oga" => "audio/ogg",
+        "flac" => "audio/flac",
+        "aac" => "audio/aac",
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
         "mov" => "video/quicktime",
         "webm" => "video/webm",
         _ => return None,

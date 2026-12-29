@@ -3224,7 +3224,7 @@ test("a draft that waits is announced as a draft, not as work that is done", asy
 // Rich chats: files and images with a message, cards, reactions, and messages that the person changes or takes back.
 
 const { cardOf, cardSaid, webLink } = cardsModule as any;
-const { copyOf, fit, gathered, opener, pictured, sized, stored } = composerModule as any;
+const { copied, copyOf, fit, gathered, opener, pictured, sized, wholePath } = composerModule as any;
 const { carried, inRoom, quiet, reactors } = timelineModule as any;
 const SHA = (letter: string) => letter.repeat(64);
 const kept = (letter: string) => `/bots/.state/blobs/${letter.repeat(2)}/${SHA(letter)}`;
@@ -3235,6 +3235,11 @@ const blobs = (files: Record<string, any> = {}) => ({
   "blob add": (args: string[]) => files[args[2]] ? ok({ blob: files[args[2]] }) : no("invalid", `${args[2]} is not a file`),
   "blob get": (args: string[]) => { const blob = Object.values(files).find((one: any) => one.id === args[2]); return blob ? ok({ blob }) : no("not_found", "no such blob"); },
   "blob view": (args: string[]) => args[2].startsWith("b-") ? ok({ path: `data/bots-images/${args[2].slice(2)}.png` }) : no("invalid", "no image"),
+  // The copy to open: under the name that is asked for, unless the file here says where (`at`) or how (`open`).
+  "blob open": (args: string[]) => {
+    const blob: any = Object.values(files).find((one: any) => one.id === args[2]), name = args.find((arg) => arg.startsWith("--name="))?.slice(7) ?? blob?.name;
+    return blob ? ok({ path: blob.at ?? `data/bots-files/${args[2].slice(2)}/${name}`, open: blob.open ?? /\.(png|txt)$/.test(name), blob: { ...blob, name } }) : no("not_found", "no such blob");
+  },
 });
 const showed = (seq: number, files: object[], text = "") => entryOf(seq, `e-${seq}`, "bot:ada", "attachment", { attachments: files, ...(text ? { text } : {}) });
 const carded = (seq: number, card: object) => entryOf(seq, `e-${seq}`, "bot:ada", "card", { card });
@@ -3252,16 +3257,24 @@ test("files, links and cards are put in the window's words, and only what is saf
   expect(copyOf(`data/bots-images/${SHA("a")}.png`)).toBe(`data/bots-images/${SHA("a")}.png`);
   expect(copyOf(`data\\bots-images\\${SHA("a")}.webp`)).toBe(`data/bots-images/${SHA("a")}.webp`);
   expect([`/etc/${SHA("a")}.png`, `data/bots-images/../../${SHA("a")}.png`, `data/bots-images/${SHA("a")}.svg`, "mods/x.png", null].map(copyOf)).toEqual([null, null, null, null, null]);
-  // What is opened is where the daemon keeps that very blob.
-  expect(stored(kept("a"), `b-${SHA("a")}`)).toBe(true);
-  expect(stored(`C:\\Users\\me\\bots\\.state\\blobs\\aa\\${SHA("a")}`, `b-${SHA("a")}`)).toBe(true);
-  expect([stored(kept("a"), `b-${SHA("c")}`), stored("/home/me/.ssh/id_ed25519", `b-${SHA("a")}`), stored(`.state/blobs/aa/${SHA("a")}`, `b-${SHA("a")}`), stored(`/x/../.state/blobs/aa/${SHA("a")}`, `b-${SHA("a")}`), stored(kept("a"), "chart.png")]).toEqual([false, false, false, false, false]);
-  // A picture is opened where the system goes by what is in a file. Anything else is shown in its folder, and never run.
-  expect(opener("linux", kept("a"), png())).toEqual(["xdg-open", [kept("a")]]);
-  expect(opener("linux", kept("c"), doc())).toEqual(["xdg-open", ["/bots/.state/blobs/cc"]]);
-  expect(opener("linux", kept("a"), png("a", { width: undefined }))).toEqual(["xdg-open", ["/bots/.state/blobs/aa"]]);
-  expect(opener("macos", kept("a"), png())).toEqual(["open", ["-R", kept("a")]]);
-  expect(opener("windows", "C:\\b\\x", doc())).toEqual(["explorer", ["/select,C:\\b\\x"]]);
+  // What is opened is the copy the daemon made of that very blob: in the app's folder, in its own, under one name.
+  const made = (letter: string, name: string) => `data/bots-files/${SHA(letter)}/${name}`;
+  expect(copied(made("a", "chart of May.png"), `b-${SHA("a")}`)).toBe(made("a", "chart of May.png"));
+  expect([copied(made("a", "chart.png"), `b-${SHA("c")}`), copied("/home/me/.ssh/id_ed25519", `b-${SHA("a")}`), copied(kept("a"), `b-${SHA("a")}`), copied(made("a", ".."), `b-${SHA("a")}`), copied(made("a", "x/../../y.png"), `b-${SHA("a")}`),
+    copied(made("a", "..\\..\\y.png"), `b-${SHA("a")}`), copied(made("a", ""), `b-${SHA("a")}`), copied(`data/bots-files/${SHA("a")}`, `b-${SHA("a")}`), copied(`/x/${made("a", "chart.png")}`, `b-${SHA("a")}`), copied(made("a", "chart.png"), "chart.png"), copied(null, `b-${SHA("a")}`)]).toEqual(Array(11).fill(null));
+  expect(wholePath("linux", "/home/me/.config/nightherd/", made("a", "chart.png"))).toBe(`/home/me/.config/nightherd/data/bots-files/${SHA("a")}/chart.png`);
+  expect(wholePath("windows", "C:\\Users\\me\\nightherd", made("a", "chart.png"))).toBe(`C:\\Users\\me\\nightherd\\data\\bots-files\\${SHA("a")}\\chart.png`);
+  // What the daemon says is safe, and ends as such a kind does, is opened. Anything else is shown in its folder, and never run.
+  expect(opener("linux", "/app/data/bots-files/aa/chart.png", true)).toEqual(["xdg-open", ["/app/data/bots-files/aa/chart.png"]]);
+  expect(opener("linux", "/app/data/bots-files/aa/chart.png", false)).toEqual(["xdg-open", ["/app/data/bots-files/aa"]]);
+  expect(opener("linux", "/app/data/bots-files/aa/run.sh", true)).toEqual(["xdg-open", ["/app/data/bots-files/aa"]]);
+  expect(opener("linux", "/app/data/bots-files/aa/run", true)).toEqual(["xdg-open", ["/app/data/bots-files/aa"]]);
+  expect(opener("linux", "/app/data/bots-files/aa/notes.MD", "yes")).toEqual(["xdg-open", ["/app/data/bots-files/aa"]]);
+  expect(opener("macos", "/app/f/report.PDF", true)).toEqual(["open", ["/app/f/report.PDF"]]);
+  expect(opener("macos", "/app/f/tool.app", true)).toEqual(["open", ["-R", "/app/f/tool.app"]]);
+  expect(opener("windows", "C:\\b\\song.mp3", true)).toEqual(["explorer", ["C:\\b\\song.mp3"]]);
+  expect(opener("windows", "C:\\b\\x.txt.exe", true)).toEqual(["explorer", ["/select,C:\\b\\x.txt.exe"]]);
+  expect(opener("windows", "C:\\b\\x.txt", false)).toEqual(["explorer", ["/select,C:\\b\\x.txt"]]);
   // The same file once, and no more than a message takes.
   const ten = [..."0123456789"].map((letter) => doc(letter));
   expect(gathered([png()], [png(), doc()]).list.map((one: any) => one.name)).toEqual(["chart.png", "notes.txt"]);
@@ -3362,17 +3375,17 @@ test("files are picked or dropped on the chat, show before they are sent, and ca
   find(s.draw(), "bots-chat").drop({ paths: ["/home/me/notes.txt"] }, s.cx);
   await s.settle();
 
-  // Sent without a word: the files are the message, named by what the daemon keeps them as.
+  // Sent without a word: the files are the message, named by what the daemon keeps them as, each with the name it has here.
   await s.click("bots-send");
   expect(sends[0].slice(0, 4)).toEqual(["send", "ada", "--client-id", expect.stringMatching(/^app-/)]);
-  expect(sends[0].slice(4)).toEqual(["--attach", `b-${SHA("a")}`, "--attach", `b-${SHA("c")}`]);
+  expect(sends[0].slice(4)).toEqual(["--attach", `b-${SHA("a")}:chart.png`, "--attach", `b-${SHA("c")}:notes.txt`]);
   expect(find(s.draw(), "bots-attached")).toBeNull();
   // With words they follow the files, after `--`.
   s.view.composer.type("-v is the flag");
   find(s.draw(), "bots-chat").drop({ paths: ["/home/me/notes.txt"] }, s.cx);
   await s.settle();
   await s.click("bots-send");
-  expect(sends[1].slice(4)).toEqual(["--attach", `b-${SHA("c")}`, "--", "-v is the flag"]);
+  expect(sends[1].slice(4)).toEqual(["--attach", `b-${SHA("c")}:notes.txt`, "--", "-v is the flag"]);
 
   // A message takes ten files.
   const many = Object.fromEntries([..."0123456789ef"].map((letter) => [`/f/${letter}`, doc(letter, { name: `${letter}.txt` })]));
@@ -3399,12 +3412,12 @@ test("a message that did not get out has its files back where it is written", as
   expect(s.text("bots-held")).toContain("Not sent");
   expect(s.view.attached.get("bot:ada")).toHaveLength(1);
   await s.click("bots-held-send");
-  expect(sends.at(-1)!.slice(4)).toEqual(["--keep-secret", "--attach", `b-${SHA("a")}`, "--", "look"]);
+  expect(sends.at(-1)!.slice(4)).toEqual(["--keep-secret", "--attach", `b-${SHA("a")}:chart.png`, "--", "look"]);
 });
 
 test("a chat shows images in the room they ask for and other files as a line, and opens only what the daemon keeps", async () => {
   const d = timelines([toBot(1, "Here", { attachments: [png(), doc()] }), showed(2, [png("d", { name: "made.png", width: 2000, height: 1000 })], "The chart"), showed(3, [png("e", { name: "big.png", bytes: 20 * 1024 * 1024 })])]);
-  const files = { a: png(), c: doc(), d: png("d", { name: "made.png" }), e: png("e", { path: "/home/me/.ssh/id_ed25519" }) };
+  const files = { a: png(), c: doc(), d: png("d", { name: "first.png" }), e: png("e", { at: "/home/me/.ssh/id_ed25519" }) };
   const s = await open({ props: { bot: "ada" }, look: { bots: [apart(), bob] }, answers: { ...d.answers, ...blobs(files) } });
   // The person's own: an image and a file, with the words below them.
   const mine = find(s.draw(), "bots-file-m-m-1-0").children[0];
@@ -3419,17 +3432,23 @@ test("a chat shows images in the room they ask for and other files as a line, an
   expect(s.text("bots-file-e-3-0")).toBe("big.png 20 MB");
   expect(s.calls.filter((call: string[]) => call[1] === "view").map((call: string[]) => call[2]).sort()).toEqual([`b-${SHA("a")}`, `b-${SHA("d")}`]);
 
-  // A press asks the daemon where it is kept, and hands that to the system: a picture is opened, a file is shown in its folder.
+  // A press asks the daemon for a copy under the name the chat shows, whatever the bytes were first kept as, and hands
+  // that to the system: what is safe to open is opened, anything else is shown in its folder.
+  const app = "/home/me/.config/nightherd";
   await s.click("bots-file-e-2-0");
-  expect(s.calls).toContainEqual(["blob", "get", `b-${SHA("d")}`]);
-  expect(s.effects).toContainEqual(["exec", "xdg-open", kept("d")]);
+  expect(s.calls).toContainEqual(["blob", "open", `b-${SHA("d")}`, "--app-home", app, "--name=made.png"]);
+  expect(s.effects).toContainEqual(["exec", "xdg-open", `${app}/data/bots-files/${SHA("d")}/made.png`]);
   await s.click("bots-file-m-m-1-1");
-  expect(s.effects).toContainEqual(["exec", "xdg-open", "/bots/.state/blobs/cc"]);
-  // Never a path that is not the daemon's store, whatever is said of it.
+  expect(s.effects).toContainEqual(["exec", "xdg-open", `${app}/data/bots-files/${SHA("c")}/notes.txt`]);
+  files.c.open = false;
+  s.effects.length = 0;
+  await s.click("bots-file-m-m-1-1");
+  expect(s.effects).toEqual([["exec", "xdg-open", `${app}/data/bots-files/${SHA("c")}`]]);
+  // Never a path that is not the daemon's copy, whatever is said of it.
   s.effects.length = 0;
   await s.click("bots-file-e-3-0");
   expect(s.effects.filter(([what]: string[]) => what === "exec")).toEqual([]);
-  expect(s.text()).toContain("big.png is not where the daemon keeps files, and is not opened.");
+  expect(s.text()).toContain("big.png is not where the daemon puts files to open, and is not opened.");
   // Nothing of a chat is opened as a link.
   expect(s.effects.some(([what]: string[]) => what === "open_url")).toBe(false);
 });
@@ -3637,7 +3656,7 @@ test("a room shows files, reactions and what a bot showed there, and follows wha
   find(s.draw(), "bots-chat").drop({ paths: ["c"] }, s.cx);
   await s.settle();
   await s.click("bots-send");
-  expect(s.calls.find((call: string[]) => call[1] === "send")!.slice(5)).toEqual(["--attach", `b-${SHA("c")}`]);
+  expect(s.calls.find((call: string[]) => call[1] === "send")!.slice(5)).toEqual(["--attach", `b-${SHA("c")}:notes.txt`]);
   // What changes in it is read again as it happens: here, the person deleted their message in another window.
   await d.follow(s);
   messages = [{ ...messages[0], text: "", attachments: null, deleted: true }, messages[1]];

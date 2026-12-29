@@ -113,7 +113,9 @@ Messages
       --attach <path|blob>  a file or an image to go with it, or the id of a blob;
                             more than once for several, and then the text can be
                             left out. A harness that takes images in a message
-                            is shown the image; any other is told where the file is
+                            is shown the image; any other is told where the file is.
+                            <blob>:<name> gives a blob the name it has in this
+                            message, when it was kept before under another
       --keep-secret         send it although it looks like it has a password or a
                             token in it. Without this such a message is not sent
                             (code secret_found): keep the secret in the vault
@@ -133,6 +135,14 @@ Messages
                             it from, and print that path from the app's home:
                             data/bots-images/<sha256>.<ending>. PNG, JPEG, GIF
                             and WebP of at most 16 MB
+  blob open <id> --app-home <dir> [--name <name>]
+                            put a copy of a file under its own name (or <name>)
+                            into a folder of its own in the app's home, and print
+                            open or reveal, and that path from the app's home:
+                            data/bots-files/<sha256>/<name>. open for kinds that
+                            are safe to open (images, PDF, text, Markdown, CSV,
+                            JSON, sound and video); anything else is only to be
+                            shown in its folder
   queue list [--bot <id>] [--all]
                             undelivered messages; --all: delivered ones too
   queue flush [--bot <id>]  try to deliver now, without waiting out a backoff
@@ -855,14 +865,20 @@ fn message(
 }
 
 /// What `--attach` names, each time it is given: the id of a blob as it is,
-/// and a path made whole from here, since the daemon runs somewhere else.
-fn attached(args: &Args) -> Result<Vec<String>> {
+/// `<blob>:<name>` for a blob under the name it has in this message, and a
+/// path made whole from here, since the daemon runs somewhere else.
+fn attached(args: &Args) -> Result<Vec<Value>> {
+    use herdr_bot_daemon::blobs::is_id;
     let named = args.values.iter().filter(|(name, _)| name == "attach");
     let whole = |(_, file): &(String, String)| {
-        if herdr_bot_daemon::blobs::is_id(file) {
-            return Ok(file.clone());
+        if is_id(file) {
+            return Ok(json!(file));
         }
-        whole_path(file)
+        match file.split_once(':') {
+            Some((id, name)) if is_id(id) && !name.trim().is_empty() => Ok(json!({ "id": id, "name": name })),
+            Some((id, _)) if is_id(id) => Ok(json!(id)),
+            _ => Ok(json!(whole_path(file)?)),
+        }
     };
     named.map(whole).collect()
 }

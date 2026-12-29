@@ -209,6 +209,29 @@ fn a_file_is_kept_once_by_what_is_in_it() {
     assert_eq!(text["mime"], "text/plain");
     assert_ne!(text["id"], first["id"]);
 
+    // Sent by its id, a blob has the name the message gives it, and its kind
+    // goes by that name where the bytes do not say.
+    rig.bot("n", json!({}));
+    let named = json!([{"id": first["id"], "name": "dir/chart of May.png"}, {"id": text["id"], "name": "table.csv"}]);
+    let sent = rig.ok("message.send", json!({"bot": "n", "attachments": named}));
+    let sent = &sent["message"]["attachments"];
+    assert_eq!(
+        (&sent[0]["name"], &sent[0]["mime"], &sent[0]["id"]),
+        (&json!("chart of May.png"), &json!("image/png"), &first["id"])
+    );
+    assert_eq!(
+        (&sent[1]["name"], &sent[1]["mime"], &sent[1]["id"]),
+        (&json!("table.csv"), &json!("text/csv"), &text["id"])
+    );
+    let shown = timeline(&rig, "n")[0]["body"]["attachments"].clone();
+    assert_eq!(shown[0]["name"], "chart of May.png");
+    // Without one it is as it was first added.
+    let sent = rig.ok(
+        "message.send",
+        json!({"bot": "n", "attachments": [first["id"]]}),
+    );
+    assert_eq!(sent["message"]["attachments"][0]["name"], "shot.png");
+
     // Only files, of a size, by a whole path.
     let dir = rig.tmp.path().join("desk");
     assert_eq!(

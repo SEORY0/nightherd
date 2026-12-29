@@ -599,6 +599,7 @@ impl Service {
             "blob.add" => self.blob_add(params),
             "blob.get" => self.blob_get(params),
             "blob.view" => self.blob_view(params),
+            "blob.open" => self.blob_open(params),
             "chat.attach" => self.chat_attach(params),
             "chat.say" => self.chat_say(params),
             "chat.card" => self.chat_card(params),

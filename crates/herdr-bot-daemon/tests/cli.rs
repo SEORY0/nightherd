@@ -124,6 +124,41 @@ fn a_conversation_from_the_command_line() {
 }
 
 #[test]
+fn files_from_the_command_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    text(home, &["bot", "create", "ada"]);
+    std::fs::write(home.join("first.txt"), "the same words").unwrap();
+    let blob = json(home, &["blob", "add", "first.txt"])["blob"].clone();
+    let id = blob["id"].as_str().unwrap();
+    assert_eq!(blob["name"], "first.txt");
+
+    // A blob goes under the name the message gives it, and without one as it was kept.
+    let named = format!("{id}:notes of May.md");
+    let sent = json(home, &["send", "ada", "--attach", &named, "--attach", "first.txt"]);
+    let files = sent["message"]["attachments"].as_array().unwrap().clone();
+    assert_eq!(files.len(), 1, "the same bytes once: {sent}");
+    assert_eq!((&files[0]["name"], &files[0]["mime"], &files[0]["id"]), (&json!("notes of May.md"), &json!("text/markdown"), &blob["id"]));
+    let sent = json(home, &["send", "ada", "--attach", id]);
+    assert_eq!(sent["message"]["attachments"][0]["name"], "first.txt");
+    let sent = json(home, &["send", "ada", "--attach", &format!("{id}:")]);
+    assert_eq!(sent["message"]["attachments"][0]["name"], "first.txt");
+
+    // A copy to open, under that name: what is safe is opened, the rest shown.
+    let app = home.join("app");
+    std::fs::create_dir(&app).unwrap();
+    let app = app.to_string_lossy().into_owned();
+    let sha256 = blob["sha256"].as_str().unwrap();
+    assert_eq!(text(home, &["blob", "open", id, "--app-home", &app]), format!("open\tdata/bots-files/{sha256}/first.txt\n"));
+    assert_eq!(text(home, &["blob", "open", id, "--app-home", &app, "--name", "run.sh"]), format!("reveal\tdata/bots-files/{sha256}/run.sh\n"));
+    assert_eq!(std::fs::read_to_string(home.join("app/data/bots-files").join(sha256).join("run.sh")).unwrap(), "the same words");
+    assert_eq!(run(home, &["blob", "open", id]).status.code(), Some(2));
+    // Only the person.
+    let as_bot = bin(home).env("HERDR_BOT_SESSION", "s-0123456789a-0123456789abcdef").args(["--json", "blob", "open", id, "--app-home", &app]).output().unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&as_bot.stdout).unwrap()["ok"], false);
+}
+
+#[test]
 fn memory_and_skills_from_the_command_line() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();

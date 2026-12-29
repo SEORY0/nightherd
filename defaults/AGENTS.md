@@ -1306,7 +1306,8 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   refused them.
   Files go with a message: `nightherd-botd send <bot> [<text>] --attach <path>` (several times for several; also
   `room send`), or `--attach <blob id>` for one kept before with `nightherd-botd blob add <path>` (`blob get <id>`
-  says what it is). They are kept once by what is in them under `.state/blobs`, which is the person's: a bot reads
+  says what it is; `--attach <blob id>:<name>` sends it under that name, since the same bytes keep the name they
+  were first added with). They are kept once by what is in them under `.state/blobs`, which is the person's: a bot reads
   its own copy, whose path it is told with the message, and a harness that takes images (claude, codex, ACP agents
   that say so) is shown the image itself. A bot puts a file or image it made into its chat with the tool `attach`
   (`nightherd-botd tool attach path=<file>`; a file in its folder always, elsewhere as far as it may read there,
@@ -1315,6 +1316,10 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   `body.attachments` (`id`, `name`, `mime`, `bytes`, `path`, `sha256`, and `width` and `height` for an image), and
   what a bot attached is an entry of kind `attachment`. `nightherd-botd blob view <id> --app-home <dir>` copies an
   image to `data/bots-images/` in that app home and prints the path, for a mod to show with `image()`.
+  `nightherd-botd blob open <id> --app-home <dir> [--name <name>]` copies any file to
+  `data/bots-files/<sha256>/<name>` there, under its own name, and prints `open` or `reveal` before the path:
+  `open` only for kinds that are safe to open (images, PDF, text, Markdown, CSV, JSON, sound and video); anything
+  else is only to be shown in its folder. Both are the person's.
   A bot shows a structured card with the tool `card` (`nightherd-botd tool card kind=progress label=Indexing
   progress=40`; the kinds are `link`, `items`, `progress`, `handoff` and `table`, links are http or https only, and
   `update=<entry>` changes a card of its own) and reacts with `react` (`nightherd-botd tool react emoji=👍`). In a
@@ -1326,8 +1331,9 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   a bot is refused them. In `timeline --json` a card is an entry of kind `card` (`body.card`), reactions are
   `body.reactions`, and an edited or deleted message has `body.edited` or `body.deleted`.
   In the window the person attaches files from the menu beside the place to write or drops them on a chat, and
-  sends them with or without words. A chat shows images as they are and other files as a line (a press shows the
-  kept file with the system's own opener), a bot's cards, and the reactions below each message; beside a message,
+  sends them with or without words. A chat shows images as they are and other files as a line (a press opens a
+  copy under the file's own name with the system's own opener if its kind is safe to open, and else shows it in
+  its folder), a bot's cards, and the reactions below each message; beside a message,
   React, and on the person's own also Edit and Delete. A bot's session still remembers a message it had read
   before it was edited or deleted: the window says so and offers a new session, which is
   `nightherd-botd bot start <id> --new` (the person's alone; `--restart` goes on with the same conversation).

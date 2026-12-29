@@ -26,7 +26,7 @@ import { chooser } from "./characters.js";
 import { Chat } from "./chat.js";
 import { client, places } from "./client.js";
 import { away, mainBot } from "./coding.js";
-import { MOST_FILES, copyOf, fileName, gathered, opener, pictured, stored } from "./composer.js";
+import { MOST_FILES, copied, copyOf, fileName, gathered, opener, pictured, wholePath } from "./composer.js";
 import { Head } from "./head.js";
 import { HomePage, needs } from "./home.js";
 import { LibraryPage, beginWith, chosen, insert, naming, repertoire } from "./library.js";
@@ -897,8 +897,9 @@ export default class Bots extends View {
     this.act(cx, `send:${key}`, async (cx) => {
       for (let one; (one = this.outbox.get(key).find((each) => !each.told));) {
         try {
-          // The files go as the blobs they are kept as, and without a text they are the message. A lone "-" would mean standard input.
-          const attach = (one.files ?? []).flatMap((file) => ["--attach", file.id]), words = one.text || !attach.length ? ["--", one.text === "-" ? "- " : one.text] : [];
+          // The files go as the blobs they are kept as, each with the name it has here: the same bytes may have been kept before
+          // under another. Without a text they are the message. A lone "-" would mean standard input.
+          const attach = (one.files ?? []).flatMap((file) => ["--attach", file.name ? `${file.id}:${file.name}` : file.id]), words = one.text || !attach.length ? ["--", one.text === "-" ? "- " : one.text] : [];
           const answer = await this.botd([...(at.kind === "bot" ? ["send"] : ["room", "send"]), at.id, "--client-id", one.id, ...(one.keep ? ["--keep-secret"] : []), ...attach, ...words],
             { timeout: at.kind === "bot" ? SENDS : undefined });
           // It was a word to stop: the bot never got it, and the daemon stopped all that the bot was at.
@@ -1001,14 +1002,18 @@ export default class Bots extends View {
   }
 
   /**
-   * Brings a file of a chat before the person, with the system's own opener. Where it is kept is asked of the daemon and
-   * checked to be its store: never a path that a message or a bot gave.
+   * Brings a file of a chat before the person, with the system's own opener. The daemon makes a copy of it under the
+   * name the chat shows, in a folder of its own in the app's home, and says whether its kind is safe to open. That place
+   * is checked to be the daemon's: never a path that a message or a bot gave. What is not safe to open is shown in its folder.
    */
   openFile(file, cx) {
     this.act(cx, `open:${file.id}`, async () => {
-      const { blob } = await this.newer(["blob", "get", file.id]);
-      if (!stored(blob?.path, file.id)) throw new Error(`${file.name || "The file"} is not where the daemon keeps files, and is not opened.`);
-      const [command, args] = opener(window()?.platform, blob.path, blob);
+      const home = appHome(), platform = window()?.platform;
+      // `--name=`, so that a name that begins with dashes is still a name.
+      const { path, open } = await this.newer(["blob", "open", file.id, "--app-home", home, ...(file.name ? [`--name=${file.name}`] : [])]);
+      const place = copied(path, file.id);
+      if (!place) throw new Error(`${file.name || "The file"} is not where the daemon puts files to open, and is not opened.`);
+      const [command, args] = opener(platform, wholePath(platform, home, place), open);
       try {
         await exec(command, args, { timeout: 20000 });
       } catch (e) {

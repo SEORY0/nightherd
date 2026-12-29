@@ -2193,10 +2193,12 @@ In this order; the first that fits decides.
 6. **Balanced, without a question**: what changes nothing; reading; changing files in the bot's working directory (not under
    `.git`); commands that only look (`ls`, `cat`, `grep`, `git status|log|diff|show`, `find` without `-delete` or `-exec`…, with
    nothing written to a file and nothing run in the background).
-7. **The reviewer**, for all else: a model that is shown what the person wrote lately (their last three messages to the bot, or
-   what began the turn and whose words those are: a routine, another bot), the tool, what it was given, and the folder. It never
-   sees what a tool returned or what the bot wrote, and it has no tools. It answers `{"decision": "allow" | "ask", "reason": "…"}`:
-   allow what the person asked for and what is needed for it and easy to undo, ask otherwise. It cannot refuse. No answer in 40
+7. **The reviewer**, for all else: a model that is shown what the person wrote lately (their last three messages to the bot
+   that they did not delete since, or what began the turn and whose words those are: a routine, another bot), the tool, what it
+   was given, and the folder. It never sees what a tool returned or what the bot wrote, and it has no tools. It answers
+   `{"decision": "allow" | "ask", "reason": "…"}`: allow what the person asked for and what is needed for it and easy to undo,
+   ask otherwise. It judges this one action: a request with several steps is done one action at a time, and the other steps
+   are no reason to ask about a harmless one (each is reviewed when it comes). It cannot refuse. No answer in 40
    seconds, a failure, or an answer that is not that JSON means ask. At most 40 reviews in a turn; after that everything asks.
 
 The reviewer is the person's own `claude`, run once per request: `claude -p --model haiku --tools "" --strict-mcp-config
@@ -2339,7 +2341,8 @@ The folder goes with the bot.
 ### A message with files
 
 `message.send` and `room.send` take `attachments`: a list in which each is the id of a blob, an absolute path (which is added
-to the store), or an object `{"id": …}` or `{"path": …}`, either with a `name` to show it under. The same file twice is once.
+to the store), or an object `{"id": …}` or `{"path": …}`, either with a `name` to show it under: a blob that was kept before under another name goes under this one, and its kind
+is read again with it where the bytes do not say. The same file twice is once.
 With files, `text` can be left out. Only the person attaches this way: a bot or a subagent that names `attachments` is refused
 (`not_allowed`; in a room, a bot's own message with them is `invalid`).
 
@@ -2431,12 +2434,14 @@ follow), the counts begin anew after five minutes.
 | --- | --- | --- | --- |
 | `blob add <path> [--name <name>]` | `blob.add` | `path` (absolute), `name` | `blob` |
 | `blob get <id>` | `blob.get` | `id` | `blob`; `not_found` |
-| `send <bot> [<text>] --attach <path\|blob>...` | `message.send` | `attachments`, and as before | as before; `message.attachments` |
-| `room send <room> [<text>] --attach <path\|blob>...` | `room.send` | `attachments`, and as before | as before; `message.attachments` |
+| `send <bot> [<text>] --attach <path\|blob[:name]>...` | `message.send` | `attachments`, and as before | as before; `message.attachments` |
+| `room send <room> [<text>] --attach <path\|blob[:name]>...` | `room.send` | `attachments`, and as before | as before; `message.attachments` |
 | `tool say text=<text>` | `chat.say` | `bot`, `text` | `bot`, `entry` |
 | `tool attach path=<path> [name=<name>] [text=<text>]` | `chat.attach` | `bot`, `path`, `name`, `text` | `bot`, `entry`, `attachment` |
 
 `--attach` can be given several times; the command makes a path whole from where it runs, since the daemon runs elsewhere.
+`--attach <blob>:<name>` sends a blob under the name it has in this message (`{"id": …, "name": …}`): the same bytes may
+have been kept before as something else, and `blob add` keeps only the first name.
 `timeline` shows the files of an entry in brackets after its text.
 
 ### Limits
@@ -2490,7 +2495,8 @@ A reaction is one emoji on an entry that somebody said (a text, a file, a card),
   what is set already changes nothing and tells nothing.
 - A reaction never begins a turn and delivers nothing.
 - A 👎 of the person's on what a bot said is noted for that bot (`.state/since/<bot>.jsonl`) and told once, with its next
-  turn. Taken off before that, it is not told.
+  turn. Taken off before that, it is not told. `since` is one of the daemon's own folders that claude's settings keep a
+  bot from (`KEPT_FOLDERS`): a bot is told what is there, and never reads it. The notes go with the bot when it is deleted.
 
 ### Editing and deleting
 
@@ -2537,13 +2543,26 @@ that path relative to the app's home, since a window only loads images from ther
 16 MiB, only into a folder that exists and is named whole, and only for the person. It is a copy as a bot's is: never a
 link, and whatever else is at that place is replaced.
 
+### A file to open
+
+`blob.open` (`id`, `app_home`, `name`) puts a copy of any file into `<app home>/data/bots-files/<sha256>/<name>`: a folder
+of its own for each blob, and the file under the name the chat shows (`name`, or the one it was first kept with), made
+safe as every name is. A picture whose name does not end as its kind does gets that ending, and a name that Windows keeps
+for a device (`NUL`, `COM1`) gets `_` before it. It answers with `path`, relative to the app's home, the `blob` under
+that name, and `open`: whether a press may open it. That is true only when the name ends as one of these kinds does and the
+bytes do not say otherwise (`blobs::OPENED`): PNG, JPEG, GIF, WebP and BMP (always by their bytes), PDF, plain text
+(`txt`, `text`, `log`), Markdown, CSV, JSON, sound (`mp3`, `wav`, `m4a`, `ogg`, `oga`, `flac`, `aac`) and video (`mp4`,
+`m4v`, `mov`, `webm`, `mkv`). Nothing that a system runs and nothing that carries a program (scripts, SVG, HTML, office
+files, archives, a name without an ending): those are only to be shown in their folder. As `blob.view`: only into a folder
+that exists and is named whole, only for the person, never a link, and whatever else is at that place is replaced.
+
 ### Tools, and who may
 
 - `card` and `react` are in `tools::catalog` beside `say` and `attach`, and need no question as they: claude is started
   with them allowed, and the review allows them for every bot after the person's `deny` and `ask` rules. Called from a
   block in a terminal bot's answer they run as the other tools that need no question do, without the review.
 - A bot calls them for itself only, and a session's endpoint takes them as its bot's. `reaction.set`, `message.edit`,
-  `message.delete` and `blob.view` are not taken at a session's endpoint.
+  `message.delete`, `blob.view` and `blob.open` are not taken at a session's endpoint.
 - The guide has both, and `## Showing results` says when to use a card and an emoji.
 - `history.list` and `room.history` mask the names of files for the person, as the timeline does.
 
@@ -2557,6 +2576,7 @@ link, and whatever else is at that place is replaced.
 | `message edit <conv> <entry> <text> [--keep-secret]` | `message.edit` | `conv`, `entry`, `text`, `keep_secret` | `conv`, `entry`, `changed`, `told`, and `queued` in a bot's chat; `secret_found` |
 | `message delete <conv> <entry>` | `message.delete` | `conv`, `entry` | `conv`, `entry`, `deleted`, `told`, `cancelled` |
 | `blob view <id> --app-home <dir>` | `blob.view` | `id`, `app_home` (absolute) | `path`, `blob` |
+| `blob open <id> --app-home <dir> [--name <name>]` | `blob.open` | `id`, `app_home` (absolute), `name` | `path`, `open`, `blob` |
 
 `tool card` takes a list or a table as JSON (`items='[{"text":"Book","status":"done"}]'`). `timeline` shows a card on one
 line, `[edited]` and `(deleted)`, and reactions as `{👍 2}`.
@@ -2585,7 +2605,8 @@ The `bots` mod shows and does all of the above: `defaults/mods/bots/composer.js`
   most 10; the same file twice is once.
 - **Before it is sent** the files are over the place to write: an image as a small picture, anything else as its name
   and size, each with a button that takes it off. They are kept for each chat, as the text being written is.
-- **Sending.** `send <bot> --client-id <key> --attach <blob>... [-- <text>]`, and the same for a room. Without a text
+- **Sending.** `send <bot> --client-id <key> --attach <blob>:<name>... [-- <text>]`, and the same for a room: each file
+  goes under the name it was attached with, also when the same bytes were kept before under another. Without a text
   the files are the message, and the button to send is lit. The message is in the chat at once with its files, as
   every message is. One that did not get out, or was held back for a secret, has its files attached again.
 
@@ -2598,16 +2619,19 @@ The `bots` mod shows and does all of the above: `defaults/mods/bots/composer.js`
   it is `data/bots-images/<sha256>.<png|jpg|jpeg|gif|webp>`. An image the daemon makes no copy of is a line like any
   other file.
 - Any other file is a line with its name and size.
-- **Opening.** A press asks the daemon where the blob is kept (`blob get <id>`), checks that the answer is
-  `…/.state/blobs/<two letters>/<sha256>` of that very blob, and hands it to the system's own opener with `exec`
-  (`open_url` takes only links of the web, and no link of a chat is a file's). Never a path that a message or a bot
-  gave. What a kept file is called has no ending, and what a bot attached must not be run by a click, so:
+- **Opening.** A press asks the daemon for a copy under the name the chat shows
+  (`blob open <id> --app-home <appHome()> --name=<name>`), checks that the answer is
+  `data/bots-files/<sha256 of that very blob>/<one name>` and nothing else, and hands that place in the app's home to the
+  system's own opener with `exec` (`open_url` takes only links of the web, and no link of a chat is a file's). Never a
+  path that a message or a bot gave, and never the kept bytes themselves. It is opened only if the daemon says `open`
+  and its name ends as a kind that is safe to open does (the window has the same list); what a bot attached is not run
+  by a press, so everything else is shown in its folder:
 
-  | System | A picture the daemon read as one (it has `width` and `height`) | Anything else |
+  | System | Safe to open | Anything else |
   | --- | --- | --- |
-  | Linux | `xdg-open <blob>`: opened by what is in it | `xdg-open <its folder>` |
-  | macOS | `open -R <blob>`: shown in the Finder | the same |
-  | Windows | `explorer /select,<blob>`: shown in the Explorer | the same |
+  | Linux | `xdg-open <copy>` | `xdg-open <its folder>` |
+  | macOS | `open <copy>` | `open -R <copy>`: shown in the Finder |
+  | Windows | `explorer <copy>` | `explorer /select,<copy>`: shown in the Explorer |
 
 ### Cards
 
@@ -2675,8 +2699,8 @@ card about the session, what a bot does in between, rooms, and an older daemon. 
 ### Limits
 
 - An image from the clipboard cannot be pasted: the app has that only for its own feedback form.
-- A kept file has no ending to its name. On macOS and Windows a press shows it in its folder and does not open it; on
-  Linux only pictures are opened. There is no "save as".
+- The copies that a press makes under `data/bots-files` stay there: nothing removes them. There is no "save as".
+- Opening a copy was tried on Linux only; `open <copy>` and `explorer <copy>` are as those systems document them.
 - Emoji are offered from a list of eight. Any other is put on from the command line, and shown.
 - Images are drawn in points as large as their pixels, so they look larger on a screen that doubles them.
 - An image whose copy could not be made stays a line until the window is opened again.

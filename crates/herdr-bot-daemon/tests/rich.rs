@@ -540,6 +540,7 @@ fn a_bot_reacts_to_the_message_of_its_turn() {
         ),
         ("message.delete", json!({"conv": "bot:a", "entry": message})),
         ("blob.view", json!({"id": "b-0", "app_home": "/tmp"})),
+        ("blob.open", json!({"id": "b-0", "app_home": "/tmp"})),
     ] {
         let refused = at(&endpoint, op, params);
         assert_eq!(refused.code.as_deref(), Some("not_allowed"), "{op}");
@@ -1390,6 +1391,129 @@ fn an_image_says_how_large_it_is_and_is_copied_to_where_a_window_shows_it() {
     let big = rig.ok("blob.add", json!({"path": big}))["blob"].clone();
     let asked = json!({"id": big["id"], "app_home": app});
     assert_eq!(rig.ask("blob.view", asked).unwrap_err(), "invalid");
+}
+
+#[test]
+fn a_file_is_copied_under_its_own_name_to_where_the_person_opens_it() {
+    let rig = Rig::new();
+    let address = rig.bot("a", json!({}));
+    let dir = rig.tmp.path().join("desk");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("shot.png"), PNG).unwrap();
+    fs::write(dir.join("notes.txt"), "hello").unwrap();
+    fs::write(dir.join("run.sh"), "#!/bin/sh\necho hi\n").unwrap();
+    fs::write(dir.join("page.html"), "<script>1</script>").unwrap();
+    fs::write(dir.join("fake.png"), "MZ not a picture").unwrap();
+    fs::write(dir.join("report.pdf"), "%PDF-1.7 ...").unwrap();
+    let app = rig.tmp.path().join("app-home");
+    fs::create_dir_all(&app).unwrap();
+    let add = |name: &str| rig.ok("blob.add", json!({"path": dir.join(name)}))["blob"].clone();
+    let open = |blob: &Value, name: Option<&str>| {
+        let mut asked = json!({"id": blob["id"], "app_home": app});
+        if let Some(name) = name {
+            asked["name"] = json!(name);
+        }
+        rig.ok("blob.open", asked)
+    };
+
+    // Under the name it has, in a folder of its own, and a copy as a bot's is.
+    let png = add("shot.png");
+    let sha256 = png["sha256"].as_str().unwrap();
+    let opened = open(&png, None);
+    assert_eq!(opened["path"], format!("data/bots-files/{sha256}/shot.png"));
+    assert_eq!(opened["open"], true);
+    assert_eq!(opened["blob"], png);
+    let copy = app.join("data/bots-files").join(sha256).join("shot.png");
+    assert_eq!(fs::read(&copy).unwrap(), PNG);
+    let kept_at = PathBuf::from(png["path"].as_str().unwrap());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(fs::metadata(&copy).unwrap().nlink(), 1);
+        assert_ne!(
+            fs::metadata(&copy).unwrap().ino(),
+            fs::metadata(&kept_at).unwrap().ino()
+        );
+    }
+    // Changed there, the kept bytes are as they were, and it is made again.
+    fs::write(&copy, "scribbled").unwrap();
+    open(&png, None);
+    assert_eq!(fs::read(&copy).unwrap(), PNG);
+    assert_eq!(fs::read(&kept_at).unwrap(), PNG);
+    #[cfg(unix)]
+    {
+        // Neither a link at its place nor one at its folder's is followed.
+        let elsewhere = rig.tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("theirs.png"), "someone's").unwrap();
+        fs::remove_file(&copy).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("theirs.png"), &copy).unwrap();
+        open(&png, None);
+        assert!(!fs::symlink_metadata(&copy).unwrap().is_symlink());
+        assert_eq!(
+            fs::read_to_string(elsewhere.join("theirs.png")).unwrap(),
+            "someone's"
+        );
+        let folder = copy.parent().unwrap();
+        fs::remove_dir_all(folder).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, folder).unwrap();
+        open(&png, None);
+        assert!(fs::symlink_metadata(folder).unwrap().is_dir());
+        assert!(!elsewhere.join("shot.png").exists());
+    }
+
+    // The name of the message at hand, when the bytes were kept under another.
+    let again = open(&png, Some("../../chart of May.png"));
+    assert_eq!(
+        again["path"],
+        format!("data/bots-files/{sha256}/chart of May.png")
+    );
+    assert_eq!(again["blob"]["name"], "chart of May.png");
+    assert_eq!(again["open"], true);
+    // A picture whose name says nothing, or something else, ends as what it is.
+    let plain = open(&png, Some("shot"));
+    assert_eq!(plain["path"], format!("data/bots-files/{sha256}/shot.png"));
+    let odd = open(&png, Some("shot.txt"));
+    assert_eq!(
+        (&odd["path"], &odd["open"]),
+        (
+            &json!(format!("data/bots-files/{sha256}/shot.txt.png")),
+            &json!(true)
+        )
+    );
+    // A name that Windows keeps for a device is not one a file gets.
+    let device = open(&png, Some("NUL.png"));
+    assert_eq!(device["path"], format!("data/bots-files/{sha256}/_NUL.png"));
+
+    // Text and PDF are opened too.
+    for name in ["notes.txt", "report.pdf"] {
+        let opened = open(&add(name), None);
+        assert_eq!(opened["open"], true, "{name}");
+        assert!(opened["path"].as_str().unwrap().ends_with(name), "{opened}");
+    }
+    // Nothing that runs or carries a program, whatever it is called, and
+    // nothing whose bytes are not what its name says: those are only shown.
+    let script = add("run.sh");
+    assert_eq!(open(&script, None)["open"], false);
+    assert_eq!(open(&add("page.html"), None)["open"], false);
+    assert_eq!(open(&add("fake.png"), None)["open"], false);
+    for name in ["run.exe", "run.desktop", "run.txt.lnk", "run", "notes.svg"] {
+        let shown = open(&script, Some(name));
+        assert_eq!(shown["open"], false, "{name}");
+        assert!(shown["path"].as_str().unwrap().ends_with(name), "{shown}");
+    }
+    assert_eq!(open(&add("report.pdf"), Some("report.txt"))["open"], false);
+    assert_eq!(open(&script, Some("song.mp3"))["open"], true);
+
+    // Only into a folder that is there, and only for the person.
+    let nowhere = json!({"id": png["id"], "app_home": rig.tmp.path().join("none")});
+    assert_eq!(rig.ask("blob.open", nowhere).unwrap_err(), "invalid");
+    let relative = json!({"id": png["id"], "app_home": "app-home"});
+    assert_eq!(rig.ask("blob.open", relative).unwrap_err(), "invalid");
+    let unknown = json!({"id": format!("b-{}", "0".repeat(64)), "app_home": app});
+    assert_eq!(rig.ask("blob.open", unknown).unwrap_err(), "not_found");
+    let by_bot = json!({"id": png["id"], "app_home": app, "caller": address});
+    assert_eq!(rig.ask("blob.open", by_bot).unwrap_err(), "not_allowed");
 }
 
 #[test]

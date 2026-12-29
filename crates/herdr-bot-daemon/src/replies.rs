@@ -186,12 +186,14 @@ fn rules(tool: &str, dir: &Path, what: &str) -> Vec<String> {
 /// vault and the token files from before it, the endpoints of sessions, what
 /// channels, sessions and terminals are started with, the records that
 /// bots read through the daemon (`history`, `timeline`) and never as files,
-/// and the files of all chats (`blobs`): a bot is given its own under `inbox`.
+/// the files of all chats (`blobs`): a bot is given its own under `inbox`,
+/// and what each bot is still to be told of edits and reactions (`since`),
+/// which the daemon says to it with its next turn.
 /// Not among them, since a bot is told to read there: `context`, `library`
 /// and `inbox`.
-pub const KEPT_FOLDERS: [&str; 14] = [
+pub const KEPT_FOLDERS: [&str; 15] = [
     "vault", "secrets", "ep", "channels", "sessions", "harness", "messages", "rooms", "timeline", "changes", "tasks", "routines",
-    "terminals", "blobs",
+    "terminals", "blobs", "since",
 ];
 /// And its own files there.
 pub const KEPT_FILES: [&str; 7] = ["audit.jsonl", "audit.1.jsonl", "drafts.jsonl", "settings.json", "work.jsonl", "refused.jsonl", "lock"];
@@ -424,7 +426,7 @@ mod tests {
             // By both names of the place, to read and to change.
             for place in [state.clone(), state.canonicalize().unwrap()] {
                 for tool in ["Read", "Edit"] {
-                    for what in ["vault/**", "secrets/**", "ep/**", "sessions/**", "audit.jsonl", "drafts.jsonl", "settings.json"] {
+                    for what in ["vault/**", "secrets/**", "ep/**", "sessions/**", "blobs/**", "since/**", "audit.jsonl", "drafts.jsonl", "settings.json"] {
                         assert!(deny.contains(&rule(tool, &place, what)), "{tool} {what}: {deny:?}");
                     }
                 }

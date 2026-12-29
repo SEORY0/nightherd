@@ -228,7 +228,7 @@ fn blob_line(blob: &Value) -> String {
     format!("{} ({}, {size}{pixels})", word(&blob["name"]), word(&blob["mime"]))
 }
 
-/// `blob add`, `blob get` and `blob view`: the files of chats, kept by what is in them.
+/// `blob add`, `blob get`, `blob view` and `blob open`: the files of chats, kept by what is in them.
 pub(super) fn blob(context: &mut Context, action: &str, args: Vec<String>) -> Result<()> {
     let one = |body: &Value| {
         let blob = &body["blob"];
@@ -256,7 +256,22 @@ pub(super) fn blob(context: &mut Context, action: &str, args: Vec<String>) -> Re
             let request = Request::new("blob.view").with("id", id).with("app_home", whole_path(app_home)?);
             context.show(&by_caller(request), |body| word(&body["path"]))
         }
-        "" => usage("blob needs a subcommand: add, get or view"),
+        "open" => {
+            let ([id], args) = plain(context, args, ["id"], &["app-home", "name"], &[])?;
+            let Some(app_home) = args.value("app-home") else {
+                return usage("blob open needs --app-home <dir>: the home of the app whose window opens it");
+            };
+            let request = Request::new("blob.open").with("id", id).with("app_home", whole_path(app_home)?);
+            let request = match args.value("name") {
+                Some(name) => request.with("name", name),
+                None => request,
+            };
+            context.show(&by_caller(request), |body| {
+                let how = if body["open"] == true { "open" } else { "reveal" };
+                format!("{how}\t{}", word(&body["path"]))
+            })
+        }
+        "" => usage("blob needs a subcommand: add, get, view or open"),
         other => usage(format!("unknown command \"blob {other}\"")),
     }
 }

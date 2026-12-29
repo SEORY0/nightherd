@@ -126,6 +126,29 @@ impl Service {
         Ok(json!({ "path": path, "blob": to_json(&blob)? }))
     }
 
+    /// The person's window asks for a file where the person can open it: a
+    /// copy under the name the chat shows (`name`, or the one it was first
+    /// kept with), in a folder of its own inside the app's home. `open` says
+    /// whether it is of a kind that a press may open; anything else is only
+    /// shown in its folder.
+    pub(super) fn blob_open(&self, params: Params) -> Reply {
+        params.only(&["id", "app_home", "name", "caller"])?;
+        self.person_only(&params)?;
+        let id = params.text("id")?;
+        let app_home = PathBuf::from(params.text("app_home")?);
+        let blobs = self.blobs();
+        let Some(blob) = blobs.get(&id)? else {
+            return Err(ServiceError::new("not_found", format!("no blob {id:?}")));
+        };
+        let name = params.optional::<String>("name")?;
+        let blob = match name.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => blobs.named(blob, name),
+            _ => blob,
+        };
+        let (path, open) = blobs.open(&app_home, &blob)?;
+        Ok(json!({ "path": path, "open": open, "blob": to_json(&blob)? }))
+    }
+
     pub(super) fn blob_get(&self, params: Params) -> Reply {
         params.only(&["id", "caller"])?;
         self.person_only(&params)?;
@@ -170,10 +193,7 @@ impl Service {
                         .ok_or_else(|| ServiceError::new("not_found", format!("no blob {id:?}")))?;
                     // Under the name it has in this message, if that is another one.
                     match name {
-                        Some(name) => Attachment {
-                            name: blobs::safe_name(name),
-                            ..found
-                        },
+                        Some(name) => blobs.named(found, name),
                         None => found,
                     }
                 }

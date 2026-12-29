@@ -43,23 +43,36 @@ export function fit(file, wide, tall = 320) {
   return { width: Math.max(16, Math.round(w * scale)), height: Math.max(16, Math.round(h * scale)) };
 }
 
-/** Whether a path is where the daemon keeps the bytes of this blob: `<bots>/.state/blobs/<two letters>/<sha256>`, and nothing else. */
-export function stored(path, id) {
-  const sha = BLOB.test(id ?? "") ? id.slice(2) : null, parts = String(path ?? "").split(/[\\/]/);
-  const whole = /^([\\/]|[A-Za-z]:[\\/])/.test(String(path ?? "")) && !parts.includes("..");
-  return Boolean(sha) && whole && parts.slice(-4).join("/") === `.state/blobs/${sha.slice(0, 2)}/${sha}`;
+/** The endings of the kinds that a press opens, as the daemon has them: images, PDF, plain text, Markdown, CSV, JSON, sound and video. Nothing that runs. */
+const OPENED = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "pdf", "txt", "text", "log", "md", "markdown", "csv", "json", "mp3", "wav", "m4a", "ogg", "oga", "flac", "aac", "mp4", "m4v", "mov", "webm", "mkv"];
+
+/**
+ * Where the daemon put the copy of this blob for the person to open, if that is such a place: in the app's folder, in
+ * a folder named by what the file is, under one name. `data/bots-files/<sha256>/<name>`, and nothing else.
+ */
+export function copied(path, id) {
+  const sha = BLOB.test(id ?? "") ? id.slice(2) : null, parts = String(path ?? "").split("/");
+  if (!sha || parts.length !== 4 || parts.slice(0, 3).join("/") !== `data/bots-files/${sha}`) return null;
+  const name = parts[3];
+  return !name || name === "." || name === ".." || /[\\\u0000-\u001f]/.test(name) ? null : parts.join("/");
+}
+
+/** That copy as the system names it: below the app's home, with the system's own mark between the folders. */
+export function wholePath(platform, home, place) {
+  const mark = platform === "windows" ? "\\" : "/";
+  return [String(home ?? "").replace(/[\\/]+$/, ""), ...place.split("/")].join(mark);
 }
 
 /**
- * The command that brings a kept file before the person, by the system's own opener. A picture that the daemon read
- * as one is opened where the system opens a file by what is in it. Everything else is shown in its folder and never
- * opened: a kept file has no ending to its name, and what a bot attached is not run by a click.
+ * The command that brings the copy of a file before the person, by the system's own opener. It is opened only when
+ * the daemon says its kind is safe to open and its name ends as such a kind does. Everything else is shown in its
+ * folder and never opened: what a bot attached is not run by a press.
  */
-export function opener(platform, path, file) {
-  if (platform === "macos") return ["open", ["-R", path]];
-  if (platform === "windows") return ["explorer", [`/select,${path}`]];
-  const picture = pictured(file) && file.width > 0 && file.height > 0;
-  return ["xdg-open", [picture ? path : path.replace(/[\\/][^\\/]+$/, "")]];
+export function opener(platform, path, open) {
+  const safe = open === true && OPENED.includes((/\.([^.\\/]+)$/.exec(path)?.[1] ?? "").toLowerCase());
+  if (platform === "macos") return ["open", safe ? [path] : ["-R", path]];
+  if (platform === "windows") return ["explorer", [safe ? path : `/select,${path}`]];
+  return ["xdg-open", [safe ? path : path.replace(/[\\/][^\\/]+$/, "")]];
 }
 
 /** The files of a list without those it has already, and no more than a message takes: `{ list, left }`, `left` being how many did not fit. */
@@ -74,11 +87,11 @@ export function gathered(list, more) {
   return { list: all, left };
 }
 
-/** A file as one line: its name and how large it is. A press shows it in its folder, and `drop` takes it off again. */
+/** A file as one line: its name and how large it is. A press opens it, or shows it in its folder, and `drop` takes it off again. */
 export function fileChip(host, ui, t, id, file, { drop = null, width = 260 } = {}) {
   const { div, h_flex, v_flex, svg } = ui, busy = host.doing.has(`open:${file.id}`);
   return h_flex().id(id).flex_none().max_w(width).h(44).pl(10).pr(drop ? 6 : 12).gap(9).items_center().rounded(12).bg(t.background).border_1().border_color(edge(t))
-    .when(!drop, (el) => el.cursor_pointer().hover((s) => s.bg(lit(t))).tooltip("Show in its folder").on_click((_e, cx) => host.openFile(file, cx)))
+    .when(!drop, (el) => el.cursor_pointer().hover((s) => s.bg(lit(t))).tooltip("Open, or show in its folder").on_click((_e, cx) => host.openFile(file, cx)))
     .when(busy, (el) => el.opacity(0.6))
     .child(svg(I("file-text")).size(16).flex_none().text_color(t.muted))
     .child(v_flex().min_w(0)
