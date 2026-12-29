@@ -361,9 +361,16 @@ impl Service {
             .changes
             .trusted(&self.home, bot, &Subject::Memory, now)?;
         let page = page.unwrap_or_default();
-        if held || page.trim().is_empty() {
+        if held {
             return Ok(());
         }
+        if page.trim().is_empty() {
+            // Emptied the last time, and stopped before that was noted.
+            return migrate::emptied(&self.home, bot);
+        }
+        // A page whose notes were saved before and that was not emptied
+        // (the daemon was stopped in between) is only emptied now: its
+        // lines are not saved again (see `memory::migrate`).
         let moved = migrate::migrate(&self.home, bot, &page, now)?;
         let summary = format!(
             "Moved into single notes: {} kept, {} wait for you, {} left out. The page as it was is in {}",
@@ -383,6 +390,7 @@ impl Service {
             true,
             now,
         )?;
+        migrate::emptied(&self.home, bot)?;
         self.audited(
             audit::DAEMON,
             Some(bot),
@@ -391,6 +399,25 @@ impl Service {
             "changed",
         );
         Ok(())
+    }
+
+    /// After a bot's note was corrected: the wording from before is not
+    /// left where the note was a line of the bot's page. That is the page
+    /// as it was kept, what is recorded of changes to it, and `MEMORY.md`
+    /// itself where that still has lines (an edit to it waits for the
+    /// person). Otherwise forgetting the note later would leave it there.
+    fn off_the_page(&self, store: &mut Store, bot: &str, was: &str, now: &Fact) {
+        if was == now.text {
+            return;
+        }
+        let scrubbed = migrate::forget(&self.home, bot, was)
+            .and_then(|()| store.changes.forget_note(bot, was));
+        if let Err(e) = scrubbed {
+            eprintln!(
+                "nightherd-botd: cannot take the earlier wording of {} out of what is kept of the MEMORY.md of {bot}: {e}",
+                now.id
+            );
+        }
     }
 
     /// The same, where not being able to must not keep anything back.
@@ -689,7 +716,7 @@ impl Service {
             category: params.optional("category")?,
         };
         let mixed = self.mixed_first(&actor);
-        let store = self.store();
+        let mut store = self.store();
         let fact = memory::find(&self.home, &id)?.ok_or_else(|| no_fact(&id))?;
         let said = [
             correction.text.as_deref(),
@@ -733,7 +760,17 @@ impl Service {
                 );
             }
         }
+        // A page that was not moved into the notes to the end still has the
+        // wording from before: it is emptied first, as before forgetting.
+        let reworded = correction.text.is_some();
+        if let (Scope::Bot(bot), true) = (&fact.scope, reworded) {
+            self.memory_moved(&mut store, bot)?;
+        }
+        let was = fact.text;
         let fact = memory::correct(&self.home, &id, correction, self.now())?;
+        if let Scope::Bot(bot) = &fact.scope {
+            self.off_the_page(&mut store, bot, &was, &fact);
+        }
         drop(store);
         self.search_refresh();
         self.audited(
@@ -770,8 +807,9 @@ impl Service {
             self.at_the_persons_word(&store, bot, "forgotten", mixed)?;
         }
         // A page that was not moved into the notes to the end (the daemon
-        // was stopped before it was emptied) is moved first: left as it is,
-        // the next move would save the forgotten note again from it.
+        // was stopped before it was emptied) is emptied first, so that the
+        // forgotten note is not left in it. Its lines are not saved again:
+        // that they were is on record beside the notes.
         if let Scope::Bot(bot) = &fact.scope {
             self.memory_moved(&mut store, bot)?;
         }
@@ -1067,8 +1105,9 @@ impl Service {
             }
             let correction = Correction { text: Some(note.clone()), ..Correction::default() };
             {
-                let _store = self.store();
-                memory::correct(&self.home, &fact.id, correction, self.now())?;
+                let mut store = self.store();
+                let now = memory::correct(&self.home, &fact.id, correction, self.now())?;
+                self.off_the_page(&mut store, &bot, &fact.text, &now);
             }
             let summary = format!("corrected {} ({}, {})", fact.id, fact.category.word(), fact.scope);
             self.audited(audit::PERSON, None, "memory", summary, "changed");

@@ -2878,8 +2878,18 @@ The first time a bot's context is put together, each line of a `MEMORY.md` that 
 that bot (source `file`). Lines that memory does not keep (a secret, contact details) are left out, and those the
 guard has findings for wait for the person. The page is kept as it was in `MEMORY.md.bak` beside it, then emptied,
 with a change on record from `[nightherd]` that says how many lines went where. Done once: a page that somebody
-writes later is taken in the same way and added to the backup. Forgetting a note first finishes a move that was
-cut short before the page was emptied, so that the page does not bring the note back.
+writes later is taken in the same way and added to the backup.
+
+The notes of a page are saved in one write, and in that same write a line in the notes' file
+(`.state/memory/<bot>.jsonl`, `{"moved":…}`, which is no fact) says which lines of the page were dealt with: a
+digest of each, not the words, and the counts. It is taken out once the page is empty. If the daemon is stopped
+after the notes were saved and before the page was emptied, the next move finds that line and only empties the
+page: no line is saved a second time, so a note that was corrected, replaced or forgotten in between does not come
+back in the wording the page still had. A line that somebody added to the page meanwhile is not among those dealt
+with and becomes a note. Stopped before the notes were saved, the whole move is done again. Forgetting a note of a
+bot's own, and correcting its text, first finish such a move, so that the page is empty. The wording that was
+forgotten or corrected is also taken out of the backup, out of what is recorded of changes to the page, and out
+of `MEMORY.md` itself where an edit to it still waits for the person.
 
 ### Tests
 

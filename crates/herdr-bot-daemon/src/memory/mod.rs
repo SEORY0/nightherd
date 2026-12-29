@@ -294,6 +294,25 @@ fn path(home: &BotHome, scope: &Scope) -> io::Result<PathBuf> {
     }
 }
 
+/// How the line begins that is no fact: what `migrate` keeps of a page it
+/// moved into a bot's notes. It is in the notes' own file so that the notes
+/// and it are written at once, and it stays through every later change.
+const MARK: &str = "{\"moved\":";
+
+/// That line of a file, if it has one.
+fn mark(home: &BotHome, scope: &Scope) -> io::Result<Option<String>> {
+    if *scope == Scope::Shared {
+        return Ok(None);
+    }
+    match fs::read_to_string(path(home, scope)?) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        text => Ok(text?
+            .lines()
+            .find(|line| line.starts_with(MARK))
+            .map(str::to_owned)),
+    }
+}
+
 /// All records of one file, oldest first; none without the file.
 pub fn load(home: &BotHome, scope: &Scope) -> io::Result<Vec<Fact>> {
     let path = path(home, scope)?;
@@ -303,7 +322,7 @@ pub fn load(home: &BotHome, scope: &Scope) -> io::Result<Vec<Fact>> {
     };
     let mut facts: Vec<Fact> = Vec::new();
     for (number, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
+        if line.trim().is_empty() || line.starts_with(MARK) {
             continue;
         }
         match serde_json::from_str::<Fact>(line) {
@@ -328,8 +347,15 @@ pub fn load(home: &BotHome, scope: &Scope) -> io::Result<Vec<Fact>> {
 }
 
 fn save(home: &BotHome, scope: &Scope, facts: &[Fact]) -> io::Result<()> {
+    let mark = mark(home, scope)?;
+    write(home, scope, facts, mark.as_deref())
+}
+
+/// The file anew: the facts, and before them the line of `migrate` if
+/// there is to be one.
+fn write(home: &BotHome, scope: &Scope, facts: &[Fact], mark: Option<&str>) -> io::Result<()> {
     let path = path(home, scope)?;
-    if facts.is_empty() {
+    if facts.is_empty() && mark.is_none() {
         return match fs::remove_file(&path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
@@ -340,6 +366,10 @@ fn save(home: &BotHome, scope: &Scope, facts: &[Fact]) -> io::Result<()> {
         Scope::Bot(_) => create_private_dir(&notes_dir(home))?,
     }
     let mut text = String::new();
+    if let Some(mark) = mark {
+        text.push_str(mark);
+        text.push('\n');
+    }
     for fact in facts {
         text.push_str(&serde_json::to_string(fact)?);
         text.push('\n');
@@ -492,6 +522,18 @@ pub fn same_words(a: &str, b: &str) -> bool {
 /// stays with its end date; if the new one has to wait for the person, the
 /// older one holds until they accept it.
 pub fn add(home: &BotHome, new: New, now: u64) -> io::Result<Saved> {
+    let scope = new.scope.clone();
+    let mut facts = load(home, &scope)?;
+    let saved = place(home, &mut facts, new, now)?;
+    if !saved.known {
+        save(home, &scope, &facts)?;
+    }
+    Ok(saved)
+}
+
+/// Puts a fact among `facts`, which are all of its scope, as `add` saves
+/// it. The caller writes them. Nothing is changed when it is refused.
+fn place(home: &BotHome, facts: &mut Vec<Fact>, new: New, now: u64) -> io::Result<Saved> {
     if (new.category == Category::Bot) != matches!(new.scope, Scope::Bot(_)) {
         return Err(invalid(
             "the category bot is for a bot's own notes, and only for those",
@@ -502,7 +544,6 @@ pub fn add(home: &BotHome, new: New, now: u64) -> io::Result<Saved> {
     let kind = optional_line("kind", new.kind.as_deref(), MAX_SUBJECT_BYTES)?;
     let mut source = new.source;
     source.origin = optional_line("source", source.origin.as_deref(), MAX_ORIGIN_BYTES)?;
-    let mut facts = load(home, &new.scope)?;
     let older = match &new.replaces {
         Some(id) => {
             let Some(older) = facts.iter().position(|f| f.id == *id) else {
@@ -574,7 +615,6 @@ pub fn add(home: &BotHome, new: New, now: u64) -> io::Result<Saved> {
         replaced = Some(facts[older].clone());
     }
     facts.push(fact.clone());
-    save(home, &new.scope, &facts)?;
     Ok(Saved {
         fact,
         replaced,
