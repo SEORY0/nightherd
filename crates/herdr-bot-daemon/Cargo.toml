@@ -17,6 +17,8 @@ path = "src/main.rs"
 [dependencies]
 jiff = "1"
 regex = "1"
+# The vault's cipher (ChaCha20-Poly1305). The version that rustls brings in already.
+ring = "=0.17.14"
 # The versions and TLS of herdr-shell, so that nothing is built twice.
 reqwest = { version = "=0.12.15", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
 serde = { version = "1", features = ["derive"] }
@@ -36,4 +38,5 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_Security",
+    "Win32_Security_Credentials",
 ] }

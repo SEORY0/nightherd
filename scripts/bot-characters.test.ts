@@ -320,7 +320,7 @@ test("a new bot is made with the look that was chosen in its form", async () => 
   const Bots = new Function(...names, `${main.replace(/^import .*;\r?\n/gm, "").replace("export default class Bots", "class Bots")}; return Bots;`)(...names.map((name) => (name === "View" ? class {} : () => null)));
   const calls: string[][] = [], input = (text: string) => ({ value: () => text });
   for (const look of [{ shape: "heart", color: "yellow" }, { shape: null, color: null }]) {
-    const view = { form: "bot", newId: input("dee"), newName: input(""), newAbout: input(""), newModel: input(""), library: [], draft: { harness: "claude", members: [], autonomy: "ask", packs: [], ...look } };
+    const view = { form: "bot", newId: input("dee"), newName: input(""), newAbout: input(""), newModel: input(""), library: [], draft: { harness: "claude", members: [], autonomy: null, packs: [], ...look } };
     await new Promise<void>((done) => Object.assign(Object.create(Bots.prototype), view, { act: (_cx: any, _name: string, work: Function) => work(cx).then(done), botd: async (args: string[]) => { calls.push(args); }, overview() {}, rouse() {}, select() {}, converse() {} }).create(cx));
   }
   expect(calls).toEqual([["bot", "create", "dee", "--harness", "claude", "--shape", "heart", "--color", "yellow"], ["bot", "create", "dee", "--harness", "claude"]]);

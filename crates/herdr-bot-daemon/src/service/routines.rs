@@ -20,6 +20,7 @@ use super::questions::QUESTION;
 use super::sessions::APPROVAL;
 use super::subagents::{GONE_MS, IDLE_MS, SILENT_MS};
 use super::{Flushing, Params, Reply, Service, ServiceError, to_json};
+use crate::audit;
 use crate::config::{BotConfig, Driver, is_known_harness};
 use crate::core::{BOT_LABEL, CoreEvent, DAEMON_LABEL, Seen, Status, TASK_LABEL, Terminal};
 use crate::guard;
@@ -122,8 +123,13 @@ impl Service {
         };
         apply(&mut routine, &params)?;
         runs_alone(&routine, &config)?;
+        let actor = self.actor(&params);
         let mut store = self.store();
         let (routine, duplicate) = store.routines.add(routine, self.now())?;
+        if !duplicate {
+            let outcome = if state == RoutineState::Proposed { "proposed" } else { "created" };
+            self.audited(&actor, Some(&routine.bot), "routine", format!("{} ({}): {}", routine.name, routine.id, routine.when), outcome);
+        }
         Ok(json!({ "routine": self.routine_json(&store, &routine)?, "duplicate": duplicate }))
     }
 
@@ -168,10 +174,14 @@ impl Service {
     pub(super) fn routine_approve(&self, params: Params) -> Reply {
         params.only(&["id", "caller"])?;
         self.person_only(&params)?;
-        self.routine_change(&params, |routine, now| match routine.state {
+        let accepted = self.routine_change(&params, |routine, now| match routine.state {
             RoutineState::Proposed => Ok(Routine { state: RoutineState::Active, since_ms: now, told: true, ..routine.clone() }),
             _ => Err(ServiceError::new("conflict", "it is accepted already")),
-        })
+        })?;
+        let routine = &accepted["routine"];
+        let word = |key: &str| routine[key].as_str().unwrap_or_default();
+        self.audited(audit::PERSON, routine["bot"].as_str(), "routine", format!("{} ({}): {}", word("name"), word("id"), word("when")), "created");
+        Ok(accepted)
     }
 
     pub(super) fn routine_resume(&self, params: Params) -> Reply {
@@ -215,7 +225,11 @@ impl Service {
         self.person_only(&params)?;
         let id = params.text("id")?;
         self.stop_runs(&id, "the routine was deleted")?;
+        let known = self.store().routines.find(&id).map(|routine| (routine.bot.clone(), routine.name.clone()));
         self.store().routines.delete(&id, self.now())?;
+        if let Some((bot, name)) = known {
+            self.audited(audit::PERSON, Some(&bot), "routine", format!("{name} ({id})"), "deleted");
+        }
         Ok(json!({ "deleted": id }))
     }
 
@@ -329,6 +343,7 @@ impl Service {
                 Some("outgoing") if notice["state"] == "waiting" => (format!("A message to {} waits for you", word("name")), word("text")),
                 Some("outgoing") => (format!("A message to {} was not sent", word("name")), word("text")),
                 Some("asks") => (format!("{} needs you (@{})", word("name"), word("bot")), word("text")),
+                Some("draft") => (format!("@{} has a draft for you to send", word("bot")), word("text")),
                 _ => (format!("{} (@{})", word("name"), word("bot")), word("text")),
             };
             // First: the person may settle it while it is shown, and what comes of that is news again.
@@ -383,6 +398,13 @@ impl Service {
             });
             notices.push((out.id.clone(), notice));
         }
+        for draft in store.drafts.all().filter(|draft| draft.state.waits() && !draft.told) {
+            let notice = json!({
+                "kind": "draft", "bot": draft.bot, "name": draft.title, "text": plain(&draft.body), "state": draft.state,
+                "draft_kind": draft.kind, "target": draft.target,
+            });
+            notices.push((draft.id.clone(), notice));
+        }
         notices.extend(self.asked(store));
         notices.extend(self.approval_notices());
         notices.extend(self.questions(store));
@@ -400,6 +422,8 @@ impl Service {
             store.routines.change(id, self.now(), |r| r.told = true)?;
         } else if store.channels.out(id).is_ok() {
             store.channels.change(id, self.now(), |out| out.told = true)?;
+        } else if store.drafts.get(id).is_ok() {
+            store.drafts.change(id, self.now(), |draft| draft.told = true)?;
         } else {
             store.routines.change_run(id, self.now(), |run| run.tell = false)?;
         }

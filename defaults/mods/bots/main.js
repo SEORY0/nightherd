@@ -18,8 +18,8 @@
 
 import { View, div, svg, image, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, TextView, ScrollHandle, Popup } from "gpui-base";
-import { exec, hc, home, terminals, agents, panes, spaces, focused, run, theme, props, settings, window, checking, openOverlay, closeOverlay, shared, setShared, notify, layout, knownAgents, pickFolder, nextCommand } from "herdr";
-import { AUTONOMY, AboutPage, PanelTabs, RoomPage, SetupPage, WORDS } from "./about.js";
+import { exec, hc, home, terminals, agents, panes, spaces, focused, run, theme, props, settings, window, checking, openOverlay, closeOverlay, shared, setShared, notify, layout, knownAgents, pickFolder, nextCommand, writeTextFile } from "herdr";
+import { AUTONOMY, AboutPage, PanelTabs, RoomPage, SetupPage, WORDS, needsFolder, usual, ways } from "./about.js";
 import { AutomationsPage } from "./automations.js";
 import { ChannelsPage, lineColor, lineWord } from "./channels.js";
 import { chooser } from "./characters.js";
@@ -32,6 +32,7 @@ import { LibraryPage, beginWith, chosen, insert, naming, repertoire } from "./li
 import { avatar, brief, card, dropdown, edge, flip, herd, legible, line, lit, pill, plate, round, toggle, unbreak, under } from "./look.js";
 import { MemoryPage } from "./memory.js";
 import { RoutinesPage, notification } from "./routines.js";
+import { SafetyPage, handOver, has, heldFor, nameFor, named } from "./safety.js";
 import { SideFoot, SideList, SideTop } from "./side.js";
 import { everyone, lookout } from "./store.js";
 import { SubagentsPage, taskColor, TASK_WORDS } from "./subagents.js";
@@ -43,14 +44,15 @@ const I = (name) => `mods/workspace-chrome/${name}.svg`;
 const ID = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/;
 const PAGE = 200;
 const UI = { div, svg, image, v_flex, h_flex, Input, InputState, Textarea, TextareaState, TextView, Popup };
-const APP = { home, terminals, agents, panes, spaces, focused, run, settings, window, openOverlay, shared, setShared, layout, knownAgents, pickFolder };
+const APP = { home, terminals, agents, panes, spaces, focused, run, settings, window, openOverlay, shared, setShared, layout, knownAgents, pickFolder, writeTextFile };
 // The default layout has two views in one stack: the bots, and the terminals. In
 // that of the terminals, the person's own tabs and what a bot works in take turns.
 const STACK = "center", HOME = "home", WORK = "work", VIEWS = "work-view", MAIN = "main", CREW = "bot-work";
 const FACES = { top: SideTop, side: SideList, foot: SideFoot, head: Head, tabs: PanelTabs, crew: Crew, work: WorkHead, over: WorkOver };
 const START = { kind: "page", id: "home", t: 0 };
-const BLANK = { harness: "claude", members: [], host: null, folder: null, autonomy: "ask", main: false, packs: ["everyday"], shape: null, color: null };
-const PAGES = { home: ["Overview", "mods/bots/home.svg"], automations: ["Automations", "mods/workspace-chrome/clock.svg"] };
+// `autonomy`: null until the person chooses, which is what the daemon gives a new bot by itself.
+const BLANK = { harness: "claude", members: [], host: null, folder: null, autonomy: null, main: false, packs: ["everyday"], shape: null, color: null };
+const PAGES = { home: ["Overview", "mods/bots/home.svg"], automations: ["Automations", "mods/workspace-chrome/clock.svg"], safety: ["Safety", "mods/workspace-chrome/circle-check.svg"] };
 const keyOf = (at) => `${at.kind}:${at.id}`;
 const SLACK = 16; // the padding under the last line, which showing it leaves out
 /** What a bot did before this window began is no news. */
@@ -105,6 +107,14 @@ export default class Bots extends View {
     this.library = []; // the skills that come with the app
     this.tasks = []; // subagents under way, of every bot
     this.channels = { connections: [], waiting: [] };
+    this.prepared = null; // what bots prepared for the person to send, the channels' posts among them; null with a daemon that has no drafts
+    this.safety = false; // whether the daemon has drafts, a vault, review rules and balanced bots
+    this.edits = new Map(); // drafts under the person's hands: where each is written
+    this.unsent = new Set(); // drafts that nothing here can send
+    this.caught = new Map(); // by chat: the message that was held back for a secret in it
+    this.heldName = InputState.new({ placeholder: "github.token" });
+    this.heldName.on("change", (_e, cx) => cx.notify());
+    this.heldName.on("submit", (_e, cx) => this.stash(cx));
     this.take();
     this.selected = p.bot ? { kind: "bot", id: p.bot } : p.room ? { kind: "room", id: p.room } : null;
     this.form = null; // "bot" | "room"
@@ -156,7 +166,7 @@ export default class Bots extends View {
     const Part = FACES[this.part];
     this.face = Part ? new Part(this, UI) : null;
     this.talk = Part ? null : new Chat(this, UI);
-    this.pages = !this.part || this.part === "page" ? { home: new HomePage(this, UI), automations: new AutomationsPage(this, UI) } : null;
+    this.pages = !this.part || this.part === "page" ? { home: new HomePage(this, UI), automations: new AutomationsPage(this, UI), safety: new SafetyPage(this, UI) } : null;
     this.place = null; // the one of them that the person opened
     if (!this.selected) this.page = this.pages?.home ?? null;
     this.leads = Boolean(p.overlay && !p.command && this.node(HOME));
@@ -441,11 +451,11 @@ export default class Bots extends View {
 
   /** What the last look found, by this copy or another one. */
   take() {
-    const { version, daemon, rooms, routines, tasks, connections, outgoing, waiting, approvals, problems, settings, autostart, agents, library, harnesses } = this.store;
+    const { version, daemon, rooms, routines, tasks, connections, outgoing, waiting, approvals, problems, settings, autostart, agents, library, harnesses, drafts } = this.store;
     this.taken = version;
     // Everywhere the one the person talks to first comes first.
     const bots = [...this.store.bots].sort((a, b) => Number(Boolean(b.primary)) - Number(Boolean(a.primary)));
-    Object.assign(this, { daemon, bots, rooms, routines, tasks, waiting, problems, settings, autostart, agents, library: library ?? [], approvals: approvals ?? [], harnesses: harnesses ?? [], channels: { connections, waiting: outgoing } });
+    Object.assign(this, { daemon, bots, rooms, routines, tasks, waiting, problems, settings, autostart, agents, library: library ?? [], approvals: approvals ?? [], harnesses: harnesses ?? [], channels: { connections, waiting: outgoing }, prepared: drafts ?? null, safety: Array.isArray(drafts) });
     if (!this.known()) return;
     if (this.selected && !this.item(this.selected)) this.part === "page" ? setShared("bots.at", { ...START, t: Date.now() }) : this.select(null);
     if (!this.selected) this.besideOf = null;
@@ -844,21 +854,23 @@ export default class Bots extends View {
     this.follow(cx);
   }
 
-  send(cx) {
+  /** Sends what is written. `keep`: also with a secret in it, which the person saw and means. */
+  send(cx, { keep = false } = {}) {
     const at = this.selected, text = this.composer.value().trim();
     if (!at || !text) return;
     this.composer.set_value("");
     this.drafts.delete(keyOf(at));
-    this.post(at, text, cx);
+    this.caught.delete(keyOf(at));
+    this.post(at, text, cx, keep);
     this.latest();
   }
 
   /** Says something in a chat. It is there at once, and goes out after what was said before it. */
-  post(at, text, cx) {
+  post(at, text, cx, keep = false) {
     const key = keyOf(at), out = this.outbox.get(key) ?? [], lost = this.lost.get(key);
     // The same text again after a lost answer is the same message.
     const id = lost?.text === text ? lost.id : `app-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
-    out.push({ id, text, at: new Date().toISOString(), told: false });
+    out.push({ id, text, at: new Date().toISOString(), told: false, keep });
     this.outbox.set(key, out);
     this.lost.delete(key);
     cx.notify();
@@ -867,7 +879,7 @@ export default class Bots extends View {
       for (let one; (one = this.outbox.get(key).find((each) => !each.told));) {
         try {
           // A lone "-" would mean standard input.
-          const answer = await this.botd([...(at.kind === "bot" ? ["send"] : ["room", "send"]), at.id, "--client-id", one.id, "--", one.text === "-" ? "- " : one.text],
+          const answer = await this.botd([...(at.kind === "bot" ? ["send"] : ["room", "send"]), at.id, "--client-id", one.id, ...(one.keep ? ["--keep-secret"] : []), "--", one.text === "-" ? "- " : one.text],
             { timeout: at.kind === "bot" ? SENDS : undefined });
           // It was a word to stop: the bot never got it, and the daemon stopped all that the bot was at.
           if (answer.stopped) {
@@ -875,6 +887,12 @@ export default class Bots extends View {
             await this.overview();
           }
         } catch (e) {
+          // Held back for a secret in it: it is where it was written again, and the person says what becomes of it.
+          if (e.code === "secret_found") {
+            this.takeBack(key);
+            this.caught.set(key, { rules: heldFor(e.message), naming: false });
+            return;
+          }
           // It can be there all the same, when only the answer did not come.
           if (!(await this.arrived(at, one.id))) {
             this.takeBack(key);
@@ -889,6 +907,116 @@ export default class Bots extends View {
   }
 
   shows(key) { return Boolean(this.selected) && keyOf(this.selected) === key; }
+
+  // A secret in a message
+
+  /** The message of the open chat that was held back for a secret in it. */
+  heldBack() { return this.selected ? this.caught.get(keyOf(this.selected)) ?? null : null; }
+
+  /** Asks for the name that the secret is kept under. */
+  nameHeld(cx) {
+    const held = this.heldBack();
+    if (!held) return;
+    held.naming = true;
+    this.heldName.set_value(nameFor(held.rules));
+    this.heldName.focus();
+    cx.notify();
+  }
+
+  /** The message stays where it is written, for the person to change. */
+  unhold(cx) {
+    if (this.selected) this.caught.delete(keyOf(this.selected));
+    cx.notify();
+  }
+
+  /**
+   * The secret of the held message goes into the vault, never as a word of a command, and the message names it instead.
+   * Not under a name that the vault has already: that secret would be gone, and nobody asked.
+   */
+  stash(cx) {
+    const key = this.selected && keyOf(this.selected), name = this.heldName.value().trim(), text = this.composer.value();
+    if (!this.heldBack() || !named(name) || !text.trim()) return;
+    this.act(cx, "held", async (cx) => {
+      // Storing under a name that is taken would replace that secret without a word.
+      const { names } = await this.botd(["vault", "list"]);
+      if (has(names, name)) throw new Error(`There is a secret called ${name} in the vault already. Keep this one under another name.`);
+      let rest;
+      try {
+        ({ rest = "" } = await handOver(this, name, text, true));
+      } catch (e) {
+        throw e.code === "no_secret" ? new Error("Nothing in it can be taken out as one secret. Add it to the vault under Safety, and take it out of the message.") : e;
+      }
+      this.caught.delete(key);
+      if (this.shows(key)) this.write(rest, cx);
+      else this.drafts.set(key, rest);
+      this.say(`Kept in the vault as ${name}. The message names it now: send it when you are ready.`, cx);
+    });
+  }
+
+  // Drafts and rules
+
+  /** Sends or discards what a bot prepared, or marks it as sent. What nothing here can send stays, with the way to say that the person sent it. */
+  settle(draft, what, cx, more = []) {
+    this.act(cx, `draft:${draft.id}`, async () => {
+      try {
+        await this.botd(["draft", what, draft.id, ...more], { timeout: 60000 });
+        this.unsent.delete(draft.id);
+      } catch (e) {
+        if (e.code !== "no_backend") throw e;
+        this.unsent.add(draft.id);
+      } finally {
+        this.edits.delete(draft.id);
+        await this.overview();
+        await this.converse();
+      }
+    });
+  }
+
+  /** Copies a draft for the person to send: all of it, which a card may not have. */
+  copyDraft(draft, cx) {
+    this.act(cx, `draft:${draft.id}`, async (cx) => {
+      const body = draft.part ? (await this.botd(["draft", "show", draft.id])).draft?.body : draft.body;
+      // Never a part of it as if it were all.
+      if (typeof body !== "string") throw new Error("Couldn't read all of the draft to copy it.");
+      cx.write_to_clipboard(body);
+      this.say("Copied.", cx);
+    });
+  }
+
+  /** Opens a draft to be changed: all of it, which a card may not have. */
+  editDraft(draft, cx) {
+    this.act(cx, `draft:${draft.id}`, async () => {
+      const body = draft.part ? (await this.botd(["draft", "show", draft.id])).draft?.body ?? draft.body : draft.body;
+      const state = TextareaState.new({});
+      state.set_auto_grow(2, 16);
+      state.set_value(body);
+      state.on("change", (_e, cx) => cx.notify());
+      this.edits.set(draft.id, state);
+      state.focus();
+    });
+  }
+
+  saveDraft(draft, cx) {
+    const text = this.edits.get(draft.id)?.value() ?? "";
+    if (!text.trim()) return;
+    this.act(cx, `draft:${draft.id}`, async () => {
+      // Words of the person's own may begin with a dash, and a lone "-" would mean standard input.
+      await this.botd(["draft", "edit", draft.id, `--body=${text.trim() === "-" ? "- " : text}`]);
+      this.edits.delete(draft.id);
+      await this.overview();
+      await this.converse();
+    });
+  }
+
+  /** Adds a rule made from a card. One that allows also allows what the card asks for. */
+  always(id, offer, cx) {
+    this.act(cx, `need:${id}`, async (cx) => {
+      await this.botd(offer.args);
+      if (offer.action === "allow") await this.botd(["approval", "allow", id], { timeout: 60000 });
+      await this.overview();
+      this.say(`Rule added: ${offer.label}. Your rules are under Safety.`, cx);
+    });
+  }
 
   /** Whether a message is in the log of a bot or a room. */
   async arrived(at, id) {
@@ -1081,7 +1209,7 @@ export default class Bots extends View {
       const named = name ? [`--name=${name}`] : [];
       if (kind === "bot") {
         await this.botd(["bot", "create", id, "--harness", harness, ...(model ? ["--model", model] : []), ...named, ...(about ? [`--about=${about}`] : []),
-          ...(folder ? ["--cwd", folder] : []), ...(autonomy !== "ask" ? ["--autonomy", autonomy] : []), ...(packs.length && this.library.length ? [`--packs=${packs.join(",")}`] : []),
+          ...(folder ? ["--cwd", folder] : []), ...(autonomy && autonomy !== usual(this) ? ["--autonomy", autonomy] : []), ...(packs.length && this.library.length ? [`--packs=${packs.join(",")}`] : []),
           ...(shape ? ["--shape", shape] : []), ...(color ? ["--color", color] : [])]);
         if (main) {
           await this.botd(["settings", "set", "primary", id]);
@@ -1397,7 +1525,7 @@ export default class Bots extends View {
 
   /** Whether there is enough to make one: a name or an id. */
   ready() {
-    return ID.test(this.idOf()) && Boolean(this.newId.value().trim() || this.newName.value().trim()) && !(this.form === "bot" && this.draft.autonomy !== "ask" && !this.draft.folder);
+    return ID.test(this.idOf()) && Boolean(this.newId.value().trim() || this.newName.value().trim()) && !(this.form === "bot" && needsFolder(this.draft.autonomy) && !this.draft.folder);
   }
 
   formView(t) {
@@ -1411,7 +1539,7 @@ export default class Bots extends View {
       if (!draft.members.includes(draft.host)) draft.host = null;
     }), draft.members.includes(one.id));
     const host = (one) => this.chip(t, `bots-host-${one ?? ""}`, one ? this.bots.find((bot) => bot.id === one)?.name ?? `@${one}` : "Nobody", choose(() => { draft.host = one; }), draft.host === one);
-    const alone = draft.autonomy !== "ask" && !draft.folder, main = mainBot(this);
+    const far = draft.autonomy ?? usual(this), alone = needsFolder(far) && !draft.folder, main = mainBot(this);
     const folder = pill(UI, t, "bots-new-folder", { icon: I("folder"), label: draft.folder ? brief(draft.folder, user) : "A folder of its own", tip: "Choose a folder", onClick: (_e, cx) => cx.spawn(async (cx) => {
       draft.folder = await pickFolder({ prompt: "Work here" }) ?? draft.folder;
       cx.notify();
@@ -1426,8 +1554,8 @@ export default class Bots extends View {
       .when(Boolean(program.says), (el) => el.child(says(program.says)))
       .child(row("Model", field(this.newModel)))
       .child(row("Works in", folder))
-      .child(row("Asks", ...Object.entries(AUTONOMY).map(([key, [name]]) => this.chip(t, `bots-new-${key}`, name, choose(() => { draft.autonomy = key; }), draft.autonomy === key))))
-      .child(says(alone ? "Choose where it works first: that is what it may change." : `${AUTONOMY[draft.autonomy][1]}.`, alone))
+      .child(row("Asks", ...ways(this).map(([key, [name]]) => this.chip(t, `bots-new-${key}`, name, choose(() => { draft.autonomy = key; }), far === key))))
+      .child(says(alone ? "Choose where it works first: that is what it may change." : `${AUTONOMY[far][1]}.`, alone))
       .when(this.library.length > 0, (el) => el.child(row("Skills", ...this.library.map(({ id, title, about }) => this.chip(t, `bots-new-pack-${id}`, title, choose(() => {
         draft.packs = draft.packs.includes(id) ? draft.packs.filter((one) => one !== id) : [...draft.packs, id];
       }), draft.packs.includes(id)).tooltip(about))))

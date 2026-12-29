@@ -12,9 +12,10 @@
 //! hooks of a terminal make, so that routines, channels and other bots find it
 //! where they always did.
 //!
-//! What a harness asks the person before it uses a tool waits here until they
-//! decide (`approval.list`, `approval.decide`). It dies with the turn, so it is
-//! not on record.
+//! What a harness asks before it uses a tool goes through the safety review
+//! first (see `review`): what that is sure of is answered at once, and the
+//! rest waits here until the person decides (`approval.list`,
+//! `approval.decide`). It dies with the turn, so it is not on record.
 //!
 //! Nothing here runs on a thread of its own: [`Service::pump`] takes in what
 //! the sessions said since the last look, at each request and many times a
@@ -22,12 +23,12 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -48,6 +49,7 @@ use crate::harness::{
 };
 use crate::registry;
 use crate::replies;
+use crate::review::{self, Opinion, Outcome as Reviewed, Verdict};
 use crate::settings::Settings;
 use crate::store::{
     Event, Kind, Message, NewReply, State, Turn, create_private_dir, new_id, preview,
@@ -71,6 +73,10 @@ pub(super) const APPROVAL: &str = "approval:";
 pub const INTERRUPTED: &str = "[interrupted]";
 /// A harness's request for a tool of the daemon's names it so, by the server's name.
 const OWN_TOOLS: &str = "mcp__herdr__";
+/// So many times in a turn the reviewing model is asked. After that the person is.
+const MAX_REVIEWS: u32 = 40;
+/// How much of the person's words the reviewer is shown, of each message.
+const MAX_SAID_CHARS: usize = 2_000;
 const NEEDS_DAEMON: &str = "this bot runs without a terminal, as a child of the daemon, and no daemon is up: nightherd-botd core ensure";
 
 /// What is kept of a session between its processes.
@@ -134,6 +140,11 @@ struct Running {
     shown: Vec<(String, String)>,
     /// The tools it uses now: the entry of each, and when it began.
     tools: HashMap<String, (String, u64)>,
+    /// What was refused in this turn (`review::fingerprint`): asked again, it
+    /// is refused without another question.
+    denied: HashSet<u64>,
+    /// How often the reviewing model was asked in this turn.
+    reviews: u32,
 }
 
 impl Running {
@@ -146,6 +157,8 @@ impl Running {
             writing: Vec::new(),
             shown: Vec::new(),
             tools: HashMap::new(),
+            denied: HashSet::new(),
+            reviews: 0,
         }
     }
 }
@@ -173,9 +186,54 @@ pub(super) struct Approval {
     args: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    /// Why the safety review passed it on to the person.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review: Option<Why>,
     at: String,
     #[serde(skip)]
     told: bool,
+    /// What tells it from other requests of its turn.
+    #[serde(skip)]
+    fingerprint: u64,
+}
+
+/// What the safety review said of a request, for its card and the record.
+#[derive(Clone, Debug, Serialize)]
+struct Why {
+    /// `rule`, `fixed`, `reviewer`, `outside`, `autonomy` or `retry`.
+    by: &'static str,
+    reason: String,
+    /// The rule of the person's that said so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule: Option<String>,
+}
+
+impl From<Verdict> for Why {
+    fn from(verdict: Verdict) -> Self {
+        Self { by: verdict.by.word(), reason: verdict.reason, rule: verdict.rule }
+    }
+}
+
+/// A request that the reviewing model looks at, on a thread of its own.
+struct Reviewing {
+    approval: Approval,
+    /// The session and the turn that asked. If either is over when the
+    /// answer comes, nobody waits for it.
+    key: String,
+    turn: Option<String>,
+}
+
+/// Where the reviewing model's answers arrive, each with the id of its request.
+struct Opinions {
+    sender: Mutex<Sender<(String, Opinion)>>,
+    receiver: Mutex<Receiver<(String, Opinion)>>,
+}
+
+impl Default for Opinions {
+    fn default() -> Self {
+        let (sender, receiver) = channel();
+        Self { sender: Mutex::new(sender), receiver: Mutex::new(receiver) }
+    }
 }
 
 #[derive(Default)]
@@ -184,6 +242,9 @@ pub(super) struct Sessions {
     /// Bots whose session is being opened or closed.
     changing: Slots,
     approvals: Mutex<Vec<Approval>>,
+    /// Requests that the reviewing model has yet to answer.
+    reviewing: Mutex<Vec<Reviewing>>,
+    opinions: Opinions,
     /// Why a bot has no session though it had work: `exited` or `error`, and what is known of it.
     ended: Mutex<HashMap<String, (&'static str, String)>>,
     /// Held while events are taken in, so that they keep their order.
@@ -711,15 +772,20 @@ impl Service {
             .iter()
             .filter(|approval| approval.bot == bot)
             .count();
+        let reviewing = self.sessions.reviewing.lock().unwrap().iter().filter(|waiting| waiting.approval.bot == bot).count();
         if let Some(live) = self
             .live(bot)
             .filter(|live| live.session.status() != SessionStatus::Exited)
         {
             let state = live.state.lock().unwrap();
+            let status = match live.session.status() {
+                SessionStatus::Waiting if approvals == 0 && reviewing > 0 => SessionStatus::Working,
+                status => status,
+            };
             return json!({
-                "status": word(live.session.status()), "driver": live.driver, "harness": live.harness, "capabilities": live.capabilities,
+                "status": word(status), "driver": live.driver, "harness": live.harness, "capabilities": live.capabilities,
                 "handle": live.session.handle(), "started_at": live.started_at, "last_active_at": time::rfc3339(state.last_active_ms),
-                "active_turn": state.turn.as_ref().map(|turn| &turn.id), "approvals": approvals,
+                "active_turn": state.turn.as_ref().map(|turn| &turn.id), "approvals": approvals, "reviewing": reviewing,
             });
         }
         let ended = self.sessions.ended.lock().unwrap().get(bot).cloned();
@@ -742,7 +808,7 @@ impl Service {
             "status": ended.as_ref().map_or("none", |(status, _)| status), "error": ended.map(|(_, error)| error),
             "driver": driver, "harness": config.harness, "capabilities": capabilities,
             "handle": saved.as_ref().and_then(|saved| saved.handle.clone()),
-            "last_active_at": saved.map(|saved| saved.last_active_at), "active_turn": null, "approvals": approvals,
+            "last_active_at": saved.map(|saved| saved.last_active_at), "active_turn": null, "approvals": approvals, "reviewing": reviewing,
         })
     }
 
@@ -1031,6 +1097,7 @@ impl Service {
             self.take_in(&bot, &live);
             self.pass_on(&bot, &live, false);
         }
+        self.opinions_take_in();
     }
 
     /// Tells whoever follows the bot's chat of the text that was written
@@ -1053,7 +1120,10 @@ impl Service {
             ready.collect()
         };
         for (turn, part, text) in ready {
-            self.tell(bot, "delta", json!({ "turn": turn, "part": part, "text": text }));
+            // As far as a piece shows it: the whole text is masked again when it is an entry.
+            let mut said = json!({ "turn": turn, "part": part, "text": text });
+            crate::timeline::hide_secrets(&mut said);
+            self.tell(bot, "delta", said);
         }
     }
 
@@ -1196,6 +1266,11 @@ impl Service {
                 }
             }
             HarnessEvent::Status { status, detail } => {
+                // It waits for nobody while only the safety review looks, or
+                // once that has answered: the person is not called for it.
+                if status == SessionStatus::Waiting && (live.session.status() != SessionStatus::Waiting || self.only_reviewed(bot)) {
+                    return Ok(());
+                }
                 let mut said = json!({ "status": word(status), "source": "reported" });
                 if let Some(detail) = detail {
                     said["detail"] = json!(detail);
@@ -1386,7 +1461,7 @@ impl Service {
     fn approval_asked(
         &self,
         bot: &str,
-        live: &Live,
+        live: &Arc<Live>,
         req: String,
         tool: String,
         args: Value,
@@ -1408,16 +1483,182 @@ impl Service {
         let approval = Approval {
             id: new_id('a', now),
             bot: bot.to_owned(),
+            fingerprint: review::fingerprint(&tool, &args),
             req,
             tool,
             args,
             reason,
+            review: None,
             at: time::rfc3339(now),
             told: false,
         };
+        let (turn, again, reviews) = {
+            let state = live.state.lock().unwrap();
+            let turn = state.turn.as_ref();
+            (turn.map(|turn| turn.id.clone()), turn.is_some_and(|turn| turn.denied.contains(&approval.fingerprint)), turn.map_or(0, |turn| turn.reviews))
+        };
+        // No is no for the rest of the turn: the same again is not asked again.
+        if again {
+            let why = Why { by: review::By::Retry.word(), reason: "The same was refused earlier in this turn.".into(), rule: None };
+            return self.review_denies(bot, live, &approval, why);
+        }
+        // A bot whose settings cannot be read is asked about everything.
+        let config = registry::load(&self.home, bot).ok();
+        let cwd = config.as_ref().and_then(|config| config.working_directory.clone()).or_else(|| self.home.bot(bot).ok().map(|paths| paths.dir));
+        let (Some(config), Some(cwd), Ok(places)) = (config, cwd, review::Places::of(&self.home, bot)) else {
+            return self.approval_waits(bot, live, approval);
+        };
+        let outside = self.store().outside(bot);
+        let asked = review::Asked {
+            bot,
+            tool: &approval.tool,
+            args: &approval.args,
+            cwd: &cwd,
+            places: &places,
+            autonomy: config.autonomy,
+            outside,
+            coding,
+        };
+        let verdict = review::decide(&asked, &review::load(&self.home));
+        match verdict.outcome {
+            Reviewed::Allow => self.review_allows(bot, live, &approval, verdict.into()),
+            Reviewed::Deny => self.review_denies(bot, live, &approval, verdict.into()),
+            Reviewed::Ask => {
+                let approval = Approval { review: Some(verdict.into()), ..approval };
+                self.approval_waits(bot, live, approval)
+            }
+            Reviewed::Review if reviews >= MAX_REVIEWS => {
+                let reason = format!("The safety review looked at {MAX_REVIEWS} things in this turn already, so this waits for you.");
+                let why = Why { by: review::By::Reviewer.word(), reason, rule: None };
+                self.approval_waits(bot, live, Approval { review: Some(why), ..approval })
+            }
+            Reviewed::Review => {
+                if let Some(turn) = live.state.lock().unwrap().turn.as_mut() {
+                    turn.reviews += 1;
+                }
+                let (said, from) = self.person_said(bot, turn.as_deref());
+                let request = review::Request::new(said, from, &approval.tool, &approval.args, &cwd);
+                let reviewer = self.options.reviewer.clone();
+                if reviewer.immediate() {
+                    let opinion = reviewer.review(&request);
+                    return self.review_said(bot, live, approval, opinion);
+                }
+                // Apart, so that no other session waits for the model.
+                let (id, sender) = (approval.id.clone(), self.sessions.opinions.sender.lock().unwrap().clone());
+                self.sessions.reviewing.lock().unwrap().push(Reviewing { approval, key: live.key.clone(), turn });
+                let asked = id.clone();
+                let looking = thread::Builder::new().name("nightherd-botd-review".into()).spawn(move || {
+                    let opinion = reviewer.review(&request);
+                    let _ = sender.send((asked, opinion));
+                });
+                if let Err(e) = looking {
+                    let opinion = Opinion::Ask(format!("The safety review could not run ({e}), so this waits for you."));
+                    let _ = self.sessions.opinions.sender.lock().unwrap().send((id, opinion));
+                }
+            }
+        }
+    }
+
+    /// What the person wrote to the bot lately, the oldest first, for the
+    /// reviewing model; or what else began the turn, and whose words those are.
+    /// Never what a tool returned or the bot wrote.
+    fn person_said(&self, bot: &str, turn: Option<&str>) -> (Vec<String>, &'static str) {
+        let clip = |text: &str| -> String { text.chars().take(MAX_SAID_CHARS).collect() };
+        let store = self.store();
+        let began = turn.filter(|turn| validate_message_id(turn).is_ok()).and_then(|turn| store.get(bot, turn));
+        let written = store.messages(bot).iter().rev().filter(|message| message.kind == Kind::Message);
+        let mut said: Vec<String> = written.take(3).map(|message| clip(&message.text)).collect();
+        said.reverse();
+        let Some(began) = began else {
+            return (said, "the person");
+        };
+        match began.kind {
+            Kind::Message => (said, "the person"),
+            Kind::Choice => {
+                said.push(clip(&began.text));
+                (said, "the person, who picked an answer to a question of the assistant")
+            }
+            Kind::Routine => (vec![clip(&began.text)], "a routine that the person set up, running by itself"),
+            Kind::Dm | Kind::Question | Kind::Answer | Kind::Room => (vec![clip(&began.text)], "another assistant of the person's, not the person"),
+            _ => {
+                said.push(clip(&began.text));
+                (said, "the person earlier; the last entry is a note from Nightherd that began this turn")
+            }
+        }
+    }
+
+    /// The reviewing model's answer to a request that still waits for it.
+    fn review_said(&self, bot: &str, live: &Arc<Live>, approval: Approval, opinion: Opinion) {
+        let by = review::By::Reviewer.word();
+        match opinion {
+            Opinion::Allow(reason) => self.review_allows(bot, live, &approval, Why { by, reason, rule: None }),
+            Opinion::Ask(reason) => {
+                let why = Why { by, reason, rule: None };
+                self.approval_waits(bot, live, Approval { review: Some(why), ..approval })
+            }
+        }
+    }
+
+    /// Takes in what the reviewing model said. An answer for a turn or a
+    /// session that is over is dropped: nobody waits for it.
+    fn opinions_take_in(&self) {
+        loop {
+            let said = self.sessions.opinions.receiver.lock().unwrap().try_recv();
+            let Ok((id, opinion)) = said else { break };
+            let waiting = {
+                let mut reviewing = self.sessions.reviewing.lock().unwrap();
+                let place = reviewing.iter().position(|waiting| waiting.approval.id == id);
+                place.map(|place| reviewing.remove(place))
+            };
+            let Some(Reviewing { approval, key, turn }) = waiting else { continue };
+            let Some(live) = self.live(&approval.bot).filter(|live| live.key == key) else { continue };
+            let same = live.state.lock().unwrap().turn.as_ref().map(|turn| turn.id.clone()) == turn;
+            if same {
+                let bot = approval.bot.clone();
+                self.review_said(&bot, &live, approval, opinion);
+            }
+        }
+    }
+
+    /// The review lets a request through: the harness goes on, and the record says why.
+    fn review_allows(&self, bot: &str, live: &Live, approval: &Approval, why: Why) {
+        if let Err(e) = live.session.decide(&approval.req, Decision::Allow) {
+            eprintln!("nightherd-botd: cannot allow {bot} {}: {e}", approval.tool);
+            return;
+        }
+        self.review_noted(approval, &why, "allowed");
+    }
+
+    /// The review refuses a request: the harness is told why, and not to try another way.
+    fn review_denies(&self, bot: &str, live: &Live, approval: &Approval, why: Why) {
+        let reason = format!("{} Do not try to get the same done another way; tell the person what you need.", why.reason);
+        if let Err(e) = live.session.decide(&approval.req, Decision::Deny { reason: Some(reason) }) {
+            eprintln!("nightherd-botd: cannot refuse {bot} {}: {e}", approval.tool);
+            return;
+        }
+        if let Some(turn) = live.state.lock().unwrap().turn.as_mut() {
+            turn.denied.insert(approval.fingerprint);
+        }
+        self.review_noted(approval, &why, "denied");
+    }
+
+    fn review_noted(&self, approval: &Approval, why: &Why, outcome: &str) {
+        let summary = format!("{}: {} ({}: {})", approval.tool, asked_for(approval), why.by, why.reason);
+        self.audited(crate::audit::DAEMON, Some(&approval.bot), "review", summary, outcome);
+    }
+
+    /// A request waits for the person: a card in the chat, with why the
+    /// review passed it on.
+    fn approval_waits(&self, bot: &str, live: &Live, approval: Approval) {
+        if let Some(why) = &approval.review {
+            self.review_noted(&approval, why, "asked");
+        }
         // A card in the chat: all that it asks for, as far as that can be shown.
         let (args, cut) = clip_value(&approval.args, MAX_APPROVAL_BYTES);
         let mut body = json!({ "tool": approval.tool, "args": args, "reason": approval.reason, "state": "pending" });
+        if let Some(why) = &approval.review {
+            body["review"] = json!(why);
+        }
         if cut {
             body["args_clipped"] = json!(true);
         }
@@ -1431,6 +1672,16 @@ impl Service {
         };
         self.sessions.approvals.lock().unwrap().push(approval);
         self.chat_add(bot, new);
+        // Said here as well: the harness said so while the review still looked.
+        if live.session.status() == SessionStatus::Waiting {
+            self.status_changed(bot, json!({ "status": word(SessionStatus::Waiting), "source": "reported" }));
+        }
+    }
+
+    /// Whether all that the bot's harness waits for is the safety review.
+    fn only_reviewed(&self, bot: &str) -> bool {
+        let reviewing = self.sessions.reviewing.lock().unwrap().iter().any(|waiting| waiting.approval.bot == bot);
+        reviewing && !self.sessions.approvals.lock().unwrap().iter().any(|approval| approval.bot == bot)
     }
 
     /// Nobody waits for the person's word on the bot's tools any more: what
@@ -1442,6 +1693,8 @@ impl Service {
             *approvals = waiting;
             expired
         };
+        // What the reviewing model still looks at has nobody to answer to.
+        self.sessions.reviewing.lock().unwrap().retain(|waiting| waiting.approval.bot != bot);
         for approval in expired {
             self.chat_update(bot, &approval.id, json!({ "state": "expired" }));
         }
@@ -1535,8 +1788,12 @@ impl Service {
             return Err(ServiceError::new("invalid", "missing \"allow\""));
         };
         let reason = params.optional::<String>("reason")?;
+        let outcome = if allow { "allowed" } else { "denied" };
         if let Some(bot) = id.strip_prefix(super::terminals::TERMINAL_APPROVAL) {
-            return self.terminal_decide(bot, allow);
+            let decided = self.terminal_decide(bot, allow)?;
+            let asked = decided["approval"]["reason"].as_str().unwrap_or("what it asks in its terminal");
+            self.audited(crate::audit::PERSON, Some(bot), "approval", format!("in its terminal: {asked}"), outcome);
+            return Ok(decided);
         }
         self.pump();
         let gone = || {
@@ -1565,12 +1822,17 @@ impl Service {
         };
         match live.session.decide(&approval.req, decision) {
             Ok(()) => {
+                // No is no for the rest of the turn: see `approval_asked`.
+                if !allow && let Some(turn) = live.state.lock().unwrap().turn.as_mut() {
+                    turn.denied.insert(approval.fingerprint);
+                }
                 let state = if allow { "allowed" } else { "denied" };
                 let mut patch = json!({ "state": state });
                 if let Some(reason) = denied {
                     patch["denied_because"] = json!(reason);
                 }
                 self.chat_update(&approval.bot, &approval.id, patch);
+                self.audited(crate::audit::PERSON, Some(&approval.bot), "approval", format!("{}: {}", approval.tool, about(&approval)), outcome);
                 Ok(json!({ "approval": to_json(&approval)?, "allowed": allow }))
             }
             Err(HarnessError::NotWaiting(_)) => {
@@ -1638,6 +1900,18 @@ fn envelope(message: &Message, now: u64) -> String {
         "[nightherd] Context for this turn\nTime: {}\nFrom: {from}\n[nightherd] End of context\n\n",
         time::local(now)
     )
+}
+
+/// What a request is for, without the harness's own words about it.
+fn asked_for(approval: &Approval) -> String {
+    match &approval.args {
+        Value::Null => String::new(),
+        Value::String(text) => preview(text),
+        args => match args["command"].as_str() {
+            Some(command) => preview(command),
+            None => preview(&args.to_string()),
+        },
+    }
 }
 
 /// What a tool is asked for, in a line.

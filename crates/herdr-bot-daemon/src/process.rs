@@ -15,9 +15,28 @@ pub struct Output {
 
 /// Ends the program after `timeout`, and fails with `TimedOut`.
 pub fn run(command: &mut Command, timeout: Duration) -> io::Result<Output> {
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    feed(command, None, timeout)
+}
+
+/// The same for a program that reads `input` from its standard input, such as
+/// a secret that must not be among its arguments.
+pub fn run_fed(command: &mut Command, input: &[u8], timeout: Duration) -> io::Result<Output> {
+    feed(command, Some(input), timeout)
+}
+
+fn feed(command: &mut Command, input: Option<&[u8]>, timeout: Duration) -> io::Result<Output> {
+    let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
+    command.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
     hide_console(command);
     let mut child = command.spawn()?;
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        let input = input.to_vec();
+        // Apart, so that a program that does not read cannot hold this one up.
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = stdin.write_all(&input);
+        });
+    }
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
     let deadline = Instant::now() + timeout;

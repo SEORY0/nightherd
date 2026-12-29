@@ -11,7 +11,7 @@ Input-SHA256: 30f0c136e3c88e422d0791acd97238870f9054a9729bc34cf2ff0d4ed8cac4ad a
 Input-SHA256: e5e56b793839774266243b8dd89c618f2962f098a2076757a5f2839c27eaaabd assets/fonts/OFL.txt
 Input-SHA256: 9ccb6b1a96db08162bbeea238747fcf1e6d08537260f92529ae2eebe74d0f1b3 crates/ghostty-sys/Cargo.toml
 Input-SHA256: fbc6bf4ca768aadc8a6fed045721777034e8d4e2679af7cac7facac54dbce432 crates/ghostty-sys/build.rs
-Input-SHA256: ab607de558cbb3a533f6f620aa326399f534060385f5f501e348f041cce6f5a7 crates/herdr-bot-daemon/Cargo.toml
+Input-SHA256: c2387765ed8be932fa798597059cd41a012165fea77337aa848f93aa2f4f419c crates/herdr-bot-daemon/Cargo.toml
 Input-SHA256: 116f7778b9802e569b7fa3a532b17bd80eb13c67837def01eed093d4ea472f28 crates/herdr-bot-daemon/library/grok-build/LICENSE
 Input-SHA256: bc957ca6bee02792566a1a028d105e02e247c6e77cf057061674273da77b200e crates/herdr-bot-daemon/library/pstack/LICENSE
 Input-SHA256: bf4459da803344bfefa26ce32b2c7e9cb26f909ab6a4f7b22fe0e7a7f909ceba crates/herdr-shell/Cargo.toml

@@ -108,9 +108,18 @@ fn thread_params(spec: &SessionSpec) -> Value {
     }
     // The same as in a terminal (`config::autonomy_args`). Without an order its own
     // settings hold, which by default only let it read in a folder that is new to it.
-    if spec.autonomy != Autonomy::Ask {
-        params["sandbox"] = json!("workspace-write");
-        params["approvalPolicy"] = json!("on-request");
+    match spec.autonomy {
+        Autonomy::Ask => {}
+        // It asks before all that is not known to be harmless, and the daemon
+        // answers what its review is sure of (see `review`).
+        Autonomy::Balanced => {
+            params["sandbox"] = json!("workspace-write");
+            params["approvalPolicy"] = json!("untrusted");
+        }
+        Autonomy::Edits | Autonomy::Auto => {
+            params["sandbox"] = json!("workspace-write");
+            params["approvalPolicy"] = json!("on-request");
+        }
     }
     if spec.autonomy == Autonomy::Auto {
         params["approvalsReviewer"] = json!("auto_review");

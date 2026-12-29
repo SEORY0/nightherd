@@ -66,9 +66,14 @@ fn said(ts: &str, from: &str, text: &str) -> Incoming {
     }
 }
 
+/// The vault of these tests: the file, never a keychain.
+fn vault(home: &herdr_bot_daemon::BotHome) -> herdr_bot_daemon::vault::Vault {
+    herdr_bot_daemon::vault::Vault::new(home, herdr_bot_daemon::vault::Choice::Only(herdr_bot_daemon::vault::Backend::File))
+}
+
 impl Rig {
     fn connect(&self) {
-        tokens().save(&self.home(), "work").unwrap();
+        tokens().save(&vault(&self.home()), "work").unwrap();
         self.ok("channel.connect", json!({"id": "work", "messenger": "slack"}));
     }
 
@@ -826,7 +831,8 @@ fn slack_from_the_socket_to_the_thread() {
     let a = rig.bot("a", json!({}));
     rig.connect();
     rig.link(json!({"bot": "a"}));
-    std::fs::write(rig.home().state_dir().join("secrets/work.json"), "{}").unwrap();
+    // A token is gone from the vault.
+    assert!(vault(&rig.home()).delete("channel.work.bot").unwrap());
     let stop = Arc::new(AtomicBool::new(false));
     let daemon = std::thread::spawn({
         let (service, stop) = (rig.service().clone(), stop.clone());
@@ -834,8 +840,8 @@ fn slack_from_the_socket_to_the_thread() {
     });
     let connection = || rig.ok("channel.list", json!({}))["connections"][0].clone();
     until("refused", || connection()["state"] == "error");
-    // Once the file is right again, nobody has to say so.
-    tokens().save(&rig.home(), "work").unwrap();
+    // Once it is there again, nobody has to say so.
+    tokens().save(&vault(&rig.home()), "work").unwrap();
     rig.advance(30_000);
     until("connected", || connection()["state"] == "connected");
     rig.core.set_status(&a, Status::Idle);
@@ -864,14 +870,16 @@ fn slack_from_the_socket_to_the_thread() {
     daemon.join().unwrap();
     assert!(rig.core.received(&a)[1].contains("And 2 < 1?"));
     assert!(stand.requests.lock().unwrap().iter().any(|(path, token, _)| path == "/api/apps.connections.open" && *token == format!("Bearer {APP}")));
-    // No token is on record or in an answer, but in its own file.
+    // No token is on record or in an answer, nor in any file as it is: the vault's is sealed.
+    assert!(!rig.home().state_dir().join("secrets").exists());
+    assert!(rig.home().state_dir().join("vault/secrets.enc").is_file());
     let mut dirs = vec![rig.home().root().to_path_buf()];
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 dirs.push(path);
-            } else if !path.ends_with("secrets/work.json") {
+            } else {
                 let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()).into_owned();
                 assert!(!text.contains("made-up"), "{}", path.display());
             }
@@ -941,4 +949,91 @@ fn the_owners_plain_word_to_stop_stops_the_bot_and_nobody_elses_does() {
     assert_eq!(link["link"].get("owners"), None, "{link}");
     let link = rig.ok("channel.allow", json!({"name": "eng", "allow": ["U2", "U3"], "owners": ["U3"]}));
     assert_eq!(link["link"]["owners"], json!(["U3"]));
+}
+
+#[test]
+fn what_waits_in_an_outbox_is_a_draft_like_any_other() {
+    let rig = Rig::new();
+    let a = rig.bot("a", json!({}));
+    rig.connect();
+    rig.link(json!({"bot": "a"}));
+    let paper = Paper::default();
+    // The bot wants to post, which waits for the person: a draft of kind channel.
+    let id = rig.ok("channel.send", json!({"link": "eng", "text": "Lunch?", "caller": a}))["message"]["id"].as_str().unwrap().to_owned();
+    let drafts = rig.ok("draft.list", json!({}))["drafts"].clone();
+    assert_eq!(drafts.as_array().unwrap().len(), 1, "{drafts}");
+    let draft = &drafts[0];
+    assert_eq!(
+        (&draft["id"], &draft["kind"], &draft["target"], &draft["body"], &draft["state"], &draft["bot"]),
+        (&json!(id), &json!("channel"), &json!("eng"), &json!("Lunch?"), &json!("pending"), &json!("a"))
+    );
+    assert!(draft["warning"].as_str().unwrap().contains("nobody there asked"), "{draft}");
+    // It is in the bot's chat as a draft, and still in the outbox.
+    let entry = |rig: &Rig| {
+        let entries = rig.ok("timeline.list", json!({"conv": "bot:a"}))["entries"].clone();
+        let entry = entries.as_array().unwrap().iter().find(|entry| entry["id"] == id).cloned();
+        entry.unwrap()
+    };
+    assert_eq!((&entry(&rig)["kind"], &entry(&rig)["body"]["state"], &entry(&rig)["body"]["draft_kind"]), (&json!("draft"), &json!("pending"), &json!("channel")));
+    assert_eq!(rig.ok("channel.outbox", json!({}))["messages"][0]["id"], id);
+    // The bot cannot send it, the person can change it and send it, and twice is once.
+    assert_eq!(rig.ask("draft.send", json!({"id": id, "caller": a})), Err("not_allowed".into()));
+    assert_eq!(rig.ask("draft.edit", json!({"id": id, "title": "x"})), Err("invalid".into()));
+    assert_eq!(rig.ok("draft.edit", json!({"id": id, "body": "Lunch at noon?"}))["draft"]["body"], "Lunch at noon?");
+    let sent = rig.ok("draft.send", json!({"id": id}));
+    assert_eq!((&sent["draft"]["state"], &sent["duplicate"]), (&json!("sending"), &json!(false)));
+    assert_eq!(rig.ok("draft.send", json!({"id": id}))["duplicate"], true);
+    assert_eq!(rig.ask("draft.edit", json!({"id": id, "body": "Too late"})), Err("conflict".into()));
+    rig.service().send_out("work", &paper, Duration::ZERO).unwrap();
+    assert_eq!(*paper.posted.lock().unwrap(), [(place(None), "Lunch at noon?".to_owned())]);
+    assert_eq!(rig.ok("draft.send", json!({"id": id}))["duplicate"], true);
+    assert_eq!(paper.posted.lock().unwrap().len(), 1);
+    assert_eq!(entry(&rig)["body"]["state"], "sent");
+    assert_eq!(entry(&rig)["body"]["text"], "Lunch at noon?");
+    assert_eq!(rig.ask("draft.discard", json!({"id": id})), Err("conflict".into()));
+    assert_eq!(rig.ok("draft.list", json!({}))["drafts"], json!([]));
+    assert_eq!(rig.ok("draft.list", json!({"all": true, "kind": "channel"}))["drafts"][0]["state"], "sent");
+
+    // One that may have been posted is not sent again without the person's word for exactly that.
+    let unsure = rig.ok("channel.send", json!({"link": "eng", "text": "Once", "caller": a}))["message"]["id"].as_str().unwrap().to_owned();
+    rig.ok("draft.send", json!({"id": unsure}));
+    paper.errors.lock().unwrap().push(ChannelError::Unsure("the line broke".into()));
+    rig.service().send_out("work", &paper, Duration::ZERO).unwrap();
+    let draft = rig.ok("draft.show", json!({"id": unsure}))["draft"].clone();
+    assert_eq!((&draft["state"], &draft["outcome"]), (&json!("unsure"), &json!("the line broke")));
+    rig.service().send_out("work", &paper, Duration::ZERO).unwrap();
+    assert_eq!(paper.posted.lock().unwrap().len(), 1);
+    assert_eq!(rig.ask("draft.send", json!({"id": unsure})), Err("unsure".into()));
+    assert_eq!(rig.ok("draft.send", json!({"id": unsure, "again": true}))["draft"]["state"], "sending");
+    rig.service().send_out("work", &paper, Duration::ZERO).unwrap();
+    assert_eq!(paper.posted.lock().unwrap().len(), 2);
+
+    // Discarding is the outbox's reject, and twice is once. The old commands still work.
+    let third = rig.ok("channel.send", json!({"link": "eng", "text": "Never", "caller": a}))["message"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(rig.ok("draft.discard", json!({"id": third}))["draft"]["state"], "discarded");
+    assert_eq!(rig.ok("draft.discard", json!({"id": third}))["duplicate"], true);
+    assert_eq!(rig.ok("channel.outbox", json!({"all": true}))["messages"].as_array().unwrap().iter().find(|m| m["id"] == third).unwrap()["state"], "rejected");
+    let fourth = rig.ok("channel.send", json!({"link": "eng", "text": "Old way", "caller": a}))["message"]["id"].as_str().unwrap().to_owned();
+    rig.ok("channel.approve", json!({"id": fourth}));
+    assert_eq!(rig.ok("draft.show", json!({"id": fourth}))["draft"]["state"], "sending");
+
+    // An answer that goes out by itself was never a draft, in the list or in the chat.
+    rig.take(said("9.1", "U1", "Ping"));
+    let read = rig.deliver("a", &a);
+    let message = read.rsplit_once("[herdr message ").unwrap().1.trim_end_matches(']').to_owned();
+    rig.ok("bot.prompt", json!({"bot": "a", "message_id": message}));
+    rig.ok("bot.reply", json!({"bot": "a", "text": "Pong"}));
+    rig.service().channel_tick().unwrap();
+    let all = rig.ok("draft.list", json!({"all": true}))["drafts"].clone();
+    assert!(all.as_array().unwrap().iter().all(|draft| draft["body"] != "Pong"), "{all}");
+    let entries = rig.ok("timeline.list", json!({"conv": "bot:a"}))["entries"].clone();
+    assert_eq!(entries.as_array().unwrap().iter().filter(|entry| entry["kind"] == "draft").count(), 4);
+
+    // What the person decided is on record, without what the drafts said.
+    let record = rig.read(".state/audit.jsonl");
+    for (said, outcome) in [(format!("channel draft {id} to eng"), "sending"), (format!("channel draft {third} to eng"), "discarded")] {
+        let found = record.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).any(|line| line["summary"] == said && line["outcome"] == outcome && line["kind"] == "draft" && line["bot"] == "a");
+        assert!(found, "{said}: {record}");
+    }
+    assert!(!record.contains("Lunch"), "{record}");
 }

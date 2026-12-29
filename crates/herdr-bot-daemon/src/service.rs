@@ -44,11 +44,14 @@ mod channels;
 mod chat;
 mod choices;
 mod cloud;
+mod drafts;
 mod identity;
 mod knowledge;
 mod overview;
 mod questions;
+mod review;
 mod routines;
+mod safety;
 mod sessions;
 mod stops;
 mod subagents;
@@ -161,6 +164,16 @@ pub struct ServiceOptions {
     pub accept_wait: Duration,
     /// How long things take with a program in a terminal.
     pub terminal: TerminalTimes,
+    /// Where the vault keeps its secrets. The file unless said otherwise, so
+    /// that nothing which opens a service by the way, such as a test, ever
+    /// reaches into the keychain of whoever runs it. The daemon and the
+    /// commands say `Auto`.
+    pub vault: crate::vault::Choice,
+    /// The model that looks at what the fixed rules of the safety review are
+    /// not sure of (see `review`). One that only asks the person unless said
+    /// otherwise, so that nothing which opens a service by the way, such as a
+    /// test, ever calls a model. The daemon that serves says which.
+    pub reviewer: Arc<dyn crate::review::Reviewer>,
 }
 
 pub type Harnesses = Box<
@@ -193,6 +206,8 @@ impl Default for ServiceOptions {
             session_idle: Duration::from_secs(30 * 60),
             accept_wait: Duration::from_secs(5),
             terminal: TerminalTimes::default(),
+            vault: crate::vault::Choice::Only(crate::vault::Backend::File),
+            reviewer: Arc::new(crate::review::AskOnly),
         }
     }
 }
@@ -339,6 +354,10 @@ pub struct Service {
     timeline: Arc<crate::timeline::Timeline>,
     events: Arc<crate::events::Events>,
     chat: chat::Chat,
+    /// What was decided, changed and refused.
+    audit: crate::audit::Audit,
+    /// Where secrets are kept.
+    vault: crate::vault::Vault,
 }
 
 impl Service {
@@ -365,7 +384,10 @@ impl Service {
         let program = std::env::current_exe().map(|exe| exe.to_string_lossy().into_owned());
         let timeline = store.timeline.clone();
         let events = timeline.events().clone();
+        let vault = crate::vault::Vault::new(home, options.vault);
         let service = Self {
+            audit: crate::audit::Audit::new(home),
+            vault,
             home: home.clone(),
             store: Mutex::new(store),
             core,
@@ -402,6 +424,8 @@ impl Service {
                 service.route(&mut store, &room, &message, &bot)?;
             }
         }
+        service.safety_recover();
+        service.autonomy_recover();
         service.sessions_recover();
         service.stops_recover();
         Ok(service)
@@ -460,6 +484,7 @@ impl Service {
         let params = Params(&request.params, peer);
         // What the sessions said meanwhile is known before anything is answered.
         self.pump();
+        identity::answering(&request.op);
         self.acts_as_itself(&request.op, &params)?;
         match request.op.as_str() {
             "ping" => Ok(json!({ "pong": true })),
@@ -540,6 +565,20 @@ impl Service {
             "choice.skip" => self.choice_skip(params),
             "approval.list" => self.approval_list(params),
             "approval.decide" => self.approval_decide(params),
+            "draft.create" => self.draft_create(params),
+            "draft.list" => self.draft_list(params),
+            "draft.show" => self.draft_show(params),
+            "draft.edit" => self.draft_edit(params),
+            "draft.send" => self.draft_send(params),
+            "draft.done" => self.draft_done(params),
+            "draft.discard" => self.draft_discard(params),
+            "audit.list" => self.audit_list(params),
+            "vault.list" => self.vault_list(params),
+            "vault.note" => self.vault_note(params),
+            "vault.delete" => self.vault_delete(params),
+            "review.rules" => self.review_rules(params),
+            "review.add" => self.review_add(params),
+            "review.remove" => self.review_remove(params),
             "queue.list" => self.queue_list(params),
             "queue.flush" => self.queue_flush(params),
             "history.list" => self.history_list(params),
@@ -621,6 +660,10 @@ impl Service {
         }
         settings.coding.validate(self.home.root())?;
         settings.save(&self.home)?;
+        let changed: Vec<_> = params.0.keys().filter(|key| *key != "caller").cloned().collect();
+        if !changed.is_empty() {
+            self.audited(crate::audit::PERSON, None, "settings", format!("changed {}", changed.join(", ")), "changed");
+        }
         Ok(json!({ "settings": self.settings_json()? }))
     }
 
@@ -676,6 +719,9 @@ impl Service {
         bot["primary"] = json!(self.primary().as_ref() == Some(&config.id));
         // Null until its next start decides it.
         bot["driver"] = json!(config.driver);
+        // Who looks at what it is about to do: `daemon`, `tools_only` (in a
+        // terminal its program's own commands are not reviewed), `harness` or `person`.
+        bot["reviewed_by"] = json!(self.reviewed_by(config));
         bot["session"] = self.session_json(config);
         // What is known of its terminal without asking core; `bot.status` asks.
         bot["terminal"] = self.terminal_seen(config);
@@ -695,12 +741,21 @@ impl Service {
         }
         self.may_drive(&params)?;
         self.may_call(&params)?;
-        self.may_loosen(&params, Autonomy::Ask)?;
+        // Where a bot changes files without a question is the person's to say:
+        // one that another bot makes with a folder to work in asks, as before
+        // there was `balanced`, until the person says otherwise.
+        if !params.has("autonomy") && params.has("working_directory") && self.owner(&params)?.is_some() {
+            config.autonomy = Autonomy::Ask;
+        }
+        let begins = if params.has("autonomy") { Autonomy::Ask } else { config.autonomy };
+        self.may_loosen(&params, begins)?;
         self.may_introduce(&params)?;
         self.may_reach(&config)?;
         let mut store = self.store();
         store.finish_deletion(&config.id, self.now())?;
         let config = registry::create(&self.home, config, self.now())?;
+        drop(store);
+        self.note_permissions(&self.actor(&params), None, &config);
         Ok(json!({ "bot": self.bot_json(&config)? }))
     }
 
@@ -784,7 +839,7 @@ impl Service {
                 .channels
                 .links()
                 .find(|(_, link)| link.reader.is(&store, &id));
-            if let Some((_, link)) = link.filter(|_| config.autonomy != Autonomy::Ask) {
+            if let Some((_, link)) = link.filter(|_| config.autonomy.loose()) {
                 let error = format!(
                     "{id} reads the channel {}, where others write to it, so it has to ask you first",
                     link.name
@@ -795,6 +850,7 @@ impl Service {
             config.version = CONFIG_VERSION;
             (before, registry::update(&self.home, config, self.now())?)
         };
+        self.note_permissions(&self.actor(&params), Some(&before), &config);
         // A session of the program it was goes; the next message opens one of what it is now.
         if (&before.harness, &before.command, before.driver)
             != (&config.harness, &config.command, config.driver)
@@ -839,11 +895,16 @@ impl Service {
     }
 
     /// Only the person lets a bot do things without asking them, and says where.
+    /// A bot can put it back to `ask`, and no more: not to `balanced` either,
+    /// nor move the folder where a balanced bot changes files without a question.
     fn may_loosen(&self, params: &Params, before: Autonomy) -> Result<(), ServiceError> {
-        let after = params.optional("autonomy")?.unwrap_or(before);
-        let more = after != Autonomy::Ask && ["autonomy", "harness", "working_directory"].iter().any(|name| params.has(name));
+        let named = params.optional::<Autonomy>("autonomy")?;
+        let after = named.unwrap_or(before);
+        let raised = named.is_some_and(|named| named != Autonomy::Ask && named != before);
+        let more = after.loose() && ["autonomy", "harness", "working_directory"].iter().any(|name| params.has(name));
+        let moved = after == Autonomy::Balanced && params.has("working_directory");
         let command = params.optional::<Vec<String>>("command")?.unwrap_or_default();
-        if more || tasks::approves_itself(&command) {
+        if more || raised || moved || tasks::approves_itself(&command) {
             self.person_only(params)?;
         }
         Ok(())
@@ -867,7 +928,9 @@ impl Service {
     /// What is in the folder of the bots says how far each of them may go, so
     /// one that changes files without asking works somewhere else.
     fn may_reach(&self, config: &BotConfig) -> io::Result<()> {
-        if config.autonomy == Autonomy::Ask {
+        // A balanced bot may work in its own folder there: the review keeps
+        // it from what decides over it (see `review`).
+        if !config.autonomy.loose() {
             return Ok(());
         }
         let invalid = |error: String| Err(io::Error::new(io::ErrorKind::InvalidInput, error));
@@ -1100,12 +1163,35 @@ impl Service {
     // Messages
 
     fn message_send(&self, params: Params) -> Reply {
-        params.only(&["bot", "text", "message_id", "client_id", "deliver"])?;
+        params.only(&["bot", "text", "message_id", "client_id", "deliver", "keep_secret"])?;
+        self.no_secret(&params)?;
         // A word to stop, to a bot with something to stop, is not for the bot to read.
         if let Some(stopped) = self.stop_asked(&params)? {
             return Ok(stopped);
         }
         self.enqueue(&params, "bot", Kind::Message, USER.into(), None)
+    }
+
+    /// What the person writes goes into a transcript and to a bot's program,
+    /// which is no place for a password. A message that looks like it has
+    /// one is held back with a code of its own, so that whoever sent it can
+    /// offer the vault, or send it all the same with `keep_secret`.
+    fn no_secret(&self, params: &Params) -> Result<(), ServiceError> {
+        if params.flag("keep_secret")? {
+            return Ok(());
+        }
+        let text = params.optional::<String>("text")?.unwrap_or_default();
+        let mut found = crate::guard::scan(&text);
+        found.retain(|f| f.risk == crate::guard::Risk::Secret);
+        if found.is_empty() {
+            return Ok(());
+        }
+        let error = format!(
+            "this looks like it has a secret in it: {}. It was not sent. Keep it in the vault instead (nightherd-botd vault set <name>), \
+             or send it as it is with --keep-secret",
+            crate::guard::describe(&found)
+        );
+        Err(ServiceError::new("secret_found", error))
     }
 
     /// With `ask`, the answer comes back to the sender as a message.
@@ -1330,8 +1416,22 @@ impl Service {
         let before = params.optional("before")?;
         let store = self.store();
         registry::load(&self.home, &bot)?;
-        let entries = store.history(&bot, limit, before)?;
+        let mut entries = to_json(&store.history(&bot, limit, before)?)?;
+        drop(store);
+        if self.for_the_person(&params) {
+            for entry in entries.as_array_mut().into_iter().flatten() {
+                crate::timeline::hide_secrets(&mut entry["message"]["text"]);
+            }
+        }
         Ok(json!({ "bot": bot, "entries": entries }))
+    }
+
+    /// Whether what is answered is shown to the person: then the texts of a
+    /// log have their secrets masked, as a chat has (see
+    /// `timeline::hide_secrets`). A bot that asks gets them as they were
+    /// said: it answers from them. The store itself is never changed.
+    fn for_the_person(&self, params: &Params) -> bool {
+        !matches!(self.owner(params), Ok(Some(_)))
     }
 
     /// The bot a request names, else every bot.
@@ -1459,7 +1559,10 @@ impl Service {
     /// again with the same `message_id` or `client_id`, it only finishes what
     /// was missing.
     fn room_send(&self, params: Params) -> Reply {
-        params.only(&["room", "text", "from", "hop", "turn_id", "message_id", "client_id"])?;
+        params.only(&["room", "text", "from", "hop", "turn_id", "message_id", "client_id", "keep_secret"])?;
+        if !params.has("from") || params.optional::<String>("from")?.as_deref() == Some(USER) {
+            self.no_secret(&params)?;
+        }
         let id = params.text("room")?;
         let now = self.now();
         let given = params.optional::<String>("message_id")?;
@@ -1570,8 +1673,15 @@ impl Service {
         let older = store.rooms.messages(&id)?.iter();
         let older: Vec<_> = older.filter(|m| before.is_none_or(|before| m.seq < before)).collect();
         let page = older[older.len().saturating_sub(limit)..].iter();
-        let page = page.map(|m| message_json(&store, m)).collect::<Result<Vec<_>, _>>()?;
-        Ok(json!({ "room": room_json(&store, room)?, "messages": page }))
+        let mut page = page.map(|m| message_json(&store, m)).collect::<Result<Vec<_>, _>>()?;
+        let room = room_json(&store, room)?;
+        drop(store);
+        if self.for_the_person(&params) {
+            for message in &mut page {
+                crate::timeline::hide_secrets(&mut message["text"]);
+            }
+        }
+        Ok(json!({ "room": room, "messages": page }))
     }
 
     // Delivery
@@ -2035,6 +2145,8 @@ fn apply_settings(config: &mut BotConfig, params: &Params) -> Result<(), Service
     }
     if let Some(autonomy) = params.optional("autonomy")? {
         config.autonomy = autonomy;
+        // Said now: an `ask` from here on is meant (see `autonomy_recover`).
+        config.autonomy_settled = true;
     }
     if params.has("about") {
         config.about = params.optional::<String>("about")?.map(|about| about.trim().to_owned()).filter(|about| !about.is_empty());

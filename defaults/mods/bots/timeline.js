@@ -13,7 +13,7 @@ function placeOf(cursor) {
 /** Whether an entry is something said to the person, which they may not have seen yet. As the daemon counts it. */
 export function said(conv, entry) {
   const theirs = conv.startsWith("room:") ? entry.author !== "user" : entry.author === conv && entry.body?.to === undefined;
-  return theirs && ["text", "choice", "approval"].includes(entry.kind);
+  return theirs && ["text", "choice", "approval", "draft"].includes(entry.kind);
 }
 
 /** Which turn can be gone on with after this entry: one that failed or was cut off, until something else is said, by the person or by the bot in a later turn. */
@@ -139,7 +139,10 @@ function itemOf(line, entry, bot) {
   const { id, at, kind } = entry, body = entry.body ?? {};
   const base = { id, key: body.client_id ?? null, at, room: null, coding: false, steps: [], state: null, error: null };
   if (kind === "tool") return { ...base, tool: { id, at, name: toolName(body.name), status: body.status ?? "running", input: body.input, output: body.output, ms: body.duration_ms, cut: { input: Boolean(body.input_clipped), output: Boolean(body.output_clipped) }, daemon: body.via === "daemon" } };
-  if (kind === "approval") return { ...base, approval: { id, tool: body.tool ? toolName(body.tool) : "a tool", args: body.args, reason: body.reason ?? "", state: body.state ?? "pending", because: body.denied_because ?? "", cut: Boolean(body.args_clipped) } };
+  // `raw` is the tool as its harness names it, which a rule is made of; `review` says why the daemon passed it on to the person.
+  if (kind === "approval") return { ...base, approval: { id, tool: body.tool ? toolName(body.tool) : "a tool", raw: body.tool ?? "", args: body.args, reason: body.reason ?? "", review: body.review ?? null, state: body.state ?? "pending", because: body.denied_because ?? "", cut: Boolean(body.args_clipped) } };
+  // What the bot prepared for the person to send: the entry follows the draft.
+  if (kind === "draft") return { ...base, draft: { ...body, id } };
   if (kind === "choice") {
     const picked = body.state === "answered" ? body.picked ?? [] : body.state === "skipped" ? [] : null;
     return {

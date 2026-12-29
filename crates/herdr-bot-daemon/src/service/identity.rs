@@ -20,19 +20,15 @@
 
 use serde_json::json;
 use std::borrow::Cow;
-use std::fs;
-use std::io::Write;
 
 use super::{Params, Reply, SESSION_CALLER, Service, ServiceError, USER};
 use crate::core::{BOT_LABEL, TASK_LABEL};
 use crate::ipc::{Peer, Request};
-use crate::store::create_private_dir;
-use crate::time;
 
 /// What a bot may ask at the endpoint of its session, and the parameter that
 /// says who acts there: it is always the bot. Everything else is the person's,
 /// or the daemon's own.
-const BOT_OPS: [(&str, Option<&str>); 37] = [
+const BOT_OPS: [(&str, Option<&str>); 40] = [
     ("ping", None),
     ("whoami", None),
     // What it answered.
@@ -57,6 +53,10 @@ const BOT_OPS: [(&str, Option<&str>); 37] = [
     ("channel.send", Some("bot")),
     ("skill.show", Some("bot")),
     ("skill.propose", Some("bot")),
+    // `draft`: it prepares, and sees what it prepared. Sending is the person's.
+    ("draft.create", Some("bot")),
+    ("draft.list", Some("bot")),
+    ("draft.show", None),
     // What it may know of itself, and what its instructions name beside the tools.
     ("bot.show", Some("id")),
     ("bot.status", Some("id")),
@@ -95,8 +95,16 @@ const ACTS_AS: [(&str, &str); 9] = [
     ("tool.note", "bot"),
 ];
 
-/// The record of what was refused is begun anew beyond this size.
-const MAX_REFUSED_BYTES: u64 = 256 * 1024;
+thread_local! {
+    /// The operation this thread answers, for the record of a refusal that
+    /// is made far from where the operation is named.
+    static OP: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Says which operation the thread is at, until the next one.
+pub(super) fn answering(op: &str) {
+    OP.with_borrow_mut(|at| op.clone_into(at));
+}
 
 fn not_allowed(message: impl Into<String>) -> ServiceError {
     ServiceError::new("not_allowed", message)
@@ -117,7 +125,7 @@ impl Service {
         self.session_owner(&format!("{bot}:{key}"))?;
         let Some((_, acting)) = BOT_OPS.iter().find(|(op, _)| *op == request.op) else {
             let why = "only the person can do this, not a bot; ask them";
-            self.refused(bot, &request.op, why);
+            self.refused((BOT_LABEL, bot), &request.op, why);
             return Err(not_allowed(why));
         };
         let mut request = request.clone();
@@ -206,7 +214,7 @@ impl Service {
         if named.is_none() && op != "message.send" {
             return Ok(());
         }
-        let Some((_, own)) = self.owner(params)? else {
+        let Some((label, own)) = self.owner(params)? else {
             return Ok(());
         };
         let why = match named {
@@ -224,7 +232,7 @@ impl Service {
                 format!("{own} can only do this as itself, not as {acting}")
             }
         };
-        self.refused(&own, op, &why);
+        self.refused((label, &own), op, &why);
         Err(not_allowed(why))
     }
 
@@ -246,31 +254,23 @@ impl Service {
         Ok(json!({ "who": who, "id": owner.map(|(_, id)| id), "by": by }))
     }
 
-    /// Writes down that somebody asked for what is not theirs. Not being able
-    /// to changes nothing about the refusal.
-    pub(super) fn refused(&self, who: &str, op: &str, why: &str) {
+    /// Writes down that somebody asked for what is not theirs, in the audit
+    /// record. Not being able to changes nothing about the refusal.
+    pub(super) fn refused(&self, (label, who): (&str, &str), op: &str, why: &str) {
         eprintln!("nightherd-botd: refused {op} to {who}: {why}");
-        let path = self.home.state_dir().join("refused.jsonl");
-        let line = json!({ "at": time::rfc3339(self.now()), "who": who, "op": op, "why": why });
-        let written = create_private_dir(&self.home.state_dir()).and_then(|()| {
-            let full = fs::metadata(&path).is_ok_and(|file| file.len() > MAX_REFUSED_BYTES);
-            let mut file = fs::OpenOptions::new()
-                .create(true)
-                .append(!full)
-                .write(true)
-                .truncate(full)
-                .open(&path)?;
-            writeln!(file, "{line}")
-        });
-        if let Err(e) = written {
-            eprintln!("nightherd-botd: cannot note it in {}: {e}", path.display());
-        }
+        let (actor, bot) = match label {
+            TASK_LABEL => (format!("task:{who}"), None),
+            _ => (format!("bot:{who}"), Some(who)),
+        };
+        self.audited(&actor, bot, "refused", format!("{op}: {why}"), "refused");
     }
 
     /// For `person_only`: the same refusal, on record.
     pub(super) fn refuse_person_only(&self, owner: &(&'static str, String)) -> ServiceError {
         let why = "only the person can do this, not a bot; ask them";
-        self.refused(&owner.1, "what is the person's", why);
+        let op = OP.with_borrow(|op| op.clone());
+        let op = if op.is_empty() { "what is the person's".into() } else { op };
+        self.refused((owner.0, &owner.1), &op, why);
         not_allowed(why)
     }
 }

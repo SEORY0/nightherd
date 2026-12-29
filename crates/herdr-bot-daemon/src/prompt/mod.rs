@@ -34,7 +34,7 @@ pub const BASE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/prompt
 const MAX_BASE_BYTES: u64 = 16 * 1024;
 
 /// The tools in the order the bot is told of them, with what each line is for.
-const GUIDE: [(&[&str], &str); 9] = [
+const GUIDE: [(&[&str], &str); 10] = [
     (
         &["ask_person"],
         "show the person a question with answers to pick from, when only they can decide. End your turn afterwards.",
@@ -63,6 +63,10 @@ const GUIDE: [(&[&str], &str); 9] = [
     (
         &["list_channels", "post_to_channel"],
         "the messengers you are linked to, and a message nobody there asked for.",
+    ),
+    (
+        &["draft"],
+        "prepare something that would go out (a mail, a message, a post). Nothing is sent: the person sends it.",
     ),
     (
         &["read_skill", "propose_skill"],
@@ -351,13 +355,14 @@ mod tests {
         assert!(BASE.starts_with("# How you work"));
         // Nothing in it names what is not there yet.
         assert!(BASE.contains("stop_all"));
+        // The safety review and drafts are there since Phase 18.
+        assert!(BASE.contains("safety review") && BASE.contains("with draft"));
         for later in [
             "vault",
             "connector",
             "browser",
             "attachment",
             "card",
-            "draft",
             "emoji",
         ] {
             assert!(!BASE.contains(later), "{later}");

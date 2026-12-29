@@ -3612,6 +3612,7 @@ dependencies = [
  "libc",
  "regex",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",

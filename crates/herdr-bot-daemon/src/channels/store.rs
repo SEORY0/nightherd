@@ -14,12 +14,15 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use super::{Messenger, Place};
+use crate::drafts;
 use crate::files::{append_line, read_lines, write_atomic};
 use crate::paths::validate_bot_id;
 use crate::store::{create_private_dir, new_id};
 use crate::time;
+use crate::timeline::Timeline;
 
 /// Messages of bots that wait for the person, for each bot.
 pub const MAX_WAITING: usize = 10;
@@ -164,6 +167,9 @@ pub struct Outgoing {
     /// The person was told that it waits for them.
     #[serde(default)]
     pub told: bool,
+    /// It is in its bot's timeline, as the draft it is (see `drafts`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shown: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_attempt_ms: Option<u64>,
     pub created_at: String,
@@ -204,12 +210,14 @@ pub struct Channels {
     received: BTreeMap<String, Vec<Received>>,
     /// By id, so oldest first.
     outgoing: BTreeMap<String, Outgoing>,
+    /// Where what waits for the person shows as a draft.
+    timeline: Option<Arc<Timeline>>,
 }
 
 impl Channels {
-    pub fn open(dir: PathBuf, now: u64) -> io::Result<Self> {
+    pub fn open(dir: PathBuf, now: u64, timeline: Option<Arc<Timeline>>) -> io::Result<Self> {
         create_private_dir(&dir)?;
-        let mut channels = Self { dir, connections: BTreeMap::new(), received: BTreeMap::new(), outgoing: BTreeMap::new() };
+        let mut channels = Self { dir, connections: BTreeMap::new(), received: BTreeMap::new(), outgoing: BTreeMap::new(), timeline };
         for entry in fs::read_dir(&channels.dir)? {
             let path = entry?.path();
             let id = path.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_suffix(".json"));
@@ -411,7 +419,7 @@ impl Channels {
         if new.reason.is_some() && waiting >= MAX_WAITING {
             return Err(io::Error::new(io::ErrorKind::ResourceBusy, format!("{waiting} messages already wait for the person")));
         }
-        let out = Outgoing {
+        let mut out = Outgoing {
             id: new_id('x', now),
             key: new.key,
             connection: new.connection,
@@ -425,20 +433,39 @@ impl Channels {
             parts_sent: 0,
             attempts: 0,
             told: false,
+            shown: false,
             next_attempt_ms: None,
             created_at: time::rfc3339(now),
             updated_at: time::rfc3339(now),
         };
+        self.show(None, &mut out);
         self.append(&out.connection.clone(), Record::Outgoing(out.clone()), now)?;
         Ok((out, false))
     }
 
     pub fn change(&mut self, id: &str, now: u64, change: impl FnOnce(&mut Outgoing)) -> io::Result<Outgoing> {
-        let mut out = self.out(id)?.clone();
+        let before = self.out(id)?.clone();
+        let mut out = before.clone();
         change(&mut out);
         out.updated_at = time::rfc3339(now);
+        self.show(Some(&before), &mut out);
         self.append(&out.connection.clone(), Record::Outgoing(out.clone()), now)?;
         Ok(out)
+    }
+
+    /// A bot's message that waits for the person is a draft in that bot's
+    /// chat, from the moment it waits, and stays one whatever becomes of it.
+    /// What goes out by itself never shows there.
+    fn show(&self, before: Option<&Outgoing>, out: &mut Outgoing) {
+        let Some(timeline) = self.timeline.as_ref().filter(|_| out.bot.is_some()) else { return };
+        let draft = drafts::of_outgoing(out);
+        if out.shown {
+            let before = before.map(drafts::of_outgoing);
+            drafts::show(timeline, before.as_ref(), &draft, &out.updated_at);
+        } else if draft.state.waits() {
+            drafts::show(timeline, None, &draft, &out.updated_at);
+            out.shown = true;
+        }
     }
 }
 

@@ -83,7 +83,12 @@ impl Service {
         config.harness = bot_config.harness.clone();
         config.command = bot_config.command.clone();
         config.model = bot_config.model.clone();
-        config.autonomy = bot_config.autonomy;
+        // A subagent works in a terminal, where its own program asks: what is
+        // balanced for the bot is `ask` there.
+        config.autonomy = match bot_config.autonomy {
+            Autonomy::Balanced => Autonomy::Ask,
+            autonomy => autonomy,
+        };
         if agent.is_some() || params.has("command") {
             config.harness = agent.unwrap_or(config.harness);
             config.command = params.optional("command")?;

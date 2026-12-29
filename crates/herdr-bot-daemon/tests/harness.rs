@@ -472,6 +472,38 @@ fn a_program_that_does_not_work_says_why() {
     });
 }
 
+/// A balanced bot's harness is told to ask, so that every request reaches the
+/// daemon and its safety review: nothing loosens it.
+#[test]
+fn a_balanced_session_asks_the_daemon_about_what_it_does() {
+    all(|protocol| {
+        let rig = Rig::new(protocol);
+        let mut spec = rig.spec();
+        spec.autonomy = Autonomy::Balanced;
+        let open = rig.try_open(&spec).unwrap();
+        open.session.send("m1", "hello").unwrap();
+        open.turn();
+        let log = rig.log();
+        let sent = |method: &str| {
+            let calls = log.iter().filter(|line| line["method"] == method);
+            calls.map(|line| line["params"].clone()).collect::<Vec<_>>()
+        };
+        match protocol {
+            "claude" => {
+                let argv = log[0].to_string();
+                assert!(!argv.contains("--permission-mode"), "{argv}");
+                assert!(argv.contains(r#""--permission-prompt-tool","stdio""#), "{argv}");
+            }
+            "codex" => {
+                let thread = &sent("thread/start")[0];
+                assert_eq!(thread["sandbox"], "workspace-write");
+                assert_eq!(thread["approvalPolicy"], "untrusted");
+            }
+            _ => assert!(sent("session/set_mode").is_empty()),
+        }
+    });
+}
+
 /// Prompt, model, autonomy and tools, in each protocol's own words.
 #[test]
 fn a_session_starts_as_it_was_told() {

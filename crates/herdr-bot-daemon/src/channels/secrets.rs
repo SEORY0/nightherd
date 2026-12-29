@@ -1,17 +1,19 @@
-//! Tokens, one file for each connection: `<home>/.state/secrets/<id>.json`, for
-//! the person's account only. The command line writes it and the daemon reads
-//! it, so a token is never in a request, an answer, a log or a command line.
+//! Tokens of a connection, in the vault (see `vault`) as `channel.<id>.<token>`.
+//! The command line puts them there and the daemon takes them out, so a token
+//! is never in a request, an answer, a log or a command line.
+//!
+//! Before there was a vault each connection had a file,
+//! `<home>/.state/secrets/<id>.json`. [`migrate`] moves those into the vault.
 
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io;
 
 use super::Messenger;
 use crate::paths::{BotHome, validate_bot_id};
-use crate::store::create_private_dir;
+use crate::vault::{Vault, check_private};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secrets(BTreeMap<String, String>);
@@ -45,85 +47,77 @@ impl Secrets {
         self.0.values().filter(|token| !token.is_empty()).fold(text.to_owned(), |text, token| text.replace(token.as_str(), "[token]"))
     }
 
-    pub fn save(&self, home: &BotHome, id: &str) -> io::Result<()> {
-        let path = path(home, id)?;
-        let dir = path.parent().expect("it is in a directory");
-        create_private_dir(&home.state_dir())?;
-        create_private_dir(dir)?;
-        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-        let _ = fs::remove_file(&temp);
-        let written = (|| {
-            let mut options = OpenOptions::new();
-            // Private from its first byte on.
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            let mut file = options.open(&temp)?;
-            #[cfg(windows)]
-            for_owner_only(&temp)?;
-            file.write_all(&serde_json::to_vec(&self.0)?)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temp, &path)
+    /// Puts them into the vault, in place of those that are there.
+    pub fn save(&self, vault: &Vault, id: &str) -> io::Result<()> {
+        validate_bot_id(id)?;
+        self.0.iter().try_for_each(|(token, value)| vault.set(&name(id, token), value))
+    }
+
+    /// Fails with `NotFound` when one that the messenger needs is not there.
+    pub fn load(vault: &Vault, id: &str, messenger: Messenger) -> io::Result<Self> {
+        validate_bot_id(id)?;
+        let mut tokens = BTreeMap::new();
+        for token in messenger.tokens() {
+            let Some(value) = vault.get(&name(id, token.name))? else {
+                return Err(io::Error::new(io::ErrorKind::NotFound, format!("no tokens for {id}; run channel connect again")));
+            };
+            tokens.insert(token.name.to_owned(), value);
+        }
+        Self::new(messenger, tokens)
+    }
+
+    pub fn forget(vault: &Vault, id: &str) -> io::Result<()> {
+        validate_bot_id(id)?;
+        let prefix = name(id, "");
+        for known in vault.names()?.iter().filter(|known| known.starts_with(&prefix)) {
+            vault.delete(known)?;
+        }
+        Ok(())
+    }
+
+    /// The names they have in the vault, for a record of what was used.
+    pub fn names(&self, id: &str) -> Vec<String> {
+        self.0.keys().map(|token| name(id, token)).collect()
+    }
+}
+
+/// What a token is called in the vault.
+fn name(id: &str, token: &str) -> String {
+    format!("channel.{id}.{token}")
+}
+
+/// Moves the token files from before the vault into it, and removes them.
+/// Returns the names that were moved. A file that cannot be moved stays, with
+/// a word on why, and the others go on.
+pub fn migrate(home: &BotHome, vault: &Vault) -> Vec<String> {
+    let dir = home.state_dir().join("secrets");
+    let Ok(files) = fs::read_dir(&dir) else { return Vec::new() };
+    let mut moved = Vec::new();
+    for path in files.flatten().map(|entry| entry.path()) {
+        let id = path.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_suffix(".json"));
+        let Some(id) = id.filter(|id| validate_bot_id(id).is_ok()) else { continue };
+        let one = (|| {
+            // One that others can read or change is not trusted as it is.
+            check_private(&path)?;
+            let tokens: Value = serde_json::from_slice(&fs::read(&path)?).map_err(|_| invalid("it is broken"))?;
+            let tokens = tokens.as_object().ok_or_else(|| invalid("it is broken"))?;
+            let mut names = Vec::new();
+            for (token, value) in tokens {
+                let value = value.as_str().filter(|value| !value.is_empty()).ok_or_else(|| invalid("it is broken"))?;
+                vault.set(&name(id, token), value)?;
+                names.push(name(id, token));
+            }
+            fs::remove_file(&path)?;
+            Ok::<_, io::Error>(names)
         })();
-        if written.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-        written
-    }
-
-    /// Refuses a file that others can read or that is somewhere else.
-    pub fn load(home: &BotHome, id: &str, messenger: Messenger) -> io::Result<Self> {
-        let path = path(home, id)?;
-        let about = |e: io::Error| match e.kind() {
-            io::ErrorKind::NotFound => io::Error::new(e.kind(), format!("no tokens for {id}; run channel connect again")),
-            _ => e,
-        };
-        check(&path).map_err(about)?;
-        let tokens: Value = serde_json::from_slice(&fs::read(&path).map_err(about)?).map_err(|_| invalid("the token file is broken; run channel connect again"))?;
-        let tokens = tokens.as_object().into_iter().flatten();
-        Self::new(messenger, tokens.filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned()))).collect())
-    }
-
-    pub fn forget(home: &BotHome, id: &str) -> io::Result<()> {
-        match fs::remove_file(path(home, id)?) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
+        match one {
+            Ok(names) => moved.extend(names),
+            Err(e) => eprintln!("nightherd-botd: cannot move {} into the vault: {e}", path.display()),
         }
     }
-}
-
-fn path(home: &BotHome, id: &str) -> io::Result<PathBuf> {
-    validate_bot_id(id)?;
-    Ok(home.state_dir().join("secrets").join(format!("{id}.json")))
-}
-
-fn check(path: &Path) -> io::Result<()> {
-    let file = fs::symlink_metadata(path)?;
-    if !file.is_file() {
-        return Err(invalid(format!("{} is not a plain file", path.display())));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if file.mode() & 0o077 != 0 || file.uid() != unsafe { libc::geteuid() } {
-            return Err(invalid(format!("others can read {0}; run: chmod 600 {0}", path.display())));
-        }
-    }
-    Ok(())
-}
-
-/// Takes away what the file inherits, and leaves its owner.
-#[cfg(windows)]
-fn for_owner_only(path: &Path) -> io::Result<()> {
-    let mut command = std::process::Command::new("icacls");
-    // S-1-3-4: OWNER RIGHTS, in every language of Windows.
-    command.arg(path).args(["/inheritance:r", "/grant:r", "*S-1-3-4:F"]);
-    let out = crate::process::run(&mut command, std::time::Duration::from_secs(10))?;
-    match out.success {
-        true => Ok(()),
-        false => Err(io::Error::other("cannot keep the token file from others")),
-    }
+    // Only if nothing is left in it.
+    let _ = fs::remove_dir(&dir);
+    moved
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -133,6 +127,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vault::{Backend, Choice};
 
     const APP: &str = "xapp-1-A-made-up";
     const BOT: &str = "xoxb-1-made-up";
@@ -141,22 +136,33 @@ mod tests {
         Secrets::new(Messenger::Slack, [("app".into(), APP.into()), ("bot".into(), BOT.into())].into()).unwrap()
     }
 
+    fn vault(home: &BotHome) -> Vault {
+        Vault::new(home, Choice::Only(Backend::File))
+    }
+
     #[test]
     fn tokens_come_back_and_never_show() {
         let tmp = tempfile::tempdir().unwrap();
         let home = BotHome::at(tmp.path()).unwrap();
-        made_up().save(&home, "work").unwrap();
+        let vault = vault(&home);
+        made_up().save(&vault, "work").unwrap();
         // Again, over the first.
-        made_up().save(&home, "work").unwrap();
-        let back = Secrets::load(&home, "work", Messenger::Slack).unwrap();
+        made_up().save(&vault, "work").unwrap();
+        made_up().save(&vault, "other").unwrap();
+        let back = Secrets::load(&vault, "work", Messenger::Slack).unwrap();
         assert_eq!((back.get("app"), back.get("bot")), (APP, BOT));
         assert_eq!(format!("{back:?}"), r#"{"app", "bot"}"#);
         assert_eq!(back.hide(&format!("bad {BOT}!")), "bad [token]!");
-        assert_eq!(fs::read_dir(home.state_dir().join("secrets")).unwrap().count(), 1);
-        Secrets::forget(&home, "work").unwrap();
-        Secrets::forget(&home, "work").unwrap();
-        assert_eq!(Secrets::load(&home, "work", Messenger::Slack).unwrap_err().kind(), io::ErrorKind::NotFound);
-        assert!(made_up().save(&home, "../out").is_err());
+        assert_eq!(back.names("work"), ["channel.work.app", "channel.work.bot"]);
+        assert_eq!(vault.names().unwrap().len(), 4);
+        Secrets::forget(&vault, "work").unwrap();
+        Secrets::forget(&vault, "work").unwrap();
+        assert_eq!(Secrets::load(&vault, "work", Messenger::Slack).unwrap_err().kind(), io::ErrorKind::NotFound);
+        // Those of another connection stay.
+        assert_eq!(vault.names().unwrap(), ["channel.other.app", "channel.other.bot"]);
+        assert!(made_up().save(&vault, "../out").is_err());
+        // No file of its own any more.
+        assert!(!home.state_dir().join("secrets").exists());
     }
 
     #[test]
@@ -168,23 +174,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn files_from_before_the_vault_move_into_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = BotHome::at(tmp.path()).unwrap();
+        let vault = vault(&home);
+        let dir = home.state_dir().join("secrets");
+        crate::store::create_private_dir(&dir).unwrap();
+        let old = serde_json::json!({ "app": APP, "bot": BOT }).to_string();
+        crate::vault::write_private(&dir.join("work.json"), old.as_bytes()).unwrap();
+        crate::vault::write_private(&dir.join("broken.json"), b"{").unwrap();
+        let moved = migrate(&home, &vault);
+        assert_eq!(moved, ["channel.work.app", "channel.work.bot"]);
+        assert!(!dir.join("work.json").exists());
+        // What could not be moved is still there, and so is its folder.
+        assert!(dir.join("broken.json").exists());
+        let back = Secrets::load(&vault, "work", Messenger::Slack).unwrap();
+        assert_eq!((back.get("app"), back.get("bot")), (APP, BOT));
+        fs::remove_file(dir.join("broken.json")).unwrap();
+        assert!(migrate(&home, &vault).is_empty());
+        assert!(!dir.exists());
+    }
+
     #[cfg(unix)]
     #[test]
-    fn only_the_account_itself_can_read_them() {
+    fn a_file_that_others_can_read_is_not_moved() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let home = BotHome::at(tmp.path()).unwrap();
-        made_up().save(&home, "work").unwrap();
-        let file = path(&home, "work").unwrap();
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!((mode(&file), mode(file.parent().unwrap())), (0o600, 0o700));
+        let vault = vault(&home);
+        let dir = home.state_dir().join("secrets");
+        crate::store::create_private_dir(&dir).unwrap();
+        let file = dir.join("work.json");
+        fs::write(&file, serde_json::json!({ "app": APP, "bot": BOT }).to_string()).unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
-        let error = Secrets::load(&home, "work", Messenger::Slack).unwrap_err().to_string();
-        assert!(error.contains("chmod 600") && !error.contains("xoxb"), "{error}");
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-        // A link could lead to a file that others change.
-        let other = file.with_file_name("other.json");
-        std::os::unix::fs::symlink(&file, &other).unwrap();
-        assert!(Secrets::load(&home, "other", Messenger::Slack).is_err());
+        assert!(migrate(&home, &vault).is_empty());
+        assert!(file.exists() && vault.names().unwrap().is_empty());
     }
 }

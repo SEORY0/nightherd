@@ -4,7 +4,7 @@
 
 import { said } from "./timeline.js";
 
-const NOTHING = { bots: [], rooms: [], routines: [], tasks: [], connections: [], waiting: [], outgoing: [], approvals: [], problems: [], settings: null, autostart: null, agents: [], library: null, harnesses: null, marks: null };
+const NOTHING = { bots: [], rooms: [], routines: [], tasks: [], connections: [], waiting: [], outgoing: [], approvals: [], problems: [], settings: null, autostart: null, agents: [], library: null, harnesses: null, marks: null, drafts: null };
 /** A look that takes longer than this belongs to a copy that is gone. */
 const LOST = 15000;
 /** How long the daemon is asked to wait for the next event. A command may take 30 seconds. */
@@ -41,8 +41,10 @@ async function ask(botd) {
     const approvals = asks ? ((await botd(["approval", "list"]).catch(() => null))?.approvals ?? []).filter((one) => one.terminal && one.keys === true) : [];
     // Up to where the person has seen each conversation, as the daemon keeps it for every window. One from before knows none.
     const marks = await botd(["timeline", "seen"]).then(({ seen, last }) => ({ seen: seen ?? {}, last: last ?? {} }), () => null);
+    // What bots prepared for the person to send, the channels' posts among them. A daemon from before has no drafts, and neither a vault nor balanced bots.
+    const drafts = await botd(["draft", "list"]).then((all) => all.drafts ?? [], () => null);
     return {
-      daemon, waiting, outgoing, approvals, marks, bots: all.bots ?? [], rooms: all.rooms ?? [], routines: all.routines ?? [], tasks: all.tasks ?? [],
+      daemon, waiting, outgoing, approvals, marks, drafts, bots: all.bots ?? [], rooms: all.rooms ?? [], routines: all.routines ?? [], tasks: all.tasks ?? [],
       connections: all.channels ?? [], problems: all.problems ?? [], settings: all.settings ?? null, autostart: all.autostart ?? null,
     };
   } catch (e) {

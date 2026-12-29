@@ -25,6 +25,7 @@ mod library;
 mod mcp;
 mod channels;
 mod routines;
+mod safety;
 mod tasks;
 mod tools;
 
@@ -55,10 +56,16 @@ Bots
                             structured where the harness is verified for it and has
                             no program of your own, else terminal. Only you set it
       --model <model>       for claude and codex
-      --autonomy <how>      ask (default): it asks as claude or codex does by itself;
-                            edits: it changes files where it works, and asks for the
-                            rest; auto: claude's or codex's own reviewer decides what
-                            you have to see. From its next start on.
+      --autonomy <how>      balanced (default): it changes files where it works,
+                            a safety review looks at what else it wants to do
+                            (see review), and deleting, sending and buying wait
+                            for you. In a terminal its program asks by itself as
+                            with ask, and only the daemon's tools are reviewed;
+                            ask: it asks as claude or codex does by itself;
+                            edits: its harness lets it change files where it
+                            works, and asks for the rest; auto: claude's or
+                            codex's own reviewer decides what you have to see.
+                            From its next start on.
       --cwd <dir>           where it works (default: the bot's own directory)
       --label <key=value>   extra terminal label (repeatable)
       --memory-updates <how>
@@ -100,6 +107,9 @@ Messages
                             Yours goes to a bot at work at once: into its work where
                             its harness takes that, and else its work is stopped
                             for it. One too long to type goes to a terminal as a file
+      --keep-secret         send it although it looks like it has a password or a
+                            token in it. Without this such a message is not sent
+                            (code secret_found): keep the secret in the vault
   dm <to> <text> --from <bot>
                             the same, from one bot to another
       --ask                 the answer comes back to that bot as a message
@@ -155,6 +165,7 @@ Rooms
       --turn-id <id>        the turn this belongs to (default: a new one, or for a
                             bot the one it was last sent)
       --client-id <key>     sending the same key again returns the first message
+      --keep-secret         as for send, for a message of yours
                             (text - reads standard input)
   room history <room> [--limit <n>] [--before <seq>]
                             messages with each delivery's state, oldest first
@@ -262,6 +273,7 @@ impl Context {
                 lock_wait: Duration::from_millis(100),
                 // A session lives in the daemon: a command by itself only queues for one.
                 sessions: false,
+                vault: herdr_bot_daemon::vault::Choice::Auto,
                 ..Default::default()
             };
             match Service::open(&self.home, Arc::new(self.core()), options) {
@@ -398,10 +410,11 @@ fn run(mut args: Vec<String>) -> Result<()> {
         out(&HELP.replace(
             "%MORE%",
             &format!(
-                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
                 chat::HELP,
                 choices::HELP,
                 approvals::HELP,
+                safety::HELP,
                 knowledge::HELP,
                 library::HELP,
                 harness::HELP,
@@ -449,6 +462,9 @@ fn run(mut args: Vec<String>) -> Result<()> {
         "task",
         "routine",
         "channel",
+        "vault",
+        "draft",
+        "review",
         "settings",
         "autostart",
     ]
@@ -502,6 +518,10 @@ fn run(mut args: Vec<String>) -> Result<()> {
         ("task", _) => tasks::run(context, &action, args),
         ("routine", _) => routines::run(context, &action, args),
         ("channel", _) => channels::run(context, &action, args),
+        ("vault", _) => safety::vault(context, &action, args),
+        ("draft", _) => safety::draft(context, &action, args),
+        ("audit", _) => safety::audit(context, args),
+        ("review", _) => safety::review(context, &action, args),
         ("overview", _) => background::overview(context, args),
         ("activity", _) => background::activity(context, args),
         ("settings", _) => background::settings(context, &action, args),
@@ -822,9 +842,12 @@ fn by_caller(request: Request) -> Request {
 }
 
 fn send(context: &mut Context, args: Vec<String>) -> Result<()> {
-    let (request, args) = message(context, args, "message.send", "bot", &MESSAGE_VALUES, &["now"])?;
+    let (mut request, args) = message(context, args, "message.send", "bot", &MESSAGE_VALUES, &["now", "keep-secret"])?;
     if args.value("from").is_some() {
         return usage("--from is for dm");
+    }
+    if args.switch("keep-secret") {
+        request = request.with("keep_secret", true);
     }
     queue(context, &request, sent)
 }
@@ -1058,7 +1081,10 @@ fn room_member(context: &mut Context, args: Vec<String>, op: &str) -> Result<()>
 
 fn room_send(context: &mut Context, args: Vec<String>) -> Result<()> {
     let values = ["client-id", "from", "hop", "turn-id"];
-    let (mut request, args) = message(context, args, "room.send", "room", &values, &[])?;
+    let (mut request, args) = message(context, args, "room.send", "room", &values, &["keep-secret"])?;
+    if args.switch("keep-secret") {
+        request = request.with("keep_secret", true);
+    }
     for (option, param) in [("from", "from"), ("turn-id", "turn_id")] {
         if let Some(value) = args.value(option) {
             request = request.with(param, value);

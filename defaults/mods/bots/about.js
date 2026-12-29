@@ -8,24 +8,35 @@ import { codingLines, setMain, worker } from "./coding.js";
 import { captions } from "./head.js";
 import { avatar, brief, card, chevron, colorOf, dropdown, entry, flip, folderName, herd, label, link, lit, pill, plate, round, tilde, toggle, until } from "./look.js";
 import { outcome } from "./routines.js";
+import { reviewNote } from "./safety.js";
 import { TASK_WORDS, isOpen, taskColor } from "./subagents.js";
 import { structured } from "./transcript.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
 /** How far a bot goes before it asks: what it is called, and what that means. */
 export const AUTONOMY = {
+  balanced: ["Balanced", "Edits in its folder go ahead, a safety review looks at the rest, and what cannot be undone waits for you"],
   ask: ["Asks first", "As Claude Code or Codex does by itself"],
   edits: ["Edits freely", "Changes files in its folder, asks for the rest"],
   auto: ["On its own", "A reviewer of its harness decides what you have to see"],
 };
 export const WORDS = { working: "working", blocked: "needs you", done: "done", idle: "idle", starting: "starting", unknown: "no status", off: "not running", offline: "daemon offline", error: "could not start" };
 
-/** Sets it. A bot that does things without asking needs a folder that is not its own notes, so that is asked for first. */
+/** Whether a bot that goes this far needs a folder that is not its own notes: one whose harness changes files without anybody looking. */
+export const needsFolder = (value) => ["edits", "auto"].includes(value);
+
+/** How far a bot can go with the daemon that runs: one from before the safety review knows no balanced bots. */
+export const ways = (host) => Object.entries(AUTONOMY).filter(([key]) => key !== "balanced" || host.safety);
+
+/** How far a new bot goes unless the person says otherwise. */
+export const usual = (host) => (host.safety ? "balanced" : "ask");
+
+/** Sets it. A bot whose harness does things without asking needs a folder that is not its own notes, so that is asked for first. */
 export function setAutonomy(host, bot, value, cx) {
   host.act(cx, `bot:${bot.id}`, async () => {
     let folder = bot.working_directory;
-    if (value !== "ask" && !folder) folder = await host.app.pickFolder({ prompt: "Work here" });
-    if (value !== "ask" && !folder) return;
+    if (needsFolder(value) && !folder) folder = await host.app.pickFolder({ prompt: "Work here" });
+    if (needsFolder(value) && !folder) return;
     await host.botd(["bot", "update", bot.id, ...(folder && folder !== bot.working_directory ? ["--cwd", folder] : []), "--autonomy", value]);
     host.store.changed.add(bot.id);
     await host.overview();
@@ -46,7 +57,7 @@ export function setFolder(host, bot, cx) {
 const farOf = (bot) => (AUTONOMY[bot.autonomy] ? bot.autonomy : "ask");
 
 /** How far it may go, as choices of a list. A program of the person's own brings its own options. */
-export const autonomies = (host, bot) => (bot.command ? [] : Object.entries(AUTONOMY).map(([key, [name, note]]) => (
+export const autonomies = (host, bot) => (bot.command ? [] : ways(host).map(([key, [name, note]]) => (
   { key, label: name, note, on: key === farOf(bot), pick: (cx) => setAutonomy(host, bot, key, cx) })));
 
 /** The pill that says and changes how far a bot goes. */
@@ -56,7 +67,7 @@ export function autonomy(host, ui, t, bot, where) {
     icon: I("circle-check"), label: own ? "Its own options" : AUTONOMY[farOf(bot)][0], more: !own,
     tip: "How far it goes before it asks you", onClick: (_e, cx) => { if (!own) flip(host.menus, id, cx); },
   });
-  return dropdown(ui, t, host.menus, id, trigger, autonomies(host, bot), { width: 290 });
+  return dropdown(ui, t, host.menus, id, trigger, autonomies(host, bot), { width: 320 });
 }
 
 const shown = (stack) => stack?.active ?? stack?.children?.[0]?.id ?? null;
@@ -321,6 +332,8 @@ export class SetupPage extends Beside {
           .child(toggle(this.ui, t, "bots-about-main", main, "Main bot", (_e, cx) => setMain(host, main ? null : bot.id, cx), { color, off: host.doing.has("main") || !host.settings?.coding }))))))
       .child(this.section(t, "How it works", [], plate(this.ui, t)
         .child(this.line(t, "Asks", autonomy(host, this.ui, t, bot, "about")))
+        // What that means, and who looks at what it is about to do. A program of the person's own brings its own options.
+        .when(!bot.command, (el) => el.child(div().id("bots-setup-autonomy").px(12).pb(9).text_size(12).line_height("17px").text_color(t.muted).child([`${AUTONOMY[farOf(bot)][1]}.`, reviewNote(bot)].filter(Boolean).join(" "))))
         .child(this.line(t, "Folder", folder))
         .child(this.line(t, "Runs", h_flex().min_w(0).flex_1().gap(10).items_center().child(div().flex_none().text_size(13).text_color(t.foreground).child(bot.command ? "its own command" : bot.harness))
           .when(!bot.command, (el) => el.child(this.text(t, "model", bot.model || "default model", !bot.model)))))

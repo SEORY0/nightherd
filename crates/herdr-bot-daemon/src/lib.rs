@@ -4,6 +4,7 @@
 //! The desktop app stays a thin client. `nightherd-botd` is the persistent process
 //! that owns all of this, meant to run in a herdr-core (`hc`) terminal.
 
+pub mod audit;
 pub mod autostart;
 pub mod awake;
 pub mod changes;
@@ -13,6 +14,7 @@ pub mod cloud;
 pub mod context;
 pub mod core;
 pub mod daemon;
+pub mod drafts;
 pub mod events;
 pub mod files;
 pub mod guard;
@@ -28,6 +30,7 @@ pub mod prompt;
 pub mod random;
 pub mod registry;
 pub mod replies;
+pub mod review;
 pub mod rooms;
 pub mod routines;
 pub mod schedule;
@@ -40,6 +43,7 @@ pub mod tasks;
 pub mod time;
 pub mod timeline;
 pub mod tools;
+pub mod vault;
 pub mod work;
 
 pub use config::{BotConfig, BotManifest};

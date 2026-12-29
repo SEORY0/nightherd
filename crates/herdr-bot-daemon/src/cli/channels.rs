@@ -32,6 +32,7 @@ Channels (see Phase 6 in docs/bot-architecture.md for setting up Slack)
   channel approve <id>      send it, or send it again
   channel reject <id>
   channel disconnect <id>   forget it, with its links, messages and tokens
+                            (the tokens are kept in the vault: see vault list)
 ";
 
 pub(super) fn run(context: &mut Context, action: &str, args: Vec<String>) -> Result<()> {
@@ -99,7 +100,7 @@ pub(super) fn run(context: &mut Context, action: &str, args: Vec<String>) -> Res
     }
 }
 
-/// Puts the tokens into their file, and then says that they are there. They are in no request.
+/// Puts the tokens into the vault, and then says that they are there. They are in no request.
 fn connect(context: &mut Context, args: Vec<String>) -> Result<()> {
     let args = Args::parse(args, &[], &[])?;
     args.no_rest()?;
@@ -123,7 +124,8 @@ fn connect(context: &mut Context, args: Vec<String>) -> Result<()> {
     let asked = by_caller(Request::new("channel.connect").with("id", id.as_str()).with("messenger", messenger.as_str()));
     // A bot is refused before it can replace the tokens.
     context.ask(&by_caller(Request::new("person.may")))?;
-    secrets.save(&context.home, id).map_err(bad)?;
+    let vault = herdr_bot_daemon::vault::Vault::new(&context.home, herdr_bot_daemon::vault::Choice::Auto);
+    secrets.save(&vault, id).map_err(|e| failed("vault", e))?;
     context.show(&asked, |body| {
         let id = word(&body["connection"]["id"]);
         format!("{id}: the daemon connects it; see nightherd-botd channel list\nThen link a channel: nightherd-botd channel link <channel id> --bot <bot> --allow <your member id>")
@@ -131,7 +133,7 @@ fn connect(context: &mut Context, args: Vec<String>) -> Result<()> {
 }
 
 /// A line of standard input, not shown while it is typed where that can be done.
-fn typed(prompt: &str) -> std::io::Result<String> {
+pub(super) fn typed(prompt: &str) -> std::io::Result<String> {
     let mut line = String::new();
     let stdin = std::io::stdin();
     let shown = stdin.is_terminal();

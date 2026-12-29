@@ -15,6 +15,10 @@ fn bin(home: &Path) -> Command {
     command
         .env("HERDR_BOT_HOME", home)
         .env("HERDR_BOT_HC", home.join("no-hc-here"))
+        // Never the keychain of whoever runs the tests.
+        .env("NIGHTHERD_VAULT_BACKEND", "file")
+        // And never a model of theirs to look at what a bot asks for.
+        .env("NIGHTHERD_REVIEWER", "off")
         .current_dir(home);
     // The tests may themselves run in a terminal of herdr-core, or in a bot's session.
     for said in ["HC_TERMINAL_ID", "HERDR_BOT_SESSION", "HERDR_BOT_ENDPOINT"] {
@@ -987,4 +991,224 @@ fn a_bot_hands_in_the_answer_of_its_turn() {
     for line in ["reply <text>", "tool list", "tool <name> [--json '<arguments>' | <argument>=<value>...]"] {
         assert!(help.contains(line), "{line}");
     }
+}
+
+/// A command that reads `input` from standard input.
+fn fed(home: &Path, args: &[&str], input: &str) -> Output {
+    let mut child = bin(home).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn the_vault_the_record_and_drafts_from_the_command_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let help = text(home, &["--help"]);
+    for word in ["vault list", "vault set <name>", "vault delete <name>", "draft list", "draft send <id>", "draft done <id>", "draft discard <id>", "audit [--bot", "--keep-secret"] {
+        assert!(help.contains(word), "{word}");
+    }
+    text(home, &["bot", "create", "ada"]);
+    // Put together here, so that no scanner takes this file for a leak.
+    let token = format!("ghp_{}", "b2".repeat(18));
+
+    // A secret comes from standard input, and no command says it back.
+    assert_eq!(text(home, &["vault", "list"]), "no secrets\nkept in: file\n");
+    let stored = fed(home, &["vault", "set", "github.token"], &format!("{token}\n"));
+    assert!(stored.status.success(), "{stored:?}");
+    assert_eq!(String::from_utf8_lossy(&stored.stdout), "stored github.token in the vault (file)\n");
+    let listed = text(home, &["vault", "list"]);
+    assert_eq!(listed, "github.token\nkept in: file\n");
+    assert_eq!(json(home, &["vault", "list"])["names"], json!(["github.token"]));
+    // Not as a word on the command line, where other programs see it.
+    let worded = run(home, &["vault", "set", "other", &token]);
+    assert_eq!(worded.status.code(), Some(2), "{worded:?}");
+    let empty = fed(home, &["vault", "set", "other"], "\n");
+    assert_eq!(empty.status.code(), Some(1), "{empty:?}");
+    assert_eq!(run(home, &["vault", "set", "no good"]).status.code(), Some(1));
+    for args in [&["vault", "show", "github.token"][..], &["vault", "get", "github.token"], &["vault"]] {
+        assert_eq!(run(home, args).status.code(), Some(2), "{args:?}");
+    }
+    // The file it is in cannot be read as it is, and is the person's alone.
+    let kept = std::fs::read(home.join(".state/vault/secrets.enc")).unwrap();
+    assert!(!String::from_utf8_lossy(&kept).contains(&token));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for file in ["secrets.enc", "key"] {
+            let mode = std::fs::metadata(home.join(".state/vault").join(file)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{file}");
+        }
+    }
+
+    // A message with a secret in it is held back, unless it is meant.
+    let text_of = format!("deploy with {token}");
+    let held = json(home, &["send", "ada", &text_of]);
+    assert_eq!((&held["ok"], &held["code"]), (&json!(false), &json!("secret_found")));
+    assert!(!held.to_string().contains(&token), "{held}");
+    assert_eq!(json(home, &["queue", "list", "--bot", "ada"])["messages"], json!([]));
+    let sent = json(home, &["send", "ada", &text_of, "--keep-secret"]);
+    assert_eq!(sent["ok"], true, "{sent}");
+    let shown = text(home, &["timeline", "bot:ada"]);
+    assert!(shown.contains("[hidden: github_token]") && !shown.contains(&token), "{shown}");
+
+    // Drafts: a bot's tool makes one, the person settles it.
+    let made = tools(home, "ada", &[("draft", json!({"kind": "email", "target": "mina@example.com", "title": "Friday", "body": "See you at ten."}))]);
+    assert!(!made[0].1 && made[0].0.contains("d-"), "{made:?}");
+    let drafts = json(home, &["draft", "list"])["drafts"].clone();
+    let id = drafts[0]["id"].as_str().unwrap().to_owned();
+    assert_eq!((&drafts[0]["state"], &drafts[0]["kind"]), (&json!("pending"), &json!("email")));
+    let line = text(home, &["draft", "list"]);
+    assert!(line.contains(&id) && line.contains("\tada\t") && line.contains("pending") && line.contains("Friday"), "{line}");
+    let edited = fed(home, &["draft", "edit", &id, "--body", "-"], "See you at eleven.\n");
+    assert!(edited.status.success(), "{edited:?}");
+    assert!(text(home, &["draft", "show", &id]).ends_with("\nSee you at eleven.\n"));
+    let unsent = json(home, &["draft", "send", &id]);
+    assert_eq!((&unsent["ok"], &unsent["code"]), (&json!(false), &json!("no_backend")));
+    assert_eq!(json(home, &["draft", "done", &id])["draft"]["state"], "sent");
+    assert!(text(home, &["draft", "done", &id]).contains("(it was already)"));
+    assert_eq!(json(home, &["draft", "discard", &id])["code"], "conflict");
+    assert_eq!(text(home, &["draft", "list"]), "no drafts\n");
+    assert!(text(home, &["draft", "list", "--all"]).contains("sent"));
+    assert_eq!(run(home, &["draft"]).status.code(), Some(2));
+    assert_eq!(run(home, &["draft", "burn", &id]).status.code(), Some(2));
+
+    // The record has all of it, by name and never by value.
+    assert!(text(home, &["vault", "delete", "github.token"]).contains("deleted github.token"));
+    assert_eq!(json(home, &["vault", "delete", "github.token"])["code"], "not_found");
+    let record = text(home, &["audit"]);
+    for part in ["person\t\tsecret\tset\tgithub.token", "secret\tdeleted\tgithub.token", "person\t@ada\tdraft\tmarked_sent", "person\t@ada\tpermission\tcreated"] {
+        assert!(record.contains(part), "{part}: {record}");
+    }
+    assert!(!record.contains(&token) && !record.contains("eleven"), "{record}");
+    assert_eq!(json(home, &["audit", "--bot", "ada", "--limit", "1"])["records"].as_array().unwrap().len(), 1);
+    assert_eq!(run(home, &["audit", "--limit", "many"]).status.code(), Some(2));
+
+    // A bot is refused all of it, and that is on record too.
+    let as_bot = |args: &[&str]| {
+        let output = bin(home).env("HERDR_BOT_SESSION", "s-0123456789a-0123456789abcdef").arg("--json").args(args).output().unwrap();
+        serde_json::from_slice::<Value>(&output.stdout).unwrap_or_else(|e| panic!("{args:?}: {e}: {output:?}"))
+    };
+    for args in [&["vault", "list"][..], &["audit"], &["draft", "done", &id]] {
+        assert_eq!(as_bot(args)["ok"], false, "{args:?}");
+    }
+}
+
+#[test]
+fn a_window_hands_a_secret_to_the_vault_through_a_private_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    assert!(text(home, &["--help"]).contains("vault handoff"));
+    text(home, &["bot", "create", "ada"]);
+    // Put together here, so that no scanner takes this file for a leak.
+    let token = format!("ghp_{}", "c3".repeat(18));
+
+    // An empty file that is the person's alone, in the vault's own folder.
+    let handed = json(home, &["vault", "handoff"]);
+    let (id, path) = (handed["id"].as_str().unwrap().to_owned(), std::path::PathBuf::from(handed["path"].as_str().unwrap()));
+    assert!(path.starts_with(home.join(".state/vault/handoff")) && path.ends_with(&id), "{handed}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+    // The value goes into the file, and the command names only the secret and the handoff.
+    std::fs::write(&path, &token).unwrap();
+    let stored = json(home, &["vault", "set", "github.token", "--handoff", &id]);
+    assert_eq!((&stored["ok"], &stored["name"], &stored["backend"]), (&json!(true), &json!("github.token"), &json!("file")), "{stored}");
+    assert!(!stored.to_string().contains(&token) && !path.exists());
+    assert_eq!(json(home, &["vault", "list"])["names"], json!(["github.token"]));
+    // It is taken once.
+    assert_eq!(json(home, &["vault", "set", "github.token", "--handoff", &id])["code"], "not_found");
+    assert_eq!(json(home, &["vault", "set", "x", "--handoff", "../key"])["code"], "invalid");
+    // One with nothing in it stores nothing, and is gone.
+    let empty = json(home, &["vault", "handoff"]);
+    assert_eq!(json(home, &["vault", "set", "other", "--handoff", empty["id"].as_str().unwrap()])["code"], "invalid");
+    assert!(!std::path::Path::new(empty["path"].as_str().unwrap()).exists());
+    assert_eq!(json(home, &["vault", "list"])["names"], json!(["github.token"]));
+    // One that is not needed after all is removed with what was written.
+    let dropped = json(home, &["vault", "handoff"]);
+    std::fs::write(dropped["path"].as_str().unwrap(), "typed").unwrap();
+    assert_eq!(json(home, &["vault", "handoff", "--cancel", dropped["id"].as_str().unwrap()])["cancelled"], true);
+    assert!(!std::path::Path::new(dropped["path"].as_str().unwrap()).exists());
+    assert_eq!(json(home, &["vault", "handoff", "--cancel", dropped["id"].as_str().unwrap()])["cancelled"], false);
+
+    // A message that was held back: its secret goes into the vault, and the rest comes back to be sent.
+    let message = json(home, &["vault", "handoff"]);
+    std::fs::write(message["path"].as_str().unwrap(), format!("deploy with {token} today")).unwrap();
+    let lifted = json(home, &["vault", "set", "deploy.token", "--handoff", message["id"].as_str().unwrap(), "--from-message"]);
+    assert_eq!(lifted["rest"], "deploy with [in the vault: deploy.token] today", "{lifted}");
+    assert!(!lifted.to_string().contains(&token));
+    assert_eq!(json(home, &["send", "ada", lifted["rest"].as_str().unwrap()])["ok"], true);
+    let plain = json(home, &["vault", "handoff"]);
+    std::fs::write(plain["path"].as_str().unwrap(), "nothing to hide").unwrap();
+    assert_eq!(json(home, &["vault", "set", "none", "--handoff", plain["id"].as_str().unwrap(), "--from-message"])["code"], "no_secret");
+    assert_eq!(run(home, &["vault", "set", "none", "--from-message"]).status.code(), Some(2));
+    assert_eq!(json(home, &["vault", "list"])["names"], json!(["deploy.token", "github.token"]));
+
+    // The record has the names, and a bot gets no handoff.
+    let record = text(home, &["audit"]);
+    assert!(record.contains("secret\tset\tgithub.token") && record.contains("secret\tset\tdeploy.token") && !record.contains(&token), "{record}");
+    let as_bot = |args: &[&str]| {
+        let output = bin(home).env("HERDR_BOT_SESSION", "s-0123456789a-0123456789abcdef").arg("--json").args(args).output().unwrap();
+        serde_json::from_slice::<Value>(&output.stdout).unwrap_or_else(|e| panic!("{args:?}: {e}: {output:?}"))
+    };
+    let waiting = json(home, &["vault", "handoff"]);
+    std::fs::write(waiting["path"].as_str().unwrap(), "the person's").unwrap();
+    for args in [&["vault", "handoff"][..], &["vault", "set", "mine", "--handoff", waiting["id"].as_str().unwrap()], &["vault", "handoff", "--cancel", waiting["id"].as_str().unwrap()]] {
+        assert_eq!(as_bot(args)["ok"], false, "{args:?}");
+    }
+    assert_eq!(std::fs::read(waiting["path"].as_str().unwrap()).unwrap(), b"the person's");
+    let files = std::fs::read_dir(home.join(".state/vault/handoff")).unwrap().count();
+    assert_eq!(files, 1);
+}
+
+#[test]
+fn the_rules_of_the_safety_review_from_the_command_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let help = text(home, &["--help"]);
+    for word in ["review rules", "review add allow|ask|deny", "review remove <id>", "balanced"] {
+        assert!(help.contains(word), "{word}");
+    }
+    text(home, &["bot", "create", "ada"]);
+    let shown = json(home, &["bot", "show", "ada"]);
+    assert_eq!((&shown["bot"]["autonomy"], &shown["bot"]["reviewed_by"]), (&json!("balanced"), &json!("daemon")));
+    // In a terminal its program asks by itself, and says here that nothing else looks.
+    text(home, &["bot", "create", "tess", "--driver", "terminal"]);
+    assert_eq!(json(home, &["bot", "show", "tess"])["bot"]["reviewed_by"], "tools_only");
+    assert!(text(home, &["bot", "show", "tess"]).contains("tools_only"));
+
+    assert_eq!(text(home, &["review", "rules"]), "no rules: the safety review decides by itself\n");
+    let added = json(home, &["review", "add", "allow", "--tool", "Bash", "--command", "make *", "--note", "builds"]);
+    let id = added["rule"]["id"].as_str().unwrap().to_owned();
+    assert!(text(home, &["review", "add", "deny", "--path", "kept", "--bot", "ada"]).starts_with("added r-"));
+    let rules = json(home, &["review", "rules"]);
+    assert_eq!(rules["rules"].as_array().unwrap().len(), 2, "{rules}");
+    // A folder is where the command was run, and the file is the person's.
+    assert_eq!(rules["rules"][1]["path"], json!(home.join("kept")));
+    assert_eq!(rules["path"], json!(home.join(".shared").join("review-rules.json")));
+    let listed = text(home, &["review", "list"]);
+    assert!(listed.contains(&format!("{id}\tallow\tBash\tmake *\t(builds)")) && listed.contains("\tfor ada"), "{listed}");
+    assert!(text(home, &["review", "remove", &id]).starts_with(&format!("removed {id}\t")));
+    assert_eq!(json(home, &["review", "remove", &id])["code"], "not_found");
+    assert_eq!(json(home, &["review", "add", "allow"])["code"], "invalid");
+    assert_eq!(json(home, &["review", "add", "allow", "--bot", "nobody", "--tool", "Bash"])["code"], "not_found");
+    for args in [&["review"][..], &["review", "add"], &["review", "add", "perhaps", "--tool", "Bash"], &["review", "burn"], &["review", "remove"]] {
+        assert_eq!(run(home, args).status.code(), Some(2), "{args:?}");
+    }
+
+    // A bot is refused all of it.
+    let as_bot = |args: &[&str]| {
+        let output = bin(home).env("HERDR_BOT_SESSION", "s-0123456789a-0123456789abcdef").arg("--json").args(args).output().unwrap();
+        serde_json::from_slice::<Value>(&output.stdout).unwrap_or_else(|e| panic!("{args:?}: {e}: {output:?}"))
+    };
+    for args in [&["review", "rules"][..], &["review", "add", "allow", "--tool", "*"], &["review", "remove", "r-1"]] {
+        assert_eq!(as_bot(args)["ok"], false, "{args:?}");
+    }
+    assert_eq!(json(home, &["review", "rules"])["rules"].as_array().unwrap().len(), 1);
+    let record = text(home, &["audit"]);
+    assert!(record.contains("permission\tcreated\treview rule ") && record.contains("permission\tdeleted\treview rule "), "{record}");
 }

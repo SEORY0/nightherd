@@ -28,13 +28,15 @@ pub struct Settings {
 }
 
 /// Who does the coding work that bots hand over, and how far they go.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Coding {
     /// One of [`CODING_AGENTS`]; the bot's own program when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     /// What it may do without asking, in one of `projects`. Anywhere else it asks.
-    #[serde(default)]
+    /// `ask`, `edits` or `auto`: it works in a terminal, where its own program
+    /// decides, so there is no `balanced` for it.
+    #[serde(default = "asks")]
     pub autonomy: Autonomy,
     #[serde(default)]
     pub projects: Vec<PathBuf>,
@@ -46,10 +48,23 @@ pub struct Coding {
     pub cloud: bool,
 }
 
+fn asks() -> Autonomy {
+    Autonomy::Ask
+}
+
+impl Default for Coding {
+    fn default() -> Self {
+        Self { agent: None, autonomy: Autonomy::Ask, projects: Vec::new(), packs: Vec::new(), cloud: false }
+    }
+}
+
 impl Coding {
     /// `bots` is their home: what is in there says how far each of them may go.
     pub fn validate(&self, bots: &Path) -> io::Result<()> {
         let invalid = |error: String| Err(io::Error::new(io::ErrorKind::InvalidInput, error));
+        if self.autonomy == Autonomy::Balanced {
+            return invalid("a coding agent works in a terminal, where its own program decides: use ask, edits or auto".into());
+        }
         if let Some(agent) = self.agent.as_ref().filter(|agent| !CODING_AGENTS.contains(&agent.as_str())) {
             return invalid(format!("unknown coding agent {agent:?}: use {}", CODING_AGENTS.join(", ")));
         }
