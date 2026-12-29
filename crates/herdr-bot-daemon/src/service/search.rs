@@ -346,7 +346,13 @@ impl Service {
         let meaning = meant
             .as_ref()
             .map(|(model, vector)| (model.as_str(), vector.as_slice()));
+        let (_, kept) = self.search.counts();
         let hits = self.search.find(&wanted, &viewer, meaning, self.now());
+        // Vectors that no longer fit the model were dropped: made anew at
+        // the daemon's next look.
+        if self.search.counts().1 < kept {
+            self.background_soon();
+        }
         let more = hits.len().saturating_sub(limit);
         let results: Vec<Value> = hits
             .iter()

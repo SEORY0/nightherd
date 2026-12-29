@@ -2921,12 +2921,19 @@ weighed by how rare they are (BM25); character pairs and synonyms count for less
 
 1. **Filters first**: what the asker may see, and `scope`, `bot`, `conv`, `since`, `until`. Only what passes is ranked.
 2. **By words**: the list above, best first.
-3. **By meaning**, if an embedder is set up: the texts whose vector is closest to the query's (at least 0.3 alike, and
-   close to the best).
-4. Both lists are merged by **reciprocal rank fusion** (`1 / (60 + rank)` from each list).
+3. **By meaning**, if an embedder is set up: the texts whose vector is closest to the query's. Models differ in how
+   alike they find texts that have nothing in common (some say 0, the e5 models about 0.8), so the cutoff goes by
+   what is usual for this query: the median over all kept vectors, also those the asker may not see. A text counts
+   if it is at least 0.3 alike, a quarter of the way from the usual to 1 or more, and within a fifth of that room
+   below the best. With fewer than 20 vectors the usual is taken as 0, since they may all be about what is asked.
+   A query vector of another length than the kept ones (the model changed under its name) drops those, and they are
+   made anew.
+4. Both lists are merged by **reciprocal rank fusion** (`1 / (60 + rank)` from each list). What is found equally well
+   in a list shares a rank.
 5. **Exact matches first**: a result that has an id of the query, or a phrase given in `"quotes"`, word for word gets
    a bonus larger than any fused score. `exact` says so.
-6. **Newer first** among equals: a small bonus that halves in thirty days.
+6. **Newer first** among equals: a bonus of at most about one step between ranks, which halves in thirty days. It
+   does not outweigh a better match.
 
 `literal` finds only texts that have the query word for word (ignoring case and spacing), and asks no model.
 

@@ -489,6 +489,19 @@ impl Vectors {
         gone
     }
 
+    /// Drops every vector that is not `length` long, also from the file: a
+    /// model that changed under the same name made them, and they compare
+    /// with nothing it makes now. Returns how many went.
+    pub fn fit(&mut self, length: usize) -> usize {
+        let before = self.known.len();
+        self.known.retain(|_, (_, vector)| vector.len() == length);
+        let gone = before - self.known.len();
+        if gone > 0 {
+            self.rewrite();
+        }
+        gone
+    }
+
     /// Takes out the vectors of what is gone, whatever model they are of:
     /// for when no model is set up any more.
     pub fn scrub(dir: &std::path::Path, keep: impl Fn(&str, u64) -> bool) {
