@@ -32,6 +32,7 @@ pub fn run(role: &str) {
         fake.log(json!({ "env": {
             "session": named("HERDR_BOT_SESSION"), "terminal": named("HC_TERMINAL_ID"),
             "endpoint": named("HERDR_BOT_ENDPOINT"), "pid": std::process::id(),
+            "tool_search": named("ENABLE_TOOL_SEARCH"),
         } }));
     }
     if env::var("FAKE_BROKEN").is_ok() {

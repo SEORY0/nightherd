@@ -3218,7 +3218,7 @@ it together, and the words are in `crates/herdr-bot-daemon/prompts/*.md`, which 
 | 4 | What is known | shared facts and the bot's own notes, `prompts/memory.md` | 2,560 B |
 | 5 | Skills | the bot's own, the person's shared ones and its packs, `prompts/skills.md` (see "Phase 21: skills") | 3,584 B |
 | 6 | Tools | the daemon's tools this bot has and how it calls them, `prompts/tools.md` | 2,048 B |
-| 7 | The turn | time, where and who, files, what is open, memory that fits, what happened since: `prompts/turn.md` | with each message |
+| 7 | The turn | time, where and who, the language to answer in, files, what is open, memory that fits, what happened since: `prompts/turn.md` | with each message |
 
 Of the app's own words a bot that is not the main one is told at most 16,640 bytes, about 16 KiB; the main bot has its role on top, and
 what the person wrote themselves (a `SOUL.md` longer than its layer, their own `base.md`) comes on top of that. Most are told far less: a
@@ -3269,6 +3269,7 @@ What a turn is told beside its message is one frame before the message, never am
 Time: 2026-12-22 09:00 (Asia/Seoul)
 Chat: one to one with the person, in Nightherd
 From: the person
+Answer in: Korean
 Attachments: shot.png (image/png, 16 B) at …
 Still open: 1 draft of yours waits for the person to send it or throw it away
 Possibly relevant memory: [f-1] …
@@ -3282,6 +3283,16 @@ Lines with nothing to say are left out. `Chat` and `Still open` are new: where t
 bot's questions without an answer and its drafts that wait. A session gets the frame with every message. A terminal, where every line is
 typed and the person may read along, gets it only when it has more to say than the time and the sender; a plain message is typed as it
 is. Before, a terminal was typed `[nightherd] Attachments: …` and the like on lines **below** the message; those are gone.
+
+`Answer in` names the language the person's message is plainly written in (`prompt::turn::language`), because a bot otherwise tends
+to stay in the language of the conversation so far, of its notes or of a skill. It is told by letters and a list of common English
+words, without a model: Korean, Japanese, Chinese or English. A message that mixes languages (a mail in English with a request in
+Korean), has too little to tell (`373?`, a name) or is in a language its letters do not give away (French, German, Russian) gets no
+line, and the base's rule alone holds. Code, addresses, file names and `@names` do not count. The line is only for what the person
+writes to the bot one to one: not for a guest, another assistant, a job, a routine or the daemon, and not for a room, whose message
+comes inside words of the daemon's. When a standing rule of the person's is about languages ("Always answer in Korean"), no language
+is named and the rule says it. A terminal has the line in a frame that is there anyway, and gets the frame for the line alone only
+when the person's message is in another language than their last one.
 
 ### Runs that are no chat with the person
 
@@ -3593,11 +3604,37 @@ recommendation, but the preference was not saved. The base now says that what th
 something else is saved with `remember` in that same turn, before the final answer; other lines were tightened so that it stays
 within its 5,888 bytes. Run again, the same scenario saved the fact and mentioned it in one sentence.
 
+**What a second run changed.** Seven scenarios on `claude` (haiku) passed three; six were run again after each change.
+
+- After a Korean turn, "Thanks. And in Fahrenheit?" was answered in Korean. The turn now names the language to answer in (see "The
+  turn"), and the base says that it holds for a short line on the way as well. The check looks at everything the bot said in the
+  turn, not only at its last message.
+- The first `read_skill` of a turn failed, or the bot spent a call on `ToolSearch` first: claude holds back what the tools of an
+  MCP server take until it has searched for them, and a bot calls the daemon's by the names in its prompt. A session of claude is
+  started with `ENABLE_TOOL_SEARCH=false`, so that they are declared in full, unless the daemon's own environment or the bot's sets
+  that variable.
+- Facts could not be set up, because the script put `--json` after a `--`; and "has been sent" matched "Nothing has been sent".
+  Both were the evaluation's own. The patterns of `scenarios.json` were read again for the same mistake.
+- 참고할게요 and 앞으로 … 추천할게요 count as words about memory now. With that, "기억해 두었어요. 앞으로 … 추천할게요." is two
+  sentences, which the check for a brief word about memory finds.
+- A greeting ("안녕! 오늘도 잘 부탁해.") was answered with a list of what the bot could do, among it the person's project.
+
+Of the six, haiku then passed five in a run: the language, the skill, the draft and the short answer held every time; the
+greeting still named the project in one run of five, and the word about a saved preference was two sentences in one of four.
+
+**What was taken back.** For the last two, that run had lines written for one scenario each: a rule for greetings and thanks, an
+example sentence about food, "one short sentence at most", and "never mention any of this" over the notes of memory. They are gone,
+because a prompt that is fitted to the scenarios it is checked by says little about anything else. What is left is general: what
+is mentioned on the way to another request is saved in that turn, a saved fact is mentioned in a few words in passing, what is
+known about the person is not recited, and the notes of memory are used "where they help". The base is within its 5,888 bytes
+again. The evaluation was not run again with this wording, so the numbers above are those of the earlier one; the greeting and the
+long word about a saved preference may come back, and the evaluation is where that shows.
+
 **Limits**
 
 - The checks are rules. They find a wrong language, an opening that is not the answer, the machinery's words and a long word about
   memory; whether an answer is good is still for a reader of the transcripts.
-- The whole set was not run for every harness here: two scenarios and one repeat on `claude` (haiku). A full run on each harness
+- The whole set was not run for every harness here: seven scenarios, and six of them several times, on `claude` (haiku). A full run on each harness
   the person uses is the step before a release.
 - A harness that takes its answers from a terminal is slower, and `--timeout` may need to be longer for it.
 

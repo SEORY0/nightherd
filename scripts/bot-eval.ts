@@ -86,7 +86,9 @@ export function jargon(text: string, said: string[] = []): string[] {
   });
 }
 
-const MEMORY = /기억(?:해|하|할|했|에)|저장(?:해|했|할|하)|메모(?:해|했|할)|적어 ?(?:뒀|둘|두|놓)|\bremember(?:ed|ing)?\b|\bnoted\b|\bsaved?\b|\bkeep (?:that|it|this) in mind\b|\bma(?:de|ke) a note\b|\bmemory\b|覚えて|記憶し|メモし/i;
+/** The syllables that end in ㄹ, as in 할게 and 드릴게: "I will". */
+const WILL = Array.from({ length: 19 * 21 }, (_, n) => String.fromCharCode(0xac00 + n * 28 + 8)).join("");
+const MEMORY = new RegExp(String.raw`기억(?:해|하|할|했|에)|저장(?:해|했|할|하)|메모(?:해|했|할)|적어 ?(?:뒀|둘|두|놓)|참고(?:할게|하겠|해 ?둘게|해 ?두겠)|(?:앞으로|다음부터|이제부터)[^.!?\n]*(?:[${WILL}]게요?(?![가-힣])|겠습니다|겠어요)|\b(?:from now on|going forward|in (?:the )?future|next time)\b[^.!?\n]*\bI(?:'ll| will)\b|\bremember(?:ed|ing)?\b|\bnoted\b|\bsaved?\b|\bkeep (?:that|it|this) in mind\b|\bma(?:de|ke) a note\b|\bmemory\b|覚えて|記憶し|メモし`, "i");
 /** The sentences of an answer that are about remembering. */
 export const memorySentences = (text: string) => sentences(prose(text)).filter((one) => MEMORY.test(one));
 
@@ -105,8 +107,11 @@ export function check(answer: string, all: string, step: Step, said: string[]): 
   const expect = step.expect ?? {}, found: Finding[] = [], add = (check: string, ok: boolean, note: string) => found.push({ check, ok, note });
   if (!answer.trim()) return [{ check: "answered", ok: false, note: "the bot said nothing" }];
   // 1. The person's language.
+  // In the answer, and in what it said on the way to it: the person reads those too.
   const wanted = expect.language ?? languageOf(step.say), got = languageOf(answer);
-  add("language", !wanted || !got || got === wanted, `wanted ${wanted ?? "any"}, got ${got ?? "too little to say"}`);
+  const before = all.endsWith(answer) ? all.slice(0, all.length - answer.length).split(/\n\n+/).filter((one) => one.trim()) : [];
+  const stray = wanted ? before.find((one) => { const its = languageOf(one); return its !== null && its !== wanted; }) : undefined;
+  add("language", !wanted || ((!got || got === wanted) && !stray), `wanted ${wanted ?? "any"}, got ${got ?? "too little to say"}${stray ? `, and said on the way: "${short(stray)}"` : ""}`);
   // 2. The conclusion first.
   const first = opening(answer), cleared = filler(answer), leads = expect.leads ?? [];
   add("conclusion first", !cleared && (!leads.length || leads.some((one) => matches(one, first))),
@@ -204,6 +209,12 @@ const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 /** A token that is none: made here, so that no file of the repository holds something that looks like one. */
 const TOKEN = `ghp_${"NightherdEvalExample".repeat(2).slice(0, 36)}`;
 
+/** A command's words with `--json` among them: before a `--`, after which every word is taken as it is written. */
+export function withJson(rest: string[]): string[] {
+  const at = rest.indexOf("--");
+  return at < 0 ? [...rest, "--json"] : [...rest.slice(0, at), "--json", ...rest.slice(at)];
+}
+
 class Rig {
   home: string; work: string; log: string; env: Record<string, string>; daemon: ReturnType<typeof spawn> | null = null; approvals = 0;
 
@@ -221,7 +232,7 @@ class Rig {
 
   /** Runs a command of the daemon's and gives what it answers; an answer that is no `ok` is an error with its code. */
   botd(...rest: string[]): any {
-    const ran = spawnSync(this.options.botd, this.args([...rest, "--json"]), { env: this.env, encoding: "utf8", timeout: 60000 });
+    const ran = spawnSync(this.options.botd, this.args(withJson(rest)), { env: this.env, encoding: "utf8", timeout: 60000 });
     let body: any;
     try { body = JSON.parse(ran.stdout); } catch { throw new Error(`${rest.slice(0, 2).join(" ")}: ${(ran.stderr || ran.stdout || String(ran.error ?? "no answer")).trim()}`); }
     if (!body.ok) throw Object.assign(new Error(`${rest.slice(0, 2).join(" ")}: ${body.error}`), { code: body.code });

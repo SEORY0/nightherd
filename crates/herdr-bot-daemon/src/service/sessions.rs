@@ -42,6 +42,8 @@ use crate::core::BOT_LABEL;
 use crate::files::write_atomic;
 use crate::harness::acp::AcpAdapter;
 use crate::ipc::{ENDPOINT_VARIABLE, SessionEndpoint};
+use crate::memory::{self, Category, Scope};
+use crate::mentions::USER;
 use crate::harness::registry::Harness;
 use crate::harness::{
     self, Capabilities, Decision, HarnessAdapter, HarnessError, HarnessEvent, McpServer, Session,
@@ -1075,6 +1077,7 @@ impl Service {
             memory: relevant.as_deref(),
             skills: fitting.as_deref(),
             since: since.as_deref(),
+            language: self.answer_in(&config.id, message),
         };
         let body = format!("{}{}", turn::envelope(message, &turn), self.prompt(message, config));
         let context = self
@@ -1137,6 +1140,31 @@ impl Service {
             n => parts.push(format!("{n} drafts of yours wait for the person to send them or throw them away")),
         }
         (!parts.is_empty()).then(|| parts.join("; "))
+    }
+
+    /// The language to answer a message of the person's own in, when it is
+    /// plainly written in one. Only for what they write to the bot one to
+    /// one: not for what a guest, another bot or the daemon writes, and not
+    /// for a room, whose message comes inside words of the daemon's. And not
+    /// when a standing rule of the person's is about languages: then the
+    /// rule says it.
+    pub(super) fn answer_in(&self, bot: &str, message: &Message) -> Option<&'static str> {
+        let theirs = message.kind == Kind::Message && message.from == USER;
+        let language = theirs.then(|| turn::language(&message.text)).flatten()?;
+        let scopes = [Scope::Shared, Scope::Bot(bot.to_owned())];
+        let facts = memory::list(&self.home, &scopes).unwrap_or_default();
+        let ruled = facts.iter().any(|fact| fact.current() && fact.category == Category::Rule && turn::about_language(&fact.text));
+        (!ruled).then_some(language)
+    }
+
+    /// Whether the person wrote their last message to `bot` before this one
+    /// in another language than `language`. A terminal, which has the frame
+    /// of a turn only when it says more than a plain message, is told the
+    /// language then.
+    pub(super) fn language_changed(&self, bot: &str, message: &Message, language: &str) -> bool {
+        let said = self.store().recent(bot, &message.message_id).unwrap_or_default();
+        let before = said.iter().rev().find(|(who, _)| *who == "person");
+        before.and_then(|(_, text)| turn::language(text)).is_some_and(|before| before != language)
     }
 
     /// What a session or a terminal that begins without the conversation is

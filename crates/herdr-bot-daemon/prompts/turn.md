@@ -2,6 +2,7 @@
 Time: {{time}}
 Chat: {{chat}}
 From: {{from}}
+Answer in: {{language}}
 Attachments: {{attachments}}
 Still open: {{open}}
 Possibly relevant memory: {{memory}}

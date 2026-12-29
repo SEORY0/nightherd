@@ -313,6 +313,10 @@ fn a_message_reaches_the_session_and_its_answer_is_recorded() {
         "{env}"
     );
     assert_eq!(env["env"]["terminal"], Value::Null);
+    // The daemon's tools are declared to it in full, not left for it to search: a bot calls them by the names in its prompt.
+    // Unless whoever runs this says otherwise.
+    let wanted = std::env::var("ENABLE_TOOL_SEARCH").unwrap_or_else(|_| "false".into());
+    assert_eq!(env["env"]["tool_search"], wanted.as_str());
     let saved = fakes.saved("a");
     assert_eq!(saved["harness"], "claude");
     assert!(
@@ -1465,4 +1469,28 @@ fn every_harness_path_starts_with_the_same_base_behaviour() {
     assert_eq!(told[0].1.trim_end(), told[1].1.trim_end());
     assert_eq!(told[0].1.trim_end(), told[2].1.trim_end());
     assert!(told[3].1.contains(" tool <name> --json '<arguments>'"), "{}", told[3].1);
+}
+
+#[test]
+fn a_session_is_told_the_language_of_the_persons_message() {
+    let fakes = Fakes::new("claude");
+    fakes.ok("bot.create", json!({"id": "a"}));
+    fakes.turn("a", "물은 섭씨 몇 도에서 끓어?");
+    fakes.turn("a", "Thanks. And in Fahrenheit?");
+    // Its letters do not tell a language: none is named.
+    fakes.turn("a", "373?");
+    // A standing rule of the person's about language says it from then on.
+    fakes.ok("know.save", json!({"category": "rule", "text": "항상 한국어로 답해 줘"}));
+    fakes.turn("a", "What about at the top of a mountain?");
+    let told = fakes.told();
+    let frame = |text: &str| {
+        let whole = told.iter().find(|one| one.ends_with(text)).unwrap_or_else(|| panic!("{text}: {told:?}"));
+        let at = whole.rfind("[nightherd] Context for this turn\n").unwrap_or_else(|| panic!("{whole}"));
+        whole[at..].to_owned()
+    };
+    assert!(frame("물은 섭씨 몇 도에서 끓어?").contains("\nFrom: the person\nAnswer in: Korean\n[nightherd] End of context\n"));
+    assert!(frame("Thanks. And in Fahrenheit?").contains("\nFrom: the person\nAnswer in: English\n[nightherd] End of context\n"));
+    for none in ["373?", "What about at the top of a mountain?"] {
+        assert!(!frame(none).contains("Answer in:"), "{}", frame(none));
+    }
 }

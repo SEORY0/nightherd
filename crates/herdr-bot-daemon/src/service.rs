@@ -2063,8 +2063,11 @@ impl Service {
             memory: relevant.as_deref(),
             skills: fitting.as_deref(),
             since: since.as_deref(),
+            language: self.answer_in(bot, &message),
         };
-        let frame = if turn.has_more() { turn::envelope(&message, &turn) } else { String::new() };
+        // The language alone is worth the frame only when the person changed it.
+        let framed = turn.has_more() || turn.language.is_some_and(|language| self.language_changed(bot, &message, language));
+        let frame = if framed { turn::envelope(&message, &turn) } else { String::new() };
         if says_redirected {
             text = text + harness::REDIRECTED + if frame.is_empty() { " " } else { "\n\n" };
         }

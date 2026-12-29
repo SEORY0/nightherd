@@ -232,6 +232,37 @@ fn a_terminal_has_the_frame_of_a_turn_only_when_it_says_more() {
 }
 
 #[test]
+fn a_terminal_is_told_the_language_to_answer_in_when_the_person_changes_it() {
+    let rig = Rig::new();
+    let t = rig.bot("a", json!({}));
+    rig.ok("bot.create", json!({"id": "b"}));
+    // A plain message is typed as it is, in whatever language.
+    assert_eq!(rig.say("a", &t, "물은 섭씨 몇 도에서 끓어?"), "물은 섭씨 몇 도에서 끓어?");
+    // Another language than their last message: the frame names it.
+    let read = rig.say("a", &t, "Thanks. And in Fahrenheit?");
+    assert!(
+        read.ends_with("\nFrom: the person\nAnswer in: English\n[nightherd] End of context\n\nThanks. And in Fahrenheit?"),
+        "{read}"
+    );
+    // The same language again, and a message whose language its letters do not tell: no frame.
+    assert_eq!(rig.say("a", &t, "And what is that in Kelvin?"), "And what is that in Kelvin?");
+    assert_eq!(rig.say("a", &t, "373?"), "373?");
+    // What another assistant writes is not the person's, in whatever language.
+    rig.ok("dm", json!({"from": "b", "to": "a", "text": "Could you tell me what the person asked you about?"}));
+    let read = rig.deliver("a", &t);
+    assert!(read.contains("what the person asked you about") && !read.contains("Answer in:"), "{read}");
+    // With a frame that is there anyway, the language is one line of it.
+    let draft = json!({"bot": "a", "kind": "email", "target": "Mina", "title": "Friday", "body": "See you at ten.", "caller": t});
+    rig.ok("draft.create", draft);
+    let read = rig.say("a", &t, "그 초안은 버려 줘");
+    assert!(read.contains("\nFrom: the person\nAnswer in: Korean\nStill open: 1 draft"), "{read}");
+    // A standing rule of the person's about language says it, and the turn names none.
+    rig.ok("know.save", json!({"category": "rule", "text": "Always answer in Korean."}));
+    let read = rig.say("a", &t, "What about at the top of a mountain?");
+    assert!(read.ends_with("What about at the top of a mountain?") && !read.contains("Answer in:"), "{read}");
+}
+
+#[test]
 fn what_is_not_the_persons_goes_in_as_data() {
     let rig = Rig::new();
     let (a, b) = (rig.bot("a", json!({})), rig.bot("b", json!({})));
