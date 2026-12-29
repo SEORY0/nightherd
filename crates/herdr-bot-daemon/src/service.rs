@@ -5,11 +5,11 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,40 +18,48 @@ use crate::awake;
 use crate::changes::Subject;
 use crate::channels::Messenger;
 use crate::channels::store::Reader;
-use crate::config::{Autonomy, BotConfig, CODING_AGENTS, CONFIG_VERSION, RESERVED_LABELS};
+use crate::config::{Autonomy, BotConfig, CODING_AGENTS, CONFIG_VERSION, Driver, RESERVED_LABELS};
 use crate::context;
 use crate::core::{BOT_LABEL, CoreClient, CoreError, Launch, SEEN_LABEL, Status, TASK_LABEL, Terminal, is_bare_shell};
-use crate::ipc::{Endpoint, Request, Response};
+use crate::harness;
+use crate::ipc::{Endpoint, Peer, Request, Response};
 use crate::library;
 use crate::paths::BotHome;
 use crate::registry;
-use crate::replies::{self, Runs};
+use crate::replies;
 use crate::rooms::{NewRoomMessage, Room, RoomMessage, Target, delivery_key};
 use crate::routines::{RoutineState, RunState};
 use crate::settings::{KeepAwake, Settings, shares};
 use crate::shell::quoted;
 use crate::store::{
-    Event, Kind, Message, NewMessage, NewReply, State, Store, Trail, Turn, mark, new_message_id, preview,
-    validate_message_id, validate_text,
+    Event, Kind, MAX_SESSION_TEXT_BYTES, Message, NewMessage, NewReply, State,
+    Store, Trail, Turn, mark, new_message_id, preview, validate_message_id, validate_text,
 };
 use crate::tasks;
 use crate::time;
+use crate::work;
 
 mod assistant;
 mod channels;
 mod choices;
 mod cloud;
+mod identity;
 mod knowledge;
 mod overview;
 mod questions;
 mod routines;
+mod sessions;
+mod stops;
 mod subagents;
+mod terminals;
 
 use channels::{Lines, Turned};
 use questions::Asking;
+pub use terminals::TerminalTimes;
 use routines::{Known, Watching};
 
 pub use channels::MakeAdapter;
+pub use sessions::{INTERRUPTED, SESSION_CALLER, SESSION_VARIABLE};
 
 /// The sender of messages from the daemon itself. No bot can have this name:
 /// it is not a valid id.
@@ -59,9 +67,24 @@ pub const HERDR: &str = "[herdr]";
 /// The sender of messages that come from the person.
 pub const USER: &str = crate::mentions::USER;
 /// What `bot.create` and `bot.update` take.
-const SETTINGS: [&str; 15] = [
-    "id", "name", "harness", "command", "model", "autonomy", "working_directory", "labels", "memory_updates", "reflect_every",
-    "about", "color", "shape", "packs", "caller",
+const SETTINGS: [&str; 17] = [
+    "id",
+    "name",
+    "harness",
+    "driver",
+    "command",
+    "model",
+    "autonomy",
+    "working_directory",
+    "labels",
+    "memory_updates",
+    "reflect_every",
+    "about",
+    "color",
+    "shape",
+    "packs",
+    "reply_tools",
+    "caller",
 ];
 const DEFAULT_HISTORY: usize = 100;
 const PROBE_INTERVAL: Duration = Duration::from_secs(60);
@@ -118,7 +141,29 @@ pub struct ServiceOptions {
     pub awake: Option<Hold>,
     /// Whether work for a repository with this remote can go to the cloud.
     pub cloud_remote: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    /// Whether this process keeps sessions for the bots that run without a
+    /// terminal. A command that stands in for the daemon does not: they would
+    /// end with it.
+    pub sessions: bool,
+    /// The harnesses there are, and the files of the person's own that cannot be
+    /// used. Tests put stand-ins here.
+    pub harnesses: Harnesses,
+    /// What the processes of such sessions get on top of the daemon's environment.
+    pub session_env: BTreeMap<String, String>,
+    /// After how long without work a session is closed.
+    pub session_idle: Duration,
+    /// How long a delivery waits for the harness to say that it has the message.
+    /// It is delivered whenever that comes.
+    pub accept_wait: Duration,
+    /// How long things take with a program in a terminal.
+    pub terminal: TerminalTimes,
 }
+
+pub type Harnesses = Box<
+    dyn Fn(&BotHome) -> io::Result<(Vec<harness::registry::Harness>, Vec<registry::Problem>)>
+        + Send
+        + Sync,
+>;
 
 /// Told the same thing again and again.
 pub type Hold = Box<dyn Fn(bool) -> io::Result<()> + Send + Sync>;
@@ -138,6 +183,12 @@ impl Default for ServiceOptions {
             adapter: Box::new(Messenger::adapter),
             awake: None,
             cloud_remote: Box::new(crate::cloud::on_github),
+            sessions: true,
+            harnesses: Box::new(harness::registry::list),
+            session_env: BTreeMap::new(),
+            session_idle: Duration::from_secs(30 * 60),
+            accept_wait: Duration::from_secs(5),
+            terminal: TerminalTimes::default(),
         }
     }
 }
@@ -193,6 +244,9 @@ type Reply = Result<Value, ServiceError>;
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Delivered,
+    /// A session without a terminal was given the message, and has yet to say
+    /// that it has it.
+    Handed,
     /// Nothing queued.
     Empty,
     /// A delivery to this bot is still under way.
@@ -263,9 +317,17 @@ pub struct Service {
     awake_failed: AtomicBool,
     lines: Lines,
     turned: Turned,
+    /// The bots that run without a terminal.
+    sessions: sessions::Sessions,
+    /// What the daemon follows of the bots that run in a terminal.
+    terminal_state: terminals::Terminals,
     /// This program, for the commands that prompts tell bots to run. Asked for
     /// once: after an update Linux says the running file is deleted.
     program: String,
+    /// Itself, once a daemon serves it: what answers at the endpoints of its sessions.
+    me: OnceLock<Weak<Service>>,
+    /// When the record of work was last tidied.
+    work_looked_ms: AtomicU64,
 }
 
 impl Service {
@@ -310,7 +372,11 @@ impl Service {
             awake_failed: AtomicBool::new(false),
             lines: Lines::default(),
             turned: Turned::default(),
+            sessions: sessions::Sessions::default(),
+            terminal_state: terminals::Terminals::default(),
             program: program.unwrap_or_else(|_| "nightherd-botd".into()),
+            me: OnceLock::new(),
+            work_looked_ms: AtomicU64::new(0),
         };
         // Deliveries of room messages that a crash kept from being queued.
         {
@@ -319,6 +385,8 @@ impl Service {
                 service.route(&mut store, &room, &message, &bot)?;
             }
         }
+        service.sessions_recover();
+        service.stops_recover();
         Ok(service)
     }
 
@@ -334,22 +402,48 @@ impl Service {
         self.store.lock().unwrap()
     }
 
-    /// Everything the request asks for is done when this returns.
+    /// Says that a daemon serves this one. From then on each session it opens
+    /// has an endpoint of its own, where what arrives is the session's bot.
+    pub fn served(self: &Arc<Self>) {
+        // Endpoints of sessions that a daemon before this one could not remove.
+        let _ = std::fs::remove_dir_all(self.home.state_dir().join("ep"));
+        let _ = self.me.set(Arc::downgrade(self));
+    }
+
+    /// Everything the request asks for is done when this returns. For a caller
+    /// in this process: who asks is what the request says of itself.
     pub fn handle(&self, request: &Request) -> Response {
-        respond(self.dispatch(request))
+        self.handle_from(request, &Peer::Local)
+    }
+
+    /// The same for a request that came in from `peer`.
+    pub fn handle_from(&self, request: &Request, peer: &Peer) -> Response {
+        match self.bound(request, peer) {
+            Ok(request) => respond(self.dispatch(&request, peer)),
+            Err(e) => respond(Err(e)),
+        }
     }
 
     /// For the daemon, which outlives the request: the answer to a flush does
     /// not wait for slow deliveries.
     pub fn handle_served(self: &Arc<Self>, request: &Request) -> Response {
+        self.handle_served_from(request, &Peer::Local)
+    }
+
+    pub fn handle_served_from(self: &Arc<Self>, request: &Request, peer: &Peer) -> Response {
         match request.op.as_str() {
-            "queue.flush" => respond(self.queue_flush_served(Params(&request.params))),
-            _ => self.handle(request),
+            "queue.flush" if !matches!(peer, Peer::Session { .. }) => {
+                respond(self.queue_flush_served(Params(&request.params, peer)))
+            }
+            _ => self.handle_from(request, peer),
         }
     }
 
-    fn dispatch(&self, request: &Request) -> Reply {
-        let params = Params(&request.params);
+    fn dispatch(&self, request: &Request, peer: &Peer) -> Reply {
+        let params = Params(&request.params, peer);
+        // What the sessions said meanwhile is known before anything is answered.
+        self.pump();
+        self.acts_as_itself(&request.op, &params)?;
         match request.op.as_str() {
             "ping" => Ok(json!({ "pong": true })),
             "status" => self.status(),
@@ -364,7 +458,10 @@ impl Service {
             "bot.delete" => self.bot_delete(params),
             "bot.status" => self.bot_status(params),
             "bot.start" => self.bot_start(params),
+            "bot.stop" => self.bot_stop(params),
+            "bot.interrupt" => self.bot_interrupt(params),
             "bot.reply" => self.bot_reply(params),
+            "whoami" => self.whoami(params),
             "bot.prompt" => self.bot_prompt(params),
             "message.send" => self.message_send(params),
             "dm" => self.dm(params),
@@ -379,6 +476,7 @@ impl Service {
             "skill.write" => self.skill_write(params),
             "skill.propose" => self.skill_propose(params),
             "skill.delete" => self.skill_delete(params),
+            "harness.list" => self.harness_list(params),
             "library.list" => self.library_list(params),
             "library.show" => self.library_show(params),
             "change.list" => self.change_list(params),
@@ -407,7 +505,7 @@ impl Service {
             "routine.preview" => self.routine_preview(params),
             "routine.notices" => self.routine_notices(params),
             // Whether the caller is somebody who may change what is the person's.
-            "person.may" => params.only(&["caller"]).and_then(|()| self.person_only(&params)).map(|()| json!({})),
+            "person.may" => params.only(&[]).and_then(|()| self.person_only(&params)).map(|()| json!({})),
             "channel.connect" => self.channel_connect(params),
             "channel.disconnect" => self.channel_disconnect(params),
             "channel.link" => self.channel_link(params),
@@ -423,6 +521,8 @@ impl Service {
             "choice.list" => self.choice_list(params),
             "choice.answer" => self.choice_answer(params),
             "choice.skip" => self.choice_skip(params),
+            "approval.list" => self.approval_list(params),
+            "approval.decide" => self.approval_decide(params),
             "queue.list" => self.queue_list(params),
             "queue.flush" => self.queue_flush(params),
             "history.list" => self.history_list(params),
@@ -539,7 +639,7 @@ impl Service {
             }
             all.extend(store.tasks.all().filter(|t| t.state.open()).map(|t| (TASK_LABEL, t.id.clone())));
         }
-        all.iter().any(|(label, id)| matches!(self.core.find(label, id), Ok(Some(terminal)) if terminal.status == Status::Working))
+        self.sessions_at_work() || self.terminals_at_work() || all.iter().any(|(label, id)| matches!(self.core.find(label, id), Ok(Some(terminal)) if terminal.status == Status::Working))
     }
 
     // Bots
@@ -552,6 +652,11 @@ impl Service {
         bot["memory"] = json!(paths.memory);
         bot["skills"] = json!(paths.skills);
         bot["primary"] = json!(self.primary().as_ref() == Some(&config.id));
+        // Null until its next start decides it.
+        bot["driver"] = json!(config.driver);
+        bot["session"] = self.session_json(config);
+        // What is known of its terminal without asking core; `bot.status` asks.
+        bot["terminal"] = self.terminal_seen(config);
         Ok(bot)
     }
 
@@ -562,6 +667,12 @@ impl Service {
         let mut config = BotConfig::new(id.clone(), name.unwrap_or(id))?;
         config.packs = self.packs_of_the_maker(&params)?;
         apply_settings(&mut config, &params)?;
+        if config.driver.is_none() {
+            // A new bot has nothing to move away from: decided here, not at its first start.
+            config.driver = Some(config.default_driver(&self.harnesses()?));
+        }
+        self.may_drive(&params)?;
+        self.may_call(&params)?;
         self.may_loosen(&params, Autonomy::Ask)?;
         self.may_introduce(&params)?;
         self.may_reach(&config)?;
@@ -569,6 +680,21 @@ impl Service {
         store.finish_deletion(&config.id, self.now())?;
         let config = registry::create(&self.home, config, self.now())?;
         Ok(json!({ "bot": self.bot_json(&config)? }))
+    }
+
+    /// Each with what its adapter can do at best, if it has one.
+    fn harness_list(&self, params: Params) -> Reply {
+        params.only(&[])?;
+        let (known, problems) = (self.options.harnesses)(&self.home)?;
+        let harnesses: Vec<_> = known
+            .iter()
+            .map(|known| {
+                let mut harness = json!(known);
+                harness["capabilities"] = json!(known.adapter().map(|adapter| adapter.capabilities()));
+                harness
+            })
+            .collect();
+        Ok(json!({ "harnesses": harnesses, "problems": problems }))
     }
 
     fn bot_list(&self) -> Reply {
@@ -609,24 +735,75 @@ impl Service {
         // Before the store is held: core is asked whose terminal the caller's is.
         self.may_loosen(&params, registry::load(&self.home, &id)?.autonomy)?;
         self.may_introduce(&params)?;
+        self.may_drive(&params)?;
+        self.may_call(&params)?;
         if params.has("packs") {
             self.person_only(&params)?;
         }
-        let store = self.store();
-        let mut config = registry::load(&self.home, &id)?;
-        if let Some(name) = params.optional::<String>("name")? {
-            config.name = name;
+        let known = self.harnesses()?;
+        let (before, config) = {
+            let store = self.store();
+            let before = registry::load(&self.home, &id)?;
+            let mut config = before.clone();
+            if let Some(name) = params.optional::<String>("name")? {
+                config.name = name;
+            }
+            apply_settings(&mut config, &params)?;
+            // Another program may not speak the way the one before did.
+            let moved = (&before.harness, &before.command) != (&config.harness, &config.command);
+            if moved
+                && !params.has("driver")
+                && config.driver.is_some_and(Driver::structured)
+                && config.validate(&known).is_err()
+            {
+                config.driver = Some(config.default_driver(&known));
+            }
+            let link = store
+                .channels
+                .links()
+                .find(|(_, link)| link.reader.is(&store, &id));
+            if let Some((_, link)) = link.filter(|_| config.autonomy != Autonomy::Ask) {
+                let error = format!(
+                    "{id} reads the channel {}, where others write to it, so it has to ask you first",
+                    link.name
+                );
+                return Err(ServiceError::new("not_allowed", error));
+            }
+            self.may_reach(&config)?;
+            config.version = CONFIG_VERSION;
+            (before, registry::update(&self.home, config, self.now())?)
+        };
+        // A session of the program it was goes; the next message opens one of what it is now.
+        if (&before.harness, &before.command, before.driver)
+            != (&config.harness, &config.command, config.driver)
+        {
+            self.close_session(&id, true);
         }
-        apply_settings(&mut config, &params)?;
-        let link = store.channels.links().find(|(_, link)| link.reader.is(&store, &id));
-        if let Some((_, link)) = link.filter(|_| config.autonomy != Autonomy::Ask) {
-            let error = format!("{id} reads the channel {}, where others write to it, so it has to ask you first", link.name);
-            return Err(ServiceError::new("not_allowed", error));
+        // Nor is the conversation of the program it was there to go on with.
+        if (&before.harness, &before.command, before.driver, &before.working_directory)
+            != (&config.harness, &config.command, config.driver, &config.working_directory)
+        {
+            self.forget_conversation(&id);
         }
-        self.may_reach(&config)?;
-        config.version = CONFIG_VERSION;
-        let config = registry::update(&self.home, config, self.now())?;
         Ok(json!({ "bot": self.bot_json(&config)? }))
+    }
+
+    /// Only the person says how a bot's program is run: in a terminal they see all
+    /// it does, and without one what it asks comes to them another way.
+    fn may_drive(&self, params: &Params) -> Result<(), ServiceError> {
+        if params.has("driver") {
+            self.person_only(params)?;
+        }
+        Ok(())
+    }
+
+    /// Only the person lets a bot call tools from blocks in its answers: what
+    /// its terminal shows is then acted on.
+    fn may_call(&self, params: &Params) -> Result<(), ServiceError> {
+        if params.has("reply_tools") {
+            self.person_only(params)?;
+        }
+        Ok(())
     }
 
     /// A bot that another one makes begins with what the person gave that one.
@@ -720,6 +897,8 @@ impl Service {
             killed = self.kill_terminal(&id)?.or(killed);
         }
         self.end_subagents(&id);
+        // Before its records go: nothing it still says may reach a new bot with this id.
+        self.forget_session(&id);
         let mut store = self.store();
         // First: a new bot with this id is not the main one by that.
         if let Some(mut settings) = Settings::load(&self.home).ok().filter(|settings| settings.primary.as_ref() == Some(&id)) {
@@ -735,6 +914,7 @@ impl Service {
         registry::empty_trash(&self.home, &id)?;
         replies::forget(&self.home, &id);
         context::forget(&self.home, &id);
+        self.forget_terminal(&id);
         Ok(json!({ "deleted": id, "killed_terminal": killed }))
     }
 
@@ -753,25 +933,58 @@ impl Service {
     fn bot_status(&self, params: Params) -> Reply {
         params.only(&["id"])?;
         let id = params.text("id")?;
-        registry::load(&self.home, &id)?;
-        let terminal = self.find_terminal(&id)?;
-        Ok(json!({ "id": id, "terminal": terminal }))
+        let config = registry::load(&self.home, &id)?;
+        // One without a terminal has `session` instead, and needs no core for it.
+        let session = self.session_json(&config);
+        // What core says of its terminal, what the daemon follows of it, and
+        // what its program says of its work.
+        let terminal = match session.is_null() {
+            true => self.find_terminal(&id)?.map(|terminal| self.terminal_json(&config, &terminal)),
+            false => None,
+        };
+        Ok(json!({ "id": id, "driver": config.driver, "terminal": terminal, "session": session }))
     }
 
-    /// Finds the bot's terminal or starts one. `restart` ends a running one
-    /// first, e.g. for its new settings.
+    /// Finds the bot's terminal or starts one; for a bot without a terminal,
+    /// its session. `restart` ends a running one first, e.g. for its new
+    /// settings: a session then goes on with the same conversation.
     fn bot_start(&self, params: Params) -> Reply {
         params.only(&["id", "restart"])?;
         let id = params.text("id")?;
         let config = registry::load(&self.home, &id)?;
-        if params.flag("restart")? {
+        let restart = params.flag("restart")?;
+        let in_session = config.driver.is_some_and(Driver::structured);
+        if restart {
             let _launching = self.launching.lock().unwrap();
-            if let Some(terminal) = self.find_terminal(&id)? {
-                self.core.kill(&terminal.address)?;
+            // Also one left from before the bot ran without a terminal. Core need not be there for that.
+            let found = if in_session {
+                self.find_terminal(&id).ok().flatten()
+            } else {
+                self.find_terminal(&id)?
+            };
+            if let Some(terminal) = found {
+                let killed = self.core.kill(&terminal.address);
+                if !in_session {
+                    killed?;
+                }
             }
         }
+        let driver = self.launch_driver(&config)?;
+        if driver.structured() {
+            // The decision may be new.
+            let config = registry::load(&self.home, &id)?;
+            if restart {
+                self.close_session(&id, true);
+            }
+            let (_, started) = self.ensure_session(&config, driver)?;
+            return Ok(
+                json!({ "id": id, "driver": driver, "terminal": null, "session": self.session_json(&config), "started": started }),
+            );
+        }
         let (terminal, started) = self.ensure_terminal(&config)?;
-        Ok(json!({ "id": id, "terminal": terminal, "started": started }))
+        Ok(
+            json!({ "id": id, "driver": driver, "terminal": terminal, "session": null, "started": started }),
+        )
     }
 
     /// The bot's terminal, and whether it was started just now.
@@ -794,15 +1007,19 @@ impl Service {
             Some(dir) => dir.clone(),
             None => self.home.bot(&config.id).map_err(failed)?.dir,
         };
-        let mut argv = config.argv().map_err(failed)?;
-        let mut told = None;
+        let mut argv = self
+            .harnesses()
+            .and_then(|known| config.argv_among(&known))
+            .map_err(failed)?;
+        let (mut told, mut resumes) = (None, false);
         if config.command.is_none() {
             // Whoever the person chose for the coding work gets it without another question.
             let coding = Settings::load(&self.home).is_ok_and(|settings| settings.coding.agent.is_some());
-            let args = replies::launch_args(&self.home, &config.harness, &config.id, &self.program, Runs::Bot { coding });
-            argv.extend(args.map_err(failed)?);
-            let tools = replies::tool_args(&self.home, &config.harness, &config.id, &self.program);
-            argv.extend(tools.map_err(failed)?);
+            // Its hooks, the daemon's tools, and the conversation to go on with.
+            let known = self.terminal_known(config);
+            let (args, resuming) = self.terminal_args(config, &known, coding).map_err(failed)?;
+            argv.extend(args);
+            resumes = resuming;
             // Without it the bot still starts; its first message says it then.
             let text = self.context(&mut self.store(), config).map(|c| c.text).unwrap_or_default();
             let args = context::launch_args(&self.home, &config.harness, &config.id, &text).map_err(failed)?;
@@ -820,6 +1037,7 @@ impl Service {
             // Not remembered, it is only said once more.
             let _ = context::told(&self.home, &config.id, &address, &text);
         }
+        self.terminal_started(&config.id, &address, resumes);
         let status = Status::Unknown;
         Ok((Terminal { address, status }, true))
     }
@@ -828,7 +1046,8 @@ impl Service {
     /// after a reboot. It would never be ready for a message.
     fn lost_program(&self, config: &BotConfig, terminal: &Terminal) -> Result<bool, CoreError> {
         // One whose own program is a shell has lost nothing.
-        if terminal.status != Status::Unknown || config.argv().is_ok_and(|argv| is_bare_shell(&argv)) {
+        let argv = self.harnesses().and_then(|known| config.argv_among(&known));
+        if terminal.status != Status::Unknown || argv.is_ok_and(|argv| is_bare_shell(&argv)) {
             return Ok(false);
         }
         Ok(self.core.get(&terminal.address)?.is_some_and(|record| record.bare_shell))
@@ -860,6 +1079,10 @@ impl Service {
 
     fn message_send(&self, params: Params) -> Reply {
         params.only(&["bot", "text", "message_id", "client_id", "deliver"])?;
+        // A word to stop, to a bot with something to stop, is not for the bot to read.
+        if let Some(stopped) = self.stop_asked(&params)? {
+            return Ok(stopped);
+        }
         self.enqueue(&params, "bot", Kind::Message, USER.into(), None)
     }
 
@@ -888,24 +1111,51 @@ impl Service {
 
     /// What a bot answered, for its transcript. Nothing is typed anywhere.
     fn bot_reply(&self, params: Params) -> Reply {
-        params.only(&["bot", "text", "message_id", "failed", "answers", "mixed"])?;
+        params.only(&["bot", "text", "message_id", "failed", "answers", "mixed", "current", "session"])?;
         let bot = params.text("bot")?;
         let failed = params.flag("failed")?;
+        // The bot hands in the answer of its turn itself (`reply`). In a
+        // session it is what the turn ends with, in place of its last words.
+        let current = params.flag("current")?;
+        if current && self.session_reply(&bot, &params.text("text")?) {
+            return Ok(json!({ "bot": bot, "message_id": null, "duplicate": false, "accepted": "session" }));
+        }
         // A subagent's harness reports the same way, under the job's id.
         if self.store().tasks.find(&bot).is_some() {
             let new = self.take_report(&bot, params.text("text")?, failed)?;
             return Ok(json!({ "bot": bot, "message_id": null, "duplicate": !new }));
         }
-        let mut store = self.store();
         let config = registry::load(&self.home, &bot)?;
-        let id = params.optional("message_id")?;
+        // The harness's hook says which conversation this is, to go on with later.
+        self.conversation_named(&config, params.optional("session")?);
+        let id = params.optional::<String>("message_id")?;
+        // Reported once more: the tools it called are not run once more.
+        if let Some(id) = id.as_ref().filter(|id| self.store().replied(&bot, id)) {
+            return Ok(json!({ "bot": bot, "message_id": id, "duplicate": true }));
+        }
+        // Before the store is held: tools called from blocks in the answer run
+        // as requests of their own.
+        let text = match failed {
+            true => params.text("text")?,
+            false => self.reply_tools(&config, params.text("text")?),
+        };
+        // The turn that the daemon follows in its terminal ends with this.
+        self.terminal_replied(&bot);
+        if text.trim().is_empty() && config.reply_tools {
+            // Nothing but calls of tools: what they return is its next message.
+            return Ok(json!({ "bot": bot, "message_id": null, "duplicate": false, "accepted": "tools" }));
+        }
+        let mut store = self.store();
         let answers = params.optional::<String>("answers")?;
         if let Some(message_id) = answers.as_ref().filter(|id| !id.is_empty()) {
             validate_message_id(message_id)?;
         }
         let mixed = params.flag("mixed")?;
-        let turn = answers.map(|id| Turn { message_id: Some(id).filter(|id| !id.is_empty()), mixed });
-        let (id, new) = store.reply(&bot, NewReply { id, text: params.text("text")?, failed, turn, by_routine: false }, self.now())?;
+        let mut turn = answers.map(|id| Turn { message_id: Some(id).filter(|id| !id.is_empty()), mixed });
+        if current && turn.is_none() {
+            turn = store.turn_now(&bot);
+        }
+        let (id, new) = store.reply(&bot, NewReply { id, text, failed, turn, by_routine: false, screen: false }, self.now())?;
         self.bring_answers(&mut store);
         self.reflect(&mut store, &config)?;
         Ok(json!({ "bot": bot, "message_id": id, "duplicate": !new }))
@@ -913,14 +1163,17 @@ impl Service {
 
     /// The bot's harness was given something to do: one of the daemon's messages, or anything else.
     fn bot_prompt(&self, params: Params) -> Reply {
-        params.only(&["bot", "message_id"])?;
+        params.only(&["bot", "message_id", "session"])?;
         let bot = params.text("bot")?;
         let message_id = params.optional::<String>("message_id")?;
+        let session = params.optional::<String>("session")?;
         let mut store = self.store();
         // Of a subagent only the end matters.
         if store.tasks.find(&bot).is_none() {
-            registry::load(&self.home, &bot)?;
+            let config = registry::load(&self.home, &bot)?;
             store.prompted(&bot, message_id);
+            drop(store);
+            self.conversation_named(&config, session);
         }
         Ok(json!({ "bot": bot }))
     }
@@ -937,14 +1190,42 @@ impl Service {
             client_id: params.optional("client_id")?,
             trail,
         };
-        let (mut message, duplicate) = {
+        // What one bot hands to another belongs to the turn it is at.
+        let hands = matches!(kind, Kind::Dm | Kind::Question).then(|| new.from.clone());
+        let at = hands.as_ref().and_then(|from| self.active_turn(from));
+        let (mut message, duplicate, in_session) = {
             let mut store = self.store();
-            registry::load(&self.home, &bot)?;
-            store.enqueue(new, self.now())?
+            let in_session = registry::load(&self.home, &bot)?
+                .driver
+                .is_some_and(Driver::structured);
+            let parent = match &hands {
+                Some(from) => self.started_from(&mut store, from, at)?,
+                None => None,
+            };
+            // What is too long to type into a terminal goes there as a file.
+            let (message, duplicate) = store.enqueue_within(new, self.now(), MAX_SESSION_TEXT_BYTES)?;
+            if let (Some(parent), false) = (parent, duplicate) {
+                store.work.add(&work::turn(&bot, &message.message_id), work::Kind::Request, &bot, Some(parent), self.now())?;
+            }
+            (message, duplicate, in_session)
         };
         let mut delivery = None;
-        if deliver && message.state == State::Queued {
-            delivery = Some(self.flush_bot(&bot, false)?);
+        // What the person writes to a bot at work changes its direction now, not after its turn.
+        let steers = kind == Kind::Message
+            && match in_session {
+                true => self.session_status(&bot).is_some_and(|status| status != harness::SessionStatus::Idle),
+                false => self.terminal_works(&bot),
+            };
+        if (deliver || steers) && message.state == State::Queued {
+            // A bot in a terminal that turns out not to work takes it at the next look, as ever.
+            let only_steer = !deliver && !in_session;
+            delivery = match self.flush(&bot, false, only_steer) {
+                Ok(flushed) if only_steer && flushed.outcome != Outcome::Delivered => None,
+                Ok(flushed) => Some(flushed),
+                Err(e) if deliver => return Err(e),
+                // It is queued, and the next look tries again.
+                Err(_) => None,
+            };
             if let Some(now) = self.store().get(&bot, &message.message_id) {
                 message = now.clone();
             }
@@ -1119,8 +1400,10 @@ impl Service {
 
     /// Takes back what waits. A turn already under way goes on: `terminal` says
     /// where, for whoever wants to interrupt it there.
+    /// With `interrupt`, the turn that a message of the room began in the bot
+    /// is stopped too, if it is at one.
     fn room_member_stop(&self, params: Params) -> Reply {
-        params.only(&["room", "bot"])?;
+        params.only(&["room", "bot", "interrupt"])?;
         let (id, bot) = (params.text("room")?, params.text("bot")?);
         let cancelled = {
             let mut store = self.store();
@@ -1128,9 +1411,13 @@ impl Service {
             registry::load(&self.home, &bot)?;
             store.cancel_room(&bot, &id, "stopped", self.now())?
         };
+        let stopped = match params.flag("interrupt")? {
+            true => Some(self.interrupt_for_room(&bot, &id)?),
+            false => None,
+        };
         // The cancelling is done whether or not core answers.
         let terminal = self.find_terminal(&bot).ok().flatten();
-        Ok(json!({ "room": id, "bot": bot, "cancelled": cancelled, "terminal": terminal }))
+        Ok(json!({ "room": id, "bot": bot, "cancelled": cancelled, "terminal": terminal, "stopped": stopped }))
     }
 
     /// Records a message, then queues it for every member it reaches. Sent
@@ -1154,7 +1441,10 @@ impl Service {
         for key in [Some(&new.message_id), new.client_id.as_ref(), new.turn_id.as_ref()] {
             key.map_or(Ok(()), |key| validate_message_id(key))?;
         }
+        let at = Some(&new.from).filter(|from| *from != USER).and_then(|from| self.active_turn(from));
         let mut store = self.store();
+        // A bot whose turn was stopped has nothing more to say for it.
+        self.started_from(&mut store, &new.from, at)?;
         let (message, duplicate) = self.post(&mut store, &id, new)?;
         let messages = store.rooms.messages(&id)?.iter();
         let message = messages.rev().find(|m| m.message_id == message.message_id);
@@ -1196,6 +1486,7 @@ impl Service {
         } else {
             let home = self.home.root().to_string_lossy().into_owned();
             let hop = message.hop.saturating_add(1).to_string();
+            let sender = Some(message.from.clone()).filter(|from| from != USER);
             let reply = [
                 &self.program, "--home", &home, "room", "send", room, "--from", bot, "--hop", &hop,
                 "--turn-id", &message.turn_id, "--",
@@ -1210,8 +1501,15 @@ impl Service {
                 client_id: Some(delivery_key(&definition, message_id, bot)),
                 trail: None,
             };
+            // What a bot says in a room belongs to the turn it is at.
+            let parent = sender.as_ref().and_then(|from| self.started_from(store, from, self.active_turn(from)).ok().flatten());
             match store.enqueue(new, now) {
-                Ok((delivery, _)) => Ok(delivery.message_id),
+                Ok((delivery, duplicate)) => {
+                    if let (Some(parent), false) = (parent, duplicate) {
+                        store.work.add(&work::turn(bot, &delivery.message_id), work::Kind::Request, bot, Some(parent), now)?;
+                    }
+                    Ok(delivery.message_id)
+                }
                 // It would be refused every time.
                 Err(e) if e.kind() == io::ErrorKind::InvalidInput => Err(e.to_string()),
                 Err(e) => return Err(e),
@@ -1237,8 +1535,15 @@ impl Service {
     // Delivery
 
     /// Delivers the bot's next message if its terminal is idle or done. At most
-    /// one: the prompt starts a turn, and the rest wait for its end.
+    /// one: the prompt starts a turn, and the rest wait for its end. Only what
+    /// the person writes goes to a bot at work in a terminal: typed at once
+    /// where its harness takes that, and else after its work was stopped.
     pub fn flush_bot(&self, bot: &str, ignore_backoff: bool) -> Result<Flushed, ServiceError> {
+        self.flush(bot, ignore_backoff, false)
+    }
+
+    /// `only_steer`: nothing is typed into a terminal unless its bot works.
+    fn flush(&self, bot: &str, ignore_backoff: bool, only_steer: bool) -> Result<Flushed, ServiceError> {
         let mut flushed = Flushed::new(bot, Outcome::Empty);
         // Held to the end: `bot.delete` takes the same slot, so the bot and the
         // message stay the ones looked up here.
@@ -1246,15 +1551,20 @@ impl Service {
             flushed.outcome = Outcome::Busy;
             return Ok(flushed);
         };
-        let Some(message) = self.store().head(bot).cloned() else {
+        let Some(mut message) = self.store().head(bot).cloned() else {
             return Ok(flushed);
         };
         flushed.message_id = Some(message.message_id.clone());
-        if !ignore_backoff && message.next_attempt_ms.is_some_and(|at| at > self.now()) {
-            flushed.outcome = Outcome::Waiting;
-            return Ok(flushed);
-        }
         let config = registry::load(&self.home, bot)?;
+        if let Some(driver) = config.driver.filter(|driver| driver.structured()) {
+            return self.flush_session(&config, driver, ignore_backoff, flushed);
+        }
+        // A bot of an earlier build: now is when it is decided how it runs.
+        let driver = self.launch_driver(&config)?;
+        if driver.structured() {
+            let config = registry::load(&self.home, bot)?;
+            return self.flush_session(&config, driver, ignore_backoff, flushed);
+        }
 
         let terminal = match self.find_terminal(bot) {
             Ok(terminal) => terminal,
@@ -1264,19 +1574,106 @@ impl Service {
                 return Ok(flushed);
             }
         };
-        let Some(terminal) = terminal else {
+        // Work was stopped for a message of the person, and the terminal had to
+        // end for it: that message is the next one, and says so.
+        let owed = self.owed_redirect(bot).and_then(|id| {
+            let known = self.store().get(bot, &id).filter(|m| m.state == State::Queued).cloned();
+            if known.is_none() {
+                self.redirect_owed(bot, None);
+            }
+            known
+        });
+        if let Some(owed) = &owed {
+            message = owed.clone();
+            flushed.message_id = Some(message.message_id.clone());
+        }
+        let waits = |message: &Message| !ignore_backoff && message.next_attempt_ms.is_some_and(|at| at > self.now());
+        let Some(mut terminal) = terminal else {
+            if waits(&message) {
+                flushed.outcome = Outcome::Waiting;
+                return Ok(flushed);
+            }
+            if only_steer {
+                return Ok(flushed);
+            }
             return self.start_for(&config, &message, flushed);
         };
         flushed.terminal = Some(terminal.clone());
-        if !terminal.status.ready() {
-            // When core cannot say, the next look asks again.
-            if self.lost_program(&config, &terminal).unwrap_or(false) {
-                return self.start_for(&config, &message, flushed);
+        // When core cannot say, the next look asks again.
+        if !terminal.status.ready() && self.lost_program(&config, &terminal).unwrap_or(false) {
+            if waits(&message) {
+                flushed.outcome = Outcome::Waiting;
+                return Ok(flushed);
             }
+            if only_steer {
+                return Ok(flushed);
+            }
+            return self.start_for(&config, &message, flushed);
+        }
+        let known = self.terminal_known(&config);
+        // What its program reports, or what the daemon makes of one that reports nothing.
+        let view = self.look_at(&config, &known, &terminal);
+        // Whether it goes into work under way, and whether that work was stopped for it.
+        let (mut steered, mut redirected) = (false, false);
+        if !view.status.ready() {
+            // Only the person changes the direction of work under way.
+            let person = match view.status {
+                Status::Working => self.store().next_of_person(bot).cloned(),
+                _ => None,
+            };
+            let Some(person) = person.filter(|person| !waits(person)) else {
+                flushed.outcome = Outcome::NotReady;
+                return Ok(flushed);
+            };
+            message = person;
+            flushed.message_id = Some(message.message_id.clone());
+            if known.steer_while_working {
+                steered = true;
+                // Typed whatever it is at.
+                terminal.status = Status::Working;
+            } else if matches!(self.core.read(&terminal.address, 0), Err(CoreError::Failed(_))) {
+                // A core from before it could stop work and show that it stopped:
+                // nothing is ended for a message, which waits for the turn's end as it did.
+                flushed.outcome = Outcome::NotReady;
+                flushed.error = Some("this herdr-core cannot stop work under way; the message waits for the end of the turn".into());
+                return Ok(flushed);
+            } else {
+                let stopped = self.stop_terminal(&config);
+                let now = match stopped {
+                    Ok(harness::Stopped::Killed) => None,
+                    Ok(_) => self.find_terminal(bot).ok().flatten(),
+                    Err(e) => {
+                        flushed.outcome = Outcome::NotReady;
+                        flushed.error = Some(e.message);
+                        return Ok(flushed);
+                    }
+                };
+                let Some(now) = now else {
+                    // Its terminal had to end. The next look starts another one, which is told what was said,
+                    // and that this message stopped its work.
+                    self.redirect_owed(bot, Some(&message.message_id));
+                    flushed.outcome = Outcome::NotReady;
+                    return Ok(flushed);
+                };
+                terminal = now;
+                flushed.terminal = Some(terminal.clone());
+                redirected = true;
+            }
+        } else if only_steer {
             flushed.outcome = Outcome::NotReady;
+            return Ok(flushed);
+        } else if waits(&message) {
+            flushed.outcome = Outcome::Waiting;
             return Ok(flushed);
         }
 
+        // What it showed before, to tell later what it wrote after.
+        let before = match steered {
+            true => None,
+            false => self.before_input(&config, &known, &terminal),
+        };
+        // A new terminal knows nothing of what was said in the one before.
+        let recall = self.terminal_recall(bot, &message.message_id);
         let preface = {
             let now = self.now();
             let mut store = self.store();
@@ -1295,15 +1692,31 @@ impl Service {
             self.preface(&mut store, &config, &terminal)
         };
         let (preface, told) = preface.unzip();
-        let text = preface.unwrap_or_default() + &self.prompt(&message, &config) + &mark(&message);
+        let mut text = recall.map(|recall| recall + "\n\n").unwrap_or_default() + &preface.unwrap_or_default();
+        if redirected || owed.is_some_and(|owed| owed.message_id == message.message_id) {
+            text = text + harness::REDIRECTED + " ";
+        }
+        text += &self.prompt(&message, &config);
+        // What is too long to type is put into a file, and the file is named.
+        let typed = match self.typed_for(&config, &terminal, &message, text, &mark(&message)) {
+            Ok(typed) => typed,
+            Err(e) => {
+                let error = format!("cannot write the message to a file for the bot: {e}");
+                self.fail(&message, &error, 0)?;
+                flushed.outcome = Outcome::Failed;
+                flushed.error = Some(error);
+                return Ok(flushed);
+            }
+        };
         // The store is not locked meanwhile: hc waits for a person to finish typing.
-        match self.core.send(&terminal, &text) {
+        match self.core.send(&terminal, &typed) {
             Ok(()) => {
                 flushed.outcome = Outcome::Delivered;
                 if let Some(told) = told {
                     // Not remembered, it is only said once more.
                     let _ = context::told(&self.home, bot, &terminal.address, &told);
                 }
+                self.turn_began(bot, &terminal, &message, &typed, before, steered);
                 self.record(&message, Event::Delivered, |m| {
                     m.state = State::Delivered;
                     m.last_error = None;
@@ -1338,7 +1751,15 @@ impl Service {
             Kind::Question => self.question(message, config),
             Kind::Message => self.started(&message.text, config).unwrap_or_else(|| message.text.clone()),
             Kind::Choice => self.answer(message),
-            Kind::Room | Kind::Task | Kind::Routine | Kind::Channel | Kind::Reflection | Kind::Answer | Kind::Reply => message.text.clone(),
+            Kind::Room
+            | Kind::Task
+            | Kind::Routine
+            | Kind::Channel
+            | Kind::Reflection
+            | Kind::Answer
+            | Kind::Reply
+            | Kind::Tool
+            | Kind::Notice => message.text.clone(),
         }
     }
 
@@ -1354,6 +1775,8 @@ impl Service {
             let error = "the bot's program ended before it could take the message";
             Err(CoreError::Failed(error.into()))
         } else {
+            // One that was to go on with a conversation and ended at once starts anew.
+            self.terminal_gone(&config.id);
             self.ensure_terminal(config)
         };
         match started {
@@ -1427,10 +1850,13 @@ impl Service {
                 probed = Some(Instant::now());
             }
             self.tend_all();
+            self.sessions_tend();
+            self.terminals_tend();
             self.stay_awake();
             self.routines_all(stop);
             self.channels_all();
             self.answers_all();
+            self.work_tend();
             let waiting = self.store().pending_bots();
             for bot in waiting {
                 if self.flushing.taken(&bot) {
@@ -1448,9 +1874,12 @@ impl Service {
             let next = Instant::now() + self.options.flush_interval;
             while Instant::now() < next && !stop.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(50).min(self.options.flush_interval));
+                // Answers and questions of the sessions do not wait for the next look.
+                self.pump();
             }
         }
         self.hang_up_all();
+        self.close_sessions();
         if let Some(hold) = &self.options.awake {
             let _ = hold(false);
         }
@@ -1515,6 +1944,9 @@ fn apply_settings(config: &mut BotConfig, params: &Params) -> Result<(), Service
     if let Some(harness) = params.optional("harness")? {
         config.harness = harness;
     }
+    if params.has("driver") {
+        config.driver = params.optional("driver")?;
+    }
     if params.has("command") {
         config.command = params.optional("command")?;
     }
@@ -1532,6 +1964,9 @@ fn apply_settings(config: &mut BotConfig, params: &Params) -> Result<(), Service
     }
     if params.has("shape") {
         config.shape = params.optional("shape")?;
+    }
+    if params.has("reply_tools") {
+        config.reply_tools = params.optional("reply_tools")?.unwrap_or(false);
     }
     if params.has("packs") {
         let packs = params.optional::<Vec<String>>("packs")?.unwrap_or_default();
@@ -1619,13 +2054,25 @@ fn to_json(value: &impl Serialize) -> Reply {
     serde_json::to_value(value).map_err(|e| ServiceError::new("io", e.to_string()))
 }
 
-/// A request's parameters. Null means left out.
-struct Params<'a>(&'a Map<String, Value>);
+/// A request's parameters, and where the request came from. Null means left out.
+struct Params<'a>(&'a Map<String, Value>, &'a Peer);
+
+/// For what the daemon asks of itself.
+static OWN: Peer = Peer::Local;
+
+impl<'a> Params<'a> {
+    /// Parameters that nobody outside sent.
+    fn own(params: &'a Map<String, Value>) -> Self {
+        Self(params, &OWN)
+    }
+}
 
 impl Params<'_> {
-    /// A misspelled name fails instead of being ignored.
+    /// A misspelled name fails instead of being ignored. `caller` goes with
+    /// every request: it says who asks, not what for.
     fn only(&self, known: &[&str]) -> Result<(), ServiceError> {
-        match self.0.keys().find(|key| !known.contains(&key.as_str())) {
+        let unknown = |key: &&String| *key != "caller" && !known.contains(&key.as_str());
+        match self.0.keys().find(unknown) {
             Some(key) => Err(ServiceError::new(
                 "invalid",
                 format!("unknown parameter {key:?}; known: {}", known.join(", ")),

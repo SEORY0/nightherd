@@ -20,7 +20,8 @@ Channels (see Phase 6 in docs/bot-architecture.md for setting up Slack)
       --mention-only        only what mentions the app, and what follows in that thread
       --notices             how the bot's routines ended is posted there too
       --per-hour <n>        messages taken in an hour (default 30)
-  channel allow <name> <id,...>
+      --owner <id,...>      who of them is you: a plain stop from them stops the bot
+  channel allow <name> <id,...> [--owner <id,...>]
                             who may write there, in place of who could
   channel unlink <name>
   channel list              connections, links, who was turned away, what waits for you
@@ -42,7 +43,7 @@ pub(super) fn run(context: &mut Context, action: &str, args: Vec<String>) -> Res
             context.show(&by_caller(Request::new("channel.disconnect").with("id", id)), |body| format!("deleted {}", word(&body["deleted"])))
         }
         "link" => {
-            let values = ["bot", "room", "allow", "as", "on", "thread", "per-hour"];
+            let values = ["bot", "room", "allow", "as", "on", "thread", "per-hour", "owner"];
             let ([channel], args) = plain(context, args, ["channel"], &values, &["mention-only", "notices"])?;
             let on = match args.value("on") {
                 Some(on) => on.to_owned(),
@@ -53,13 +54,15 @@ pub(super) fn run(context: &mut Context, action: &str, args: Vec<String>) -> Res
             for (option, param) in [("bot", "bot"), ("room", "room"), ("as", "name"), ("thread", "thread")] {
                 request = request.with(param, args.value(option));
             }
+            request = request.with("owners", args.value("owner").map(ids));
             request = numbers(request, &args, &[("per-hour", "per_hour")])?;
             let request = request.with("mention_only", args.switch("mention-only")).with("notices", args.switch("notices"));
             context.show(&by_caller(request), link)
         }
         "allow" => {
-            let ([name, allow], _) = plain(context, args, ["name", "ids"], &[], &[])?;
-            context.show(&by_caller(Request::new("channel.allow").with("name", name).with("allow", ids(&allow))), link)
+            let ([name, allow], args) = plain(context, args, ["name", "ids"], &["owner"], &[])?;
+            let request = Request::new("channel.allow").with("name", name).with("allow", ids(&allow));
+            context.show(&by_caller(request.with("owners", args.value("owner").map(ids))), link)
         }
         "unlink" => {
             let ([name], _) = plain(context, args, ["name"], &[], &[])?;
@@ -183,6 +186,10 @@ fn link_line(link: &Value) -> String {
     let place = [&link["channel"], &link["thread"]].into_iter().filter(|part| part.is_string()).map(word).collect::<Vec<_>>().join("/");
     let allow = items(&link["allow"]).map(word).collect::<Vec<_>>().join(",");
     let mut line = format!("{}\t{place}\t{kind} {id}\tfrom {allow}", word(&link["name"]));
+    if link["owners"].as_array().is_some_and(|owners| !owners.is_empty()) {
+        let owners = items(&link["owners"]).map(word).collect::<Vec<_>>().join(",");
+        line.push_str(&format!("\towner {owners}"));
+    }
     for (key, says) in [("mention_only", "mentions only"), ("notices", "with notices")] {
         if link[key] == true {
             line.push_str(&format!("\t{says}"));

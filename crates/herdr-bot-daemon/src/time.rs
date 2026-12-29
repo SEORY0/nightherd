@@ -47,6 +47,16 @@ fn civil(days: i64) -> (i64, i64, i64) {
     (year, month, day)
 }
 
+/// `2026-12-22 09:00 (Asia/Seoul)`: the time where this machine is, for a bot to read.
+pub fn local(ms: u64) -> String {
+    let zone = jiff::tz::TimeZone::system();
+    let name = zone.iana_name().unwrap_or("local time").to_owned();
+    match jiff::Timestamp::from_millisecond(ms as i64) {
+        Ok(at) => format!("{} ({name})", zone.to_datetime(at).strftime("%Y-%m-%d %H:%M")),
+        Err(_) => rfc3339(ms),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

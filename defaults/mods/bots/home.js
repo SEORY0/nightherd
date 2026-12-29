@@ -7,6 +7,7 @@ import { WIDE, ago, avatar, card, desk, dropdown, entry, flip, folderName, label
 import { oneLine, outcome } from "./routines.js";
 import { subjectName } from "./memory.js";
 import { taskColor, TASK_WORDS } from "./subagents.js";
+import { structured } from "./transcript.js";
 
 const SHOWN = 12;
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -18,12 +19,20 @@ export function branchFor(text, salt = Math.random().toString(36).slice(2, 6)) {
   return `${name || "job"}-${salt}`;
 }
 
-/** What only the person can decide, bots and agents that wait in their terminal first. */
-export function needs({ waiting = [], bots = [], agents = [], status }) {
-  const asked = bots.filter((bot) => status(bot.id) === "blocked").map((bot) => ({ kind: "terminal", bot: bot.id, id: `terminal:${bot.id}`, title: "Asks something in its terminal", text: "" }));
+/**
+ * What only the person can decide, bots and agents that wait in their terminal first.
+ * A bot without a terminal asks through the daemon, which lists that under `waiting`.
+ * `approvals` are the bots in a terminal whose question can be answered from here: `keys` says so.
+ */
+export function needs({ waiting = [], bots = [], agents = [], approvals = [], status }) {
+  const asked = bots.filter((bot) => !structured(bot) && status(bot.id) === "blocked").map((bot) => {
+    const keyed = approvals.find((one) => one.bot === bot.id && one.keys === true);
+    return { kind: "terminal", bot: bot.id, id: `terminal:${bot.id}`, title: keyed?.reason || "Asks something in its terminal", text: "", keys: Boolean(keyed) };
+  });
   const others = agents.filter((agent) => agent.status === "blocked")
     .map((agent) => ({ kind: "agent", id: agent.address, title: agent.title, who: agent.program?.name ?? "An agent", where: agent.space_name, text: "" }));
-  return [...asked, ...others, ...waiting];
+  // Each thing once, also if the daemon lists what a terminal asks.
+  return [...asked, ...others, ...waiting.filter((one) => !asked.some((other) => other.id === one.id))];
 }
 
 /** What was done, in a line. */
@@ -176,6 +185,7 @@ export class HomePage {
       routine: [`${name} suggests a routine: ${one.title}`, `${one.when} · ${one.text}`],
       outgoing: [one.state === "waiting" ? `${name} wants to post in ${one.title}` : `A post of ${name} did not reach ${one.title}`, one.text],
       choice: [`${name} asks`, one.text],
+      approval: [`${name} wants to use ${one.title || "a tool"}`, one.text],
       task: [job?.coding ? `${worker(host, job)} needs you for ${name}` : `A subagent of ${name} needs you`, one.title],
       terminal: [`${name} needs you`, one.title],
       agent: [`${name} needs you`, [one.title, one.where].filter(Boolean).join(" · ")],
@@ -183,13 +193,16 @@ export class HomePage {
     const id = one.id, busy = host.doing.has(`need:${id}`);
     const tell = (args) => (_e, cx) => host.act(cx, `need:${id}`, async () => { await host.botd(args); await host.overview(); });
     const button = (key, label, onClick, primary = false) => host.button(t, `bots-need-${key}-${id}`, label, onClick, { primary, off: busy });
+    // A yes or a no that the daemon passes on: to the harness of a session, or as keys into a terminal.
+    const decides = [button("deny", "Deny", (_e, cx) => host.decide(id, false, cx)), button("allow", "Allow", (_e, cx) => host.decide(id, true, cx), true)];
     const answers = {
       change: () => [button("look", "Look", (_e, cx) => host.see(one.bot, "memory", cx)), button("yes", "Allow", tell(["change", "approve", one.bot, id]), true)],
       routine: () => [button("look", "Look", (_e, cx) => host.go({ kind: "page", id: "automations" }, cx)), button("yes", "Turn on", tell(["routine", "approve", id]), true)],
       outgoing: () => [button("look", "Look", (_e, cx) => host.go({ kind: "bot", id: one.bot }, cx))],
       choice: () => [button("answer", "Answer", (_e, cx) => host.go({ kind: "bot", id: one.bot, asked: id }, cx), true)],
       task: () => [button("open", "Open", () => host.openTerminal(one.terminal ?? host.taskTerminal(id)?.address), true)],
-      terminal: () => [button("open", "Open", () => host.openTerminal(host.terminal(one.bot)?.address), true)],
+      approval: () => decides,
+      terminal: () => [button("open", "Open", () => host.openTerminal(host.terminal(one.bot)?.address), !one.keys), ...(one.keys ? decides : [])],
       agent: () => [button("open", "Open", () => host.openTerminal(id), true)],
     }[one.kind]?.() ?? [];
     return entry(this.ui, t, `bots-need-${id}`, {

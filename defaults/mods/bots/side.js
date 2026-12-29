@@ -6,7 +6,7 @@ import { WORDS } from "./about.js";
 import { away, briefly, worker } from "./coding.js";
 import { avatar, herd, lit, round } from "./look.js";
 import { oneLine } from "./routines.js";
-import { unread } from "./transcript.js";
+import { structured, unread } from "./transcript.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
 /** Narrower than this the sidebar is a rail of pictures. */
@@ -112,7 +112,10 @@ export class SideList {
   /** What a bot is at, or else what was said last. */
   line(t, { kind, one }) {
     const { last } = one, word = kind === "bot" ? this.host.status(one.id) : "";
-    if (word === "blocked") return ["Needs you in its terminal", t.blocked];
+    const [allow] = kind === "bot" ? this.host.approvalsOf(one.id) : [];
+    if (allow && !allow.terminal) return [`Wants to use ${allow.title || "a tool"}`, t.blocked];
+    if (word === "blocked") return [structured(one) ? "Needs you" : "Needs you in its terminal", t.blocked];
+    if (word === "error") return [one.session?.error || "Could not start", t.blocked];
     const asked = kind === "bot" ? this.host.asks(one.id) : null;
     if (asked) return [asked.text, t.blocked];
     const jobs = kind === "bot" ? this.host.jobs(one.id) : [], [job] = jobs, here = jobs.find((one) => !away(one));

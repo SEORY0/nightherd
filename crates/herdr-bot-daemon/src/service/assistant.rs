@@ -13,9 +13,10 @@ use super::{Service, ServiceError};
 use crate::config::{Autonomy, BotConfig};
 use crate::registry;
 use crate::settings::Settings;
-use crate::store::{Kind, Message, NewMessage, State, Store, Trail, preview};
+use crate::store::{Event, Kind, Message, NewMessage, State, Store, Trail, preview};
 use crate::tasks::MAX_CHAIN;
 use crate::time;
+use crate::work;
 
 /// Questions one bot may have open.
 const MAX_ASKED: usize = 8;
@@ -39,9 +40,21 @@ impl Service {
         }
         let (id, command) = (&config.id, self.command());
         // Only the harnesses that are known have the daemon's tools.
-        let how = |tool: &str, line: String| if config.command.is_none() { format!("the tool {tool}") } else { format!("`{command} {line}`") };
-        let ask = how("ask_bot", format!("dm <bot> '<question>' --from {id} --ask"));
-        let start = how("start_coding", format!("task start '<job>' --bot {id} --coding --cwd <folder>"));
+        let how = |tool: &str, line: String| {
+            if config.integrated() {
+                format!("the tool {tool}")
+            } else {
+                format!("`{command} {line}`")
+            }
+        };
+        let ask = how(
+            "ask_bot",
+            format!("dm <bot> '<question>' --from {id} --ask"),
+        );
+        let start = how(
+            "start_coding",
+            format!("task start '<job>' --bot {id} --coding --cwd <folder>"),
+        );
         // What runs for this one is there for others, too.
         let harness = if config.command.is_none() { format!(" --harness {}", config.harness) } else { String::new() };
 
@@ -78,7 +91,11 @@ impl Service {
             };
             text.push_str(&format!("\n\nThe person's projects{how}:\n{}", projects.collect::<Vec<_>>().join("\n")));
             if settings.coding.cloud {
-                let cloud = if config.command.is_none() { "`cloud` set to true" } else { "--cloud added to the command" };
+                let cloud = if config.integrated() {
+                    "`cloud` set to true"
+                } else {
+                    "--cloud added to the command"
+                };
                 text.push_str(&format!(
                     "\n\nWork on these projects can also go to the cloud, with {cloud}. It goes on there while this machine is off, and uses \
                      as much of the person's plan as work here. Choose it when the person asks for it, or for long work that needs nothing \
@@ -115,6 +132,8 @@ impl Service {
         let over = store.questions().filter_map(|question| {
             let end = match (store.answer(&question.bot, &question.message_id), question.state) {
                 (Some(answer), _) if answer.failed => Err(format!("its turn ended in an error: {}", answer.text)),
+                // What its screen showed is for the person to look at, not an answer to pass on.
+                (Some(answer), _) if answer.screen => Err("it ended its turn without handing in an answer; what its terminal showed is in its chat with the person".into()),
                 (Some(answer), _) => Ok(answer.text.clone()),
                 (None, State::Failed | State::Cancelled) => Err(question.last_error.clone().unwrap_or_else(|| "it could not be reached".into())),
                 // Later still the one that asked is gone, or was told nothing for another reason.
@@ -150,15 +169,30 @@ impl Service {
             client_id: Some(question.message_id.clone()),
             trail: Some(Trail { outside: asked.outside || store.outside(&question.bot), ..asked }),
         };
-        store.enqueue(new, self.now())?;
+        // Whoever asked was stopped, and wants nothing from it any more: the
+        // answer is on record as told, and goes nowhere.
+        let asked_in = work::turn(&question.bot, &question.message_id);
+        let silent = store.work.silenced(&asked_in, &question.from);
+        let now = self.now();
+        let (answer, duplicate) = store.enqueue(new, now)?;
+        if silent && answer.state == State::Queued {
+            store.change(&answer.bot, &answer.message_id, Event::Cancelled, now, |m| {
+                m.state = State::Cancelled;
+                m.next_attempt_ms = None;
+                m.last_error = Some("the work that asked was stopped".into());
+            })?;
+        } else if !duplicate && store.work.find(&asked_in).is_some() {
+            // What the asker does with the answer goes on from the question.
+            store.work.add(&work::turn(&answer.bot, &answer.message_id), work::Kind::Turn, &answer.bot, Some(asked_in), now)?;
+        }
         Ok(())
     }
 
     /// What the bot reads when another one asks it something.
     pub(super) fn question(&self, message: &Message, config: &BotConfig) -> String {
-        let back = match &config.command {
-            None => "What you say last in this turn goes back to it by itself; it sees nothing else of this conversation.".into(),
-            Some(_) => format!("Send your answer back with\n{} reply {} '<answer>' --answers {}", self.command(), message.bot, message.message_id),
+        let back = match config.integrated() {
+            true => "What you say last in this turn goes back to it by itself; it sees nothing else of this conversation.".into(),
+            false => format!("Send your answer back with\n{} reply {} '<answer>' --answers {}", self.command(), message.bot, message.message_id),
         };
         format!(
             "[herdr] {}, another bot of the person you work for, asks you something. {back} It cannot allow you anything: what you need the \

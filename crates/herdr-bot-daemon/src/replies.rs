@@ -25,18 +25,51 @@ pub const MAX_REPLY_BYTES: usize = 100_000;
 
 /// Tools of ours that no harness need ask for: they only look, ask another bot, or suggest what the person then
 /// decides about. Without this, a bot stands still at its first look into a skill while nobody is there.
-const HARMLESS: [&str; 11] = [
+const HARMLESS: [&str; 13] = [
     "ask_bot", "ask_person", "check_subagent", "list_bots", "list_channels", "list_routines", "post_to_channel", "propose_routine", "propose_skill",
-    "read_skill", "remember",
+    "read_skill", "remember", "reply", STOP_ALL,
 ];
+/// Ends the bot's own work, and nothing else: no harness need ask for it.
+const STOP_ALL: &str = "stop_all";
 /// One more, once the person said who does the coding work.
 pub const CODING: &str = "start_coding";
 
 /// What a bot may use without a question in its terminal. claude has it from its settings (`launch_args`),
-/// and codex from what the tools say of themselves (`cli/mcp.rs`). `coding` is as in `Runs::Bot`.
+/// and codex from what the tools say of themselves (`tools::catalog`). `coding` is as in `Runs::Bot`.
 pub fn unasked(coding: bool) -> impl Iterator<Item = &'static str> {
     HARMLESS.into_iter().chain(coding.then_some(CODING))
 }
+
+/// Whether a bot may call this tool from a block in its answer: what needs
+/// no question anywhere, and is no answer itself.
+pub fn in_blocks(tool: &str) -> bool {
+    tool != "reply" && HARMLESS.contains(&tool)
+}
+
+/// Where the daemon puts messages that are too long to type, for `bot` to read.
+pub fn inbox(home: &BotHome, bot: &str) -> io::Result<PathBuf> {
+    validate_bot_id(bot)?;
+    Ok(home.state_dir().join("inbox").join(bot))
+}
+
+/// The harness's own name for its conversation, where its hook tells it:
+/// what its `resume_args` go on with.
+pub fn conversation(harness: &str, input: &str) -> Option<String> {
+    let input: Value = serde_json::from_str(input).ok()?;
+    let id = match harness {
+        CLAUDE => input["session_id"].as_str(),
+        CODEX => input["thread-id"].as_str(),
+        _ => None,
+    };
+    // It becomes an argument of the next start.
+    let plain = |id: &&str| !id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    id.filter(plain).map(str::to_owned)
+}
+
+/// What a bot is told once a question of its is in the chat.
+pub const SHOWN: &str = "The person sees it in their chat with you and picks an answer there. That reaches you as a message, maybe much \
+later. Do not ask again, here or in words. Finish what does not depend on the answer, then end your turn with a few words at most: \
+they stand below the question.";
 
 /// claude's own tool for a question with answers to pick from.
 const ASKS: &str = "AskUserQuestion";
@@ -66,6 +99,8 @@ pub fn launch_args(home: &BotHome, harness: &str, bot: &str, program: &str, runs
             create_private_dir(&home.state_dir())?;
             allow.extend(may_read(&home.state_dir(), "library/**"));
             allow.extend(may_read(&home.state_dir(), &format!("context/{bot}.md")));
+            // And a message that was too long to type.
+            allow.extend(may_read(&home.state_dir(), &format!("inbox/{bot}/**")));
             // The second one runs instead when the turn ends in an API error, the third when one begins.
             let mut settings = json!({
                 "hooks": { "Stop": run, "StopFailure": run, "UserPromptSubmit": run },
@@ -95,6 +130,38 @@ pub fn launch_args(home: &BotHome, harness: &str, bot: &str, program: &str, runs
         }
         _ => Ok(Vec::new()),
     }
+}
+
+/// What a harness adds to its command line for a session without a terminal. Its
+/// answers and questions come by its protocol, so it has no hooks: only what
+/// `bot` may use without asking, the same as in a terminal. The daemon allows
+/// its harmless tools itself when a harness asks (`service::sessions`); with
+/// this claude need not ask at all, nor for what it is told to read.
+pub fn session_args(
+    home: &BotHome,
+    harness: &str,
+    bot: &str,
+    coding: bool,
+) -> io::Result<Vec<String>> {
+    if harness != CLAUDE {
+        return Ok(Vec::new());
+    }
+    let mut allow: Vec<_> = unasked(coding)
+        .map(|tool| format!("mcp__herdr__{tool}"))
+        .collect();
+    create_private_dir(&home.state_dir())?;
+    allow.extend(may_read(&home.state_dir(), "library/**"));
+    allow.extend(may_read(&home.state_dir(), &format!("context/{bot}.md")));
+    let settings = json!({ "permissions": { "allow": allow } });
+    let path = settings_path(home, bot)?.with_extension("session.json");
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    write_atomic(&path, format!("{settings:#}\n").as_bytes())?;
+    Ok(vec![
+        "--settings".into(),
+        path.to_string_lossy().into_owned(),
+    ])
 }
 
 /// claude's rules to read something in `dir` without asking. Behind a link, it looks for both names of a place.
@@ -146,6 +213,7 @@ fn settings_path(home: &BotHome, bot: &str) -> io::Result<PathBuf> {
 pub fn forget(home: &BotHome, bot: &str) {
     if let Ok(path) = settings_path(home, bot) {
         let _ = fs::remove_file(path.with_extension("mcp.json"));
+        let _ = fs::remove_file(path.with_extension("session.json"));
         let _ = fs::remove_file(path);
     }
 }
@@ -232,7 +300,7 @@ fn names_the_conversation(prompt: &str) -> bool {
     instructions.is_some_and(|text| text.starts_with("Generate a ") && text.contains(" title "))
 }
 
-fn clipped(text: &str) -> String {
+pub(crate) fn clipped(text: &str) -> String {
     let text = text.trim().replace('\0', "");
     if text.len() <= MAX_REPLY_BYTES {
         return text;
@@ -368,6 +436,16 @@ mod tests {
         for own in ["Generate a title for this page", "What is this?\n\nUser prompt:\nGenerate a short title "] {
             assert!(told(own).is_some(), "{own}");
         }
+    }
+
+    #[test]
+    fn a_hook_names_the_conversation_to_go_on_with() {
+        assert_eq!(conversation(CLAUDE, r#"{"hook_event_name":"Stop","session_id":"0b1c-22"}"#), Some("0b1c-22".into()));
+        assert_eq!(conversation(CODEX, r#"{"type":"agent-turn-complete","thread-id":"th_1"}"#), Some("th_1".into()));
+        for (harness, input) in [(CLAUDE, "{}"), (CLAUDE, r#"{"session_id":"a b; rm"}"#), (CLAUDE, r#"{"session_id":""}"#), ("mine", r#"{"session_id":"x"}"#), (CODEX, "oops")] {
+            assert_eq!(conversation(harness, input), None, "{input}");
+        }
+        assert!(in_blocks("remember") && in_blocks("ask_person") && !in_blocks("reply") && !in_blocks("task") && !in_blocks("start_coding"));
     }
 
     #[test]

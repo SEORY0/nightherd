@@ -17,11 +17,13 @@ use std::time::Duration;
 use super::channels::for_the_person;
 use super::choices::CHOICE;
 use super::questions::QUESTION;
+use super::sessions::APPROVAL;
 use super::subagents::{GONE_MS, IDLE_MS, SILENT_MS};
 use super::{Flushing, Params, Reply, Service, ServiceError, to_json};
-use crate::config::{BotConfig, is_known_harness};
+use crate::config::{BotConfig, Driver, is_known_harness};
 use crate::core::{BOT_LABEL, CoreEvent, DAEMON_LABEL, Seen, Status, TASK_LABEL, Terminal};
 use crate::guard;
+use crate::harness::SessionStatus;
 use crate::process;
 use crate::registry;
 use crate::routines::{Cause, NOTHING_NEW, Routine, RoutineState, Run, RunState, says_nothing};
@@ -382,6 +384,7 @@ impl Service {
             notices.push((out.id.clone(), notice));
         }
         notices.extend(self.asked(store));
+        notices.extend(self.approval_notices());
         notices.extend(self.questions(store));
         Ok(notices)
     }
@@ -389,6 +392,8 @@ impl Service {
     fn told(&self, store: &mut Store, id: &str) -> Result<(), ServiceError> {
         if let Some(key) = id.strip_prefix(QUESTION) {
             self.question_told(key);
+        } else if let Some(id) = id.strip_prefix(APPROVAL) {
+            self.approval_told(id);
         } else if let Some(id) = id.strip_prefix(CHOICE) {
             store.told_open(id);
         } else if store.routines.find(id).is_some() {
@@ -569,6 +574,7 @@ impl Service {
                 || routines.all_runs().any(|run| run.tell)
                 || store.channels.outgoing().any(|o| for_the_person(o) && !o.told)
                 || !self.questions(&store).is_empty()
+                || !self.approval_notices().is_empty()
         };
         if untold && !self.tending.taken(NOTIFYING) {
             let service = Arc::clone(self);
@@ -676,6 +682,15 @@ impl Service {
             };
             (Some(store.enqueue(new, now)?.0.message_id), None)
         };
+        // The run, and what it began: a stop of the bot ends both.
+        let of_run = crate::work::run(&run.id);
+        store.work.add(&of_run, crate::work::Kind::Run, &routine.bot, None, now)?;
+        if let Some(message) = &message_id {
+            store.work.add(&crate::work::turn(&routine.bot, message), crate::work::Kind::Turn, &routine.bot, Some(of_run.clone()), now)?;
+        }
+        if let Some(task) = &task {
+            store.work.add(&crate::work::task(task), crate::work::Kind::Task, &routine.bot, Some(of_run), now)?;
+        }
         // First: cut off in between, it counts twice and not never.
         if !run.counted {
             store.routines.count(&routine.id, now)?;
@@ -745,13 +760,31 @@ impl Service {
             State::Delivered => {}
         }
         if let Some(answer) = answer {
-            return if answer.failed { self.run_failed(routine, run, &clip(&answer.text, 300)) } else { self.run_done(routine, run, Some(answer.text), !answer.sure) };
+            // What was taken from its screen is not sure to be its answer.
+            return if answer.failed { self.run_failed(routine, run, &clip(&answer.text, 300)) } else { self.run_done(routine, run, Some(answer.text), !answer.sure || answer.screen) };
         }
         if run.state == RunState::Queued {
             self.change_open(run, |run| run.state = RunState::Running)?;
         }
         // Its harness reports the answer. If it does not, the turn is over once the bot is idle for a while.
         let config = registry::load(&self.home, &run.bot)?;
+        if config.driver.is_some_and(Driver::structured) {
+            // Without a terminal its session says what it is at.
+            return match self.session_status(&run.bot) {
+                Some(SessionStatus::Working | SessionStatus::Waiting) => {
+                    self.since.lock().unwrap().remove(&run.id);
+                    Ok(())
+                }
+                // A turn without words leaves no answer.
+                Some(_) if self.lasted(&run.id, "idle", SILENT_MS) => {
+                    self.run_done(routine, run, None, false)
+                }
+                None if self.lasted(&run.id, "gone", GONE_MS) => {
+                    self.run_failed(routine, run, "the bot's program ended")
+                }
+                _ => Ok(()),
+            };
+        }
         // A program started since knows nothing of it, and after a reboot core has only the terminal left.
         let same = |t: &Terminal| message.terminal.as_ref().is_none_or(|had| *had == t.address);
         let terminal = match self.core.find(BOT_LABEL, &run.bot)?.filter(same) {
@@ -945,7 +978,7 @@ fn clip(text: &str, max: usize) -> String {
 }
 
 /// What an attempt starts goes by this key, so that it is started once.
-fn run_key(run: &Run) -> String {
+pub(super) fn run_key(run: &Run) -> String {
     format!("routine:{}:{}", run.id, run.attempt)
 }
 

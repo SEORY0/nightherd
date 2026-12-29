@@ -14,6 +14,21 @@ use herdr_bot_daemon::service::RetryPolicy;
 use herdr_bot_daemon::{BotHome, Request, Service, ServiceOptions, ipc, registry};
 use serde_json::{Value, json};
 
+/// The harnesses as they are, but none verified to run without a terminal:
+/// the bots of these tests stay in terminals unless they are told otherwise.
+fn in_terminals() -> herdr_bot_daemon::service::Harnesses {
+    use herdr_bot_daemon::harness::registry::{self, Verification};
+    Box::new(|home| {
+        let (mut harnesses, problems) = registry::list(home)?;
+        for harness in &mut harnesses {
+            if harness.verified == Verification::Live {
+                harness.verified = Verification::ProtocolOnly;
+            }
+        }
+        Ok((harnesses, problems))
+    })
+}
+
 struct Rig {
     tmp: tempfile::TempDir,
     core: Arc<MemoryCore>,
@@ -52,6 +67,7 @@ impl Rig {
             clock: Box::new(move || clock.load(Ordering::Relaxed)),
             lock_wait: Duration::from_secs(5),
             delivery_wait: Duration::from_secs(10),
+            harnesses: in_terminals(),
             ..Default::default()
         }
     }
@@ -191,7 +207,10 @@ fn starting_a_bot_maps_it_to_one_labelled_terminal() {
 #[test]
 fn nothing_is_typed_unless_the_bot_is_idle_or_done() {
     let rig = Rig::with_bot(Status::Unknown);
-    let id = rig.send("hello");
+    // What another bot writes: only the person's own words go into work under way.
+    rig.ok("bot.create", json!({"id": "b"}));
+    let sent = rig.ok("dm", json!({"from": "b", "to": "a", "text": "hello"}));
+    let id = sent["message"]["message_id"].as_str().unwrap().to_owned();
     for busy in [Status::Working, Status::Blocked, Status::Error, Status::Unknown] {
         rig.core.set_status("t1", busy);
         assert_eq!(rig.tick(), "not_ready", "{busy:?}");
@@ -206,22 +225,32 @@ fn nothing_is_typed_unless_the_bot_is_idle_or_done() {
 
     rig.core.set_status("t1", Status::Idle);
     assert_eq!(rig.tick(), "delivered");
-    assert_eq!(rig.core.received("t1"), ["hello"]);
+    assert_eq!(rig.core.received("t1"), ["[dm from b] hello"]);
     assert_eq!(rig.message(&id)["state"], "delivered");
     assert_eq!(rig.events("a"), ["queued", "delivering", "delivered"]);
     assert_eq!(rig.tick(), "empty");
+
+    // The person's words wait too while it is stuck, or not there yet: there is no work to go into.
+    rig.core.set_status("t1", Status::Blocked);
+    rig.send("and you?");
+    for busy in [Status::Blocked, Status::Error, Status::Unknown] {
+        rig.core.set_status("t1", busy);
+        assert_eq!(rig.tick(), "not_ready", "{busy:?}");
+    }
+    assert_eq!(rig.core.received("t1").len(), 1);
 }
 
 #[test]
 fn messages_go_in_order_one_per_turn() {
     let rig = Rig::with_bot(Status::Done);
+    rig.ok("bot.create", json!({"id": "b"}));
     rig.send("one");
-    rig.send("two");
+    rig.ok("dm", json!({"from": "b", "to": "a", "text": "two"}));
     assert_eq!(rig.tick(), "delivered");
     assert_eq!(rig.tick(), "not_ready"); // working on it
     rig.core.set_status("t1", Status::Done);
     assert_eq!(rig.tick(), "delivered");
-    assert_eq!(rig.core.received("t1"), ["one", "two"]);
+    assert_eq!(rig.core.received("t1"), ["one", "[dm from b] two"]);
 }
 
 #[test]
@@ -595,7 +624,8 @@ fn a_slow_delivery_blocks_neither_the_store_nor_doubles() {
 
 #[test]
 fn a_served_daemon_delivers_in_the_background_and_answers_ipc() {
-    let mut rig = Rig::with_bot(Status::Working);
+    // It asks the person something: what they write elsewhere waits for that.
+    let mut rig = Rig::with_bot(Status::Blocked);
     let service = Arc::new(rig.service.take().unwrap());
     let home = home(rig.tmp.path());
     let stop = Arc::new(AtomicBool::new(false));

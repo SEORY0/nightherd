@@ -15,10 +15,7 @@ Questions with answers to pick from
   choice skip <id>          the bot is told that you passed it over
 ";
 
-/// What a bot is told once its question is in the chat.
-pub(super) const SHOWN: &str = "The person sees it in their chat with you and picks an answer there. That reaches you as a message, maybe much \
-later. Do not ask again, here or in words. Finish what does not depend on the answer, then end your turn with a few words at most: \
-they stand below the question.";
+pub(super) use herdr_bot_daemon::replies::SHOWN;
 
 pub(super) fn run(context: &mut Context, action: &str, args: Vec<String>) -> Result<()> {
     match action {

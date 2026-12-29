@@ -8,6 +8,7 @@ use super::{HERDR, Params, Reply, Service, ServiceError, to_json};
 use crate::changes::{BY_USER, Change, ChangeState, Edit, MAX_MEMORY_BYTES, MAX_SOUL_BYTES, Subject};
 use crate::config::{BotConfig, MemoryUpdates};
 use crate::context::{self, Context};
+use crate::prompt;
 use crate::core::Terminal;
 use crate::library::{self, Pack};
 use crate::paths::BotHome;
@@ -31,7 +32,12 @@ impl Service {
                 eprintln!("nightherd-botd: cannot write the skills of {}: {e}", pack.title);
             }
         }
-        context::compose(&self.home, store, config, &self.command(), &self.part(config), self.now())
+        // Without the registry it is told what holds for the harnesses of the app.
+        let reach = match self.harnesses() {
+            Ok(known) => prompt::Reach::among(config, &known),
+            Err(_) => prompt::Reach::of(config),
+        };
+        prompt::compose(&self.home, store, config, &self.command(), &self.part(config), self.now(), reach)
     }
 
     /// The words to put before the bot's next message, and the context they
@@ -75,10 +81,10 @@ impl Service {
     /// its instructions a little too far, not one that sets out to deceive: it
     /// runs as the same user.
     pub(super) fn person_only(&self, params: &Params) -> Result<(), ServiceError> {
-        if self.owner(params)?.is_some() {
-            return Err(ServiceError::new("not_allowed", "only the person can do this, not a bot; ask them"));
+        match self.owner(params)? {
+            Some(owner) => Err(self.refuse_person_only(&owner)),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     pub(super) fn context_show(&self, params: Params) -> Reply {
@@ -211,7 +217,11 @@ impl Service {
         if !own.is_file() && library::having(&config.packs, name).is_none() {
             return None;
         }
-        let tool = if config.command.is_none() { "the tool read_skill, or with " } else { "" };
+        let tool = if config.integrated() {
+            "the tool read_skill, or with "
+        } else {
+            ""
+        };
         let read = format!("{} skill show {} {name}", self.command(), config.id);
         let how = format!("[herdr] The person started your skill {name}. Read it first, with {tool}`{read}`. Then do what it says");
         Some(match rest.trim() {

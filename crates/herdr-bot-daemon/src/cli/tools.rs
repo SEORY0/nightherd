@@ -1,0 +1,124 @@
+//! `tool`: what a bot can do with the daemon, run from a shell. The tools are
+//! those of `tools::catalog`, as `mcp` has them for a harness.
+
+use super::*;
+use herdr_bot_daemon::settings::Settings;
+pub(super) use herdr_bot_daemon::tools::catalog;
+
+pub(super) fn run(context: &mut Context, args: Vec<String>) -> Result<()> {
+    // --json takes the arguments here, so the line is read by hand.
+    let (mut words, mut given, mut bot) = (Vec::new(), None, None);
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let (name, inline) = match arg.strip_prefix("--").map(|flag| flag.split_once('=')) {
+            Some(Some((name, value))) => (name.to_owned(), Some(value.to_owned())),
+            Some(None) => (arg[2..].to_owned(), None),
+            None => {
+                words.push(arg);
+                continue;
+            }
+        };
+        let place = match name.as_str() {
+            "json" => &mut given,
+            "bot" => &mut bot,
+            // After it, words may begin with dashes.
+            "" if inline.is_none() => {
+                words.extend(args.by_ref());
+                break;
+            }
+            _ => return usage(format!("unknown option {arg:?}")),
+        };
+        let listing = name == "json" && words.first().is_none_or(|word| word == "list");
+        match inline.or_else(|| if listing { None } else { args.next() }) {
+            Some(value) => *place = Some(value),
+            // `tool list --json`, as every other command has it.
+            None if listing => context.json = true,
+            None => return usage(format!("--{name} needs a value")),
+        }
+    }
+    let Some((name, words)) = words.split_first() else {
+        return usage("tool needs the name of a tool, or list");
+    };
+    if name == "list" {
+        if !words.is_empty() || given.is_some() {
+            return usage("tool list takes nothing");
+        }
+        let coding =
+            Settings::load(&context.home).is_ok_and(|settings| settings.coding.agent.is_some());
+        let lines = catalog::all()
+            .iter()
+            .map(catalog::Tool::line)
+            .collect::<Vec<_>>();
+        context.print(json!({ "tools": catalog::listed(coding, true) }), |_| {
+            lines.join("\n")
+        });
+        return Ok(());
+    }
+    let Some(tool) = catalog::find(name) else {
+        return usage(format!(
+            "unknown tool {name:?}; see nightherd-botd tool list"
+        ));
+    };
+    let given = match given {
+        Some(_) if !words.is_empty() => {
+            return usage("the arguments are either --json or words, not both");
+        }
+        Some(json) => {
+            let json = or_stdin(json)?;
+            let given: Value = serde_json::from_str(&json)
+                .or_else(|e| usage(format!("--json is not JSON: {e}")))?;
+            if !given.is_object() {
+                return usage("--json takes one object with the arguments");
+            }
+            given
+        }
+        None => catalog::arguments(&tool, words).or_else(usage)?,
+    };
+    if let Some(missing) = tool
+        .required
+        .iter()
+        .find(|name| given.get(**name).is_none_or(Value::is_null))
+    {
+        return usage(format!("{name} needs {missing}"));
+    }
+    let bot = calling_bot(context, bot.as_deref(), "tool")?;
+    call(context, name, &given, &bot)
+}
+
+/// The bot a tool is run for: the one that calls, as the daemon sees it, or
+/// the one the person names.
+pub(super) fn calling_bot(context: &Context, named: Option<&str>, command: &str) -> Result<String> {
+    let me = context.ask(&Request::new("whoami"))?;
+    match (me["who"].as_str(), me["id"].as_str(), named) {
+        (Some("bot"), Some(id), None) => Ok(id.to_owned()),
+        (Some("bot"), Some(id), Some(named)) if id == named => Ok(id.to_owned()),
+        (Some("bot"), Some(id), Some(named)) => Err(failed(
+            "not_allowed",
+            format!("{id} can only do this as itself, not as {named}"),
+        )),
+        (Some("subagent"), ..) => Err(failed(
+            "not_allowed",
+            "these are for bots, not for a subagent; report to the bot that started you",
+        )),
+        (_, _, Some(named)) => Ok(named.to_owned()),
+        _ => usage(format!(
+            "{command} is for a bot to run; for yourself, say which with --bot <id>"
+        )),
+    }
+}
+
+/// Runs one tool for `bot` and prints what the bot is told of it.
+pub(super) fn call(context: &Context, name: &str, given: &Value, bot: &str) -> Result<()> {
+    let Some(request) = catalog::request(name, given, bot) else {
+        return usage(format!(
+            "unknown tool {name:?}; see nightherd-botd tool list"
+        ));
+    };
+    let body = context.ask(&request)?;
+    let text = catalog::said(name, &body, bot);
+    context.print(
+        json!({ "tool": name, "text": text, "result": body }),
+        |_| text.clone(),
+    );
+    Ok(())
+}

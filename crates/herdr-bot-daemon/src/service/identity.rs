@@ -1,0 +1,272 @@
+//! Who asks. The person may do everything; a bot or a subagent only what is
+//! its own, and never what is the person's to decide.
+//!
+//! What a request says of itself does not make it the person's. In order:
+//!
+//! 1. A request at the endpoint of a bot's session is that bot's, and only
+//!    for the operations a bot needs. Whom it names as acting is replaced by
+//!    the bot.
+//! 2. At the control endpoint the system says which process asks. One that
+//!    descends from the process of a session is that session's bot; one that
+//!    descends from the terminal of a bot or a subagent is that one, where
+//!    herdr-core tells the terminal's process.
+//! 3. Otherwise the `caller` of the request counts as before: the terminal it
+//!    was sent from, or the session. It can make a caller a bot, never the
+//!    person.
+//!
+//! All of this runs as one user of the system. A bot's process that cuts
+//! itself loose from what started it, or that writes to the files of the home
+//! directly, is not held back by any of it: see `peer`.
+
+use serde_json::json;
+use std::borrow::Cow;
+use std::fs;
+use std::io::Write;
+
+use super::{Params, Reply, SESSION_CALLER, Service, ServiceError, USER};
+use crate::core::{BOT_LABEL, TASK_LABEL};
+use crate::ipc::{Peer, Request};
+use crate::store::create_private_dir;
+use crate::time;
+
+/// What a bot may ask at the endpoint of its session, and the parameter that
+/// says who acts there: it is always the bot. Everything else is the person's,
+/// or the daemon's own.
+const BOT_OPS: [(&str, Option<&str>); 36] = [
+    ("ping", None),
+    ("whoami", None),
+    // What it answered.
+    ("bot.reply", Some("bot")),
+    // The tools of `tools::catalog`.
+    ("task.start", Some("bot")),
+    ("task.list", Some("bot")),
+    ("task.show", None),
+    ("task.stop", None),
+    // `stop_all`: its own work, and nobody else's.
+    ("bot.stop", Some("bot")),
+    ("bot.list", None),
+    ("dm", Some("from")),
+    ("choice.ask", Some("bot")),
+    ("routine.propose", Some("bot")),
+    ("routine.list", Some("bot")),
+    ("memory.propose", Some("bot")),
+    ("channel.links", Some("bot")),
+    ("channel.send", Some("bot")),
+    ("skill.show", Some("bot")),
+    ("skill.propose", Some("bot")),
+    // What it may know of itself, and what its instructions name beside the tools.
+    ("bot.show", Some("id")),
+    ("bot.status", Some("id")),
+    ("context.show", Some("bot")),
+    // Also another bot's: an answer that was cut is read in full there.
+    ("history.list", None),
+    ("soul.show", Some("bot")),
+    ("memory.show", Some("bot")),
+    ("skill.list", Some("bot")),
+    ("library.list", None),
+    ("library.show", None),
+    ("harness.list", None),
+    ("routine.show", None),
+    ("routine.pause", None),
+    ("room.list", None),
+    ("room.show", None),
+    ("room.history", None),
+    ("room.send", Some("from")),
+    // The main bot makes bots when the person agrees. What only the person
+    // may set is refused there, as for a bot in a terminal.
+    ("bot.create", None),
+    ("core.status", None),
+];
+
+/// Operations in which a parameter says who acts. A bot or a subagent acts
+/// only as itself; the person may act for any of them, as they always could.
+const ACTS_AS: [(&str, &str); 8] = [
+    ("dm", "from"),
+    ("room.send", "from"),
+    ("bot.reply", "bot"),
+    ("bot.prompt", "bot"),
+    ("choice.ask", "bot"),
+    ("memory.propose", "bot"),
+    ("skill.propose", "bot"),
+    ("task.report", "id"),
+];
+
+/// The record of what was refused is begun anew beyond this size.
+const MAX_REFUSED_BYTES: u64 = 256 * 1024;
+
+fn not_allowed(message: impl Into<String>) -> ServiceError {
+    ServiceError::new("not_allowed", message)
+}
+
+impl Service {
+    /// The request as it counts. One from a bot's session is checked against
+    /// what a bot may ask, and made the bot's own.
+    pub(super) fn bound<'a>(
+        &self,
+        request: &'a Request,
+        peer: &Peer,
+    ) -> Result<Cow<'a, Request>, ServiceError> {
+        let Peer::Session { bot, key } = peer else {
+            return Ok(Cow::Borrowed(request));
+        };
+        // The endpoint ends with its session; a request may still be on its way.
+        self.session_owner(&format!("{bot}:{key}"))?;
+        let Some((_, acting)) = BOT_OPS.iter().find(|(op, _)| *op == request.op) else {
+            let why = "only the person can do this, not a bot; ask them";
+            self.refused(bot, &request.op, why);
+            return Err(not_allowed(why));
+        };
+        let mut request = request.clone();
+        // It is the endpoint that says who asks.
+        request.params.remove("caller");
+        if let Some(acting) = acting {
+            request.params.insert((*acting).into(), json!(bot));
+        }
+        Ok(Cow::Owned(request))
+    }
+
+    /// The bot or subagent that asks; nobody for the person.
+    pub(super) fn owner(
+        &self,
+        params: &Params,
+    ) -> Result<Option<(&'static str, String)>, ServiceError> {
+        match params.1 {
+            Peer::Session { bot, .. } => return Ok(Some((BOT_LABEL, bot.clone()))),
+            Peer::Control(Some(line)) if line.is_empty() => {
+                return Err(not_allowed(
+                    "the program that asked ended before anybody could tell whose it is; ask again",
+                ));
+            }
+            Peer::Control(Some(line)) => {
+                if let Some(owner) = self.owner_of_process(line) {
+                    return Ok(Some(owner));
+                }
+            }
+            Peer::Control(None) | Peer::Local => {}
+        }
+        self.owner_by_caller(params)
+    }
+
+    /// Whose process one of `line` is: a session's, or the terminal's of a bot
+    /// or a subagent.
+    fn owner_of_process(&self, line: &[u32]) -> Option<(&'static str, String)> {
+        let sessions = self.session_processes();
+        let session = line
+            .iter()
+            .find_map(|pid| sessions.iter().find(|(_, of)| of == pid));
+        if let Some((bot, _)) = session {
+            return Some((BOT_LABEL, bot.clone()));
+        }
+        // Without core there are no terminals to descend from.
+        let terminals = self.core.processes().unwrap_or_default();
+        line.iter().find_map(|pid| {
+            let (_, labels) = terminals.iter().find(|(of, _)| of == pid)?;
+            [TASK_LABEL, BOT_LABEL]
+                .into_iter()
+                .find_map(|label| Some((label, labels.get(label)?.clone())))
+        })
+    }
+
+    /// By what the request says of itself: the terminal it was sent from, or
+    /// one that this was started from; or the session.
+    fn owner_by_caller(
+        &self,
+        params: &Params,
+    ) -> Result<Option<(&'static str, String)>, ServiceError> {
+        let Some(mut address) = params.optional::<String>("caller")? else {
+            return Ok(None);
+        };
+        // A bot without a terminal: what runs in its session says so.
+        if let Some(session) = address.strip_prefix(SESSION_CALLER) {
+            return self.session_owner(session).map(Some);
+        }
+        for _ in 0..16 {
+            let Some(terminal) = self.core.get(&address)? else {
+                break;
+            };
+            for label in [TASK_LABEL, BOT_LABEL] {
+                if let Some(id) = terminal.labels.get(label) {
+                    return Ok(Some((label, id.clone())));
+                }
+            }
+            let Some(parent) = terminal.parent else { break };
+            address = parent;
+        }
+        Ok(None)
+    }
+
+    /// Before an operation: a bot or a subagent speaks and reports as itself,
+    /// not as another one and not as the person.
+    pub(super) fn acts_as_itself(&self, op: &str, params: &Params) -> Result<(), ServiceError> {
+        let named = ACTS_AS.iter().find(|(known, _)| *known == op);
+        if named.is_none() && op != "message.send" {
+            return Ok(());
+        }
+        let Some((_, own)) = self.owner(params)? else {
+            return Ok(());
+        };
+        let why = match named {
+            // What the person writes to a bot is theirs alone.
+            None => {
+                format!("{own} cannot write as the person; a bot writes to another one with dm")
+            }
+            Some((_, name)) => {
+                let acting = params.optional::<String>(name)?;
+                // A room takes a message without a sender for the person's.
+                let acting = acting.unwrap_or_else(|| USER.into());
+                if acting == own {
+                    return Ok(());
+                }
+                format!("{own} can only do this as itself, not as {acting}")
+            }
+        };
+        self.refused(&own, op, &why);
+        Err(not_allowed(why))
+    }
+
+    /// Who the daemon takes the caller for.
+    pub(super) fn whoami(&self, params: Params) -> Reply {
+        params.only(&[])?;
+        let owner = self.owner(&params)?;
+        let who = match &owner {
+            Some((TASK_LABEL, _)) => "subagent",
+            Some(_) => "bot",
+            None => "person",
+        };
+        let by = match params.1 {
+            Peer::Session { .. } => "session",
+            Peer::Control(Some(_)) if owner.is_some() && !params.has("caller") => "process",
+            Peer::Control(Some(_)) => "process_and_caller",
+            Peer::Control(None) | Peer::Local => "caller",
+        };
+        Ok(json!({ "who": who, "id": owner.map(|(_, id)| id), "by": by }))
+    }
+
+    /// Writes down that somebody asked for what is not theirs. Not being able
+    /// to changes nothing about the refusal.
+    pub(super) fn refused(&self, who: &str, op: &str, why: &str) {
+        eprintln!("nightherd-botd: refused {op} to {who}: {why}");
+        let path = self.home.state_dir().join("refused.jsonl");
+        let line = json!({ "at": time::rfc3339(self.now()), "who": who, "op": op, "why": why });
+        let written = create_private_dir(&self.home.state_dir()).and_then(|()| {
+            let full = fs::metadata(&path).is_ok_and(|file| file.len() > MAX_REFUSED_BYTES);
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(!full)
+                .write(true)
+                .truncate(full)
+                .open(&path)?;
+            writeln!(file, "{line}")
+        });
+        if let Err(e) = written {
+            eprintln!("nightherd-botd: cannot note it in {}: {e}", path.display());
+        }
+    }
+
+    /// For `person_only`: the same refusal, on record.
+    pub(super) fn refuse_person_only(&self, owner: &(&'static str, String)) -> ServiceError {
+        let why = "only the person can do this, not a bot; ask them";
+        self.refused(&owner.1, "what is the person's", why);
+        not_allowed(why)
+    }
+}

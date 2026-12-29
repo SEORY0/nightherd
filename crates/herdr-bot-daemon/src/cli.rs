@@ -15,14 +15,17 @@ use herdr_bot_daemon::shell::quoted;
 use herdr_bot_daemon::store::new_message_id;
 use herdr_bot_daemon::{BotHome, Request, Response, Service, VERSION, autostart, daemon, ipc, replies, time};
 
+mod approvals;
 mod background;
 mod choices;
 mod knowledge;
+mod harness;
 mod library;
 mod mcp;
 mod channels;
 mod routines;
 mod tasks;
+mod tools;
 
 const HELP: &str = "\
 nightherd-botd: persistent bot daemon for the Nightherd app fork.
@@ -42,7 +45,14 @@ Daemon
 Bots
   bot create <id> [options] [-- <program> <args>...]
       --name <name>         shown name (default: the id)
-      --harness <name>      claude (default), codex, or any name with a program after --
+      --harness <name>      claude (default), codex, another one of `harness list`,
+                            or any name with a program after --
+      --driver <how>        structured: the daemon talks to the harness by its own
+                            protocol, without a terminal; acp: the same by the Agent
+                            Client Protocol, also for a program after --; terminal:
+                            it is typed to in a herdr-core terminal. Default:
+                            structured where the harness is verified for it and has
+                            no program of your own, else terminal. Only you set it
       --model <model>       for claude and codex
       --autonomy <how>      ask (default): it asks as claude or codex does by itself;
                             edits: it changes files where it works, and asks for the
@@ -59,6 +69,9 @@ Bots
       --color <color>       teal, or #rrggbb: what it is shown in
       --shape <shape>       circle, drop, star...: what it looks like in the app
       --packs <pack,...>    skills of the app that it has beside its own: see library
+      --reply-tools         a bot in a terminal whose program has no tools of the
+                            daemon may call the harmless ones from blocks in its
+                            answers. Off unless you say so; --no-reply-tools ends it
   bot update <id> [the same options]
                             an empty --model, --cwd, --about, --color, --shape or
                             --packs clears it,
@@ -66,15 +79,26 @@ Bots
                             --no-command goes back to the harness's own program
   bot list
   bot show <id>
-  bot status <id>           its terminal: working, blocked, done, idle, error or unknown
+  bot status <id>           its session: idle, working, blocked, error or none; or
+                            its terminal: working, blocked, done, idle, error or
+                            unknown, and whether its program reported that, the
+                            daemon followed it (tracked), or took it from a still
+                            screen (inferred)
   bot context <id>          what it is told of its part, persona, memory and skills
-  bot start <id>            start its terminal if it has none
+  bot start <id>            open its session or start its terminal if it has none
       [--restart]           end the running one first
+  bot stop <id>             stop all of its work, for good: its turn, its subagents,
+                            the runs of its routines, what waits for it, and what
+                            it handed to other bots. Says what it could not confirm
+  bot interrupt <id>        stop only what it is at now; what waits comes next
   bot delete <id>           remove its directory, queue and history
       [--kill]              end its terminal too
 
 Messages
-  send <bot> <text>         queue a message; it is typed once the bot is idle or done
+  send <bot> <text>         queue a message; it is typed once the bot is idle or done.
+                            Yours goes to a bot at work at once: into its work where
+                            its harness takes that, and else its work is stopped
+                            for it. One too long to type goes to a terminal as a file
   dm <to> <text> --from <bot>
                             the same, from one bot to another
       --ask                 the answer comes back to that bot as a message
@@ -89,6 +113,21 @@ Messages
   reply <bot> <text>        record what a bot answered (text - reads standard input);
                             claude and codex do it by themselves. --answers <id>:
                             to the message with [herdr message <id>] at its end
+  reply <text>              run by a bot itself: the answer of its present turn.
+                            In a session it takes the place of its last words
+      [--bot <id>]          for you, in place of that bot
+
+Tools: what a bot can do with the daemon, the same as by `mcp`
+  tool list                 each tool with what it takes ([optional])
+  tool <name> [--json '<arguments>' | <argument>=<value>...]
+                            run one as the bot that calls. The arguments are one
+                            JSON object (- reads standard input), or words; text
+                            stays text, anything else is JSON
+      [--bot <id>]          for you, in place of that bot
+  mcp <bot>                 the same tools for a harness that speaks MCP, on
+                            standard input and output
+      [--reply]             with `reply` among them, for a harness in a terminal
+                            that nothing reports the answers of
   hook claude|codex <bot>   what they run for that, with their own JSON
 
 Rooms
@@ -107,6 +146,7 @@ Rooms
   room join <room> <bot>    (or add-member)
   room leave <room> <bot>   (or remove-member)
   room stop <room> <bot>    take back what the room still has queued for the bot
+      [--interrupt]         and stop the turn a message of the room began in it
   room send <room> <text>   record a message and queue it for every member it
                             mentions: @<bot>, @everyone; @user is you
       --from <bot>          a member speaks (default: user)
@@ -192,9 +232,26 @@ impl Context {
 
     /// The daemon's answer, or without one this process's own. The store's lock
     /// decides: whoever is refused it asks the other again.
+    ///
+    /// A command run inside a bot's session asks at that session's endpoint,
+    /// where it counts as the bot's. Every request says where it was sent
+    /// from, which can only make the caller a bot, never the person.
     fn ask(&self, request: &Request) -> Result<Value> {
+        let request = &match request.params.contains_key("caller") {
+            true => request.clone(),
+            false => by_caller(request.clone()),
+        };
         let deadline = Instant::now() + Duration::from_secs(15);
+        let mut session = std::env::var(ipc::ENDPOINT_VARIABLE).ok().filter(|address| !address.is_empty());
         let response = loop {
+            if let Some(address) = &session {
+                match ipc::call_session(address, request) {
+                    Ok(response) => break response,
+                    // The session is over. The daemon then knows by `caller` that this is not the person.
+                    Err(e) if ipc::nobody_listens(&e) => session = None,
+                    Err(e) => return Err(failed("daemon", format!("the daemon did not answer: {e}"))),
+                }
+            }
             match ipc::call(&self.home, request) {
                 Ok(response) => break response,
                 Err(e) if ipc::nobody_listens(&e) => {}
@@ -202,6 +259,8 @@ impl Context {
             }
             let options = ServiceOptions {
                 lock_wait: Duration::from_millis(100),
+                // A session lives in the daemon: a command by itself only queues for one.
+                sessions: false,
                 ..Default::default()
             };
             match Service::open(&self.home, Arc::new(self.core()), options) {
@@ -335,7 +394,21 @@ fn run(mut args: Vec<String>) -> Result<()> {
     if ["help", "--help", "-h"].contains(&command.as_str())
         || args.iter().take_while(|a| *a != "--").any(asks_help)
     {
-        out(&HELP.replace("%MORE%", &format!("{}\n{}\n{}\n{}\n{}\n{}\n{}\n", choices::HELP, knowledge::HELP, library::HELP, tasks::HELP, routines::HELP, channels::HELP, background::HELP)));
+        out(&HELP.replace(
+            "%MORE%",
+            &format!(
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                choices::HELP,
+                approvals::HELP,
+                knowledge::HELP,
+                library::HELP,
+                harness::HELP,
+                tasks::HELP,
+                routines::HELP,
+                channels::HELP,
+                background::HELP
+            ),
+        ));
         return Ok(());
     }
     if ["version", "--version", "-V"].contains(&command.as_str()) {
@@ -358,8 +431,31 @@ fn run(mut args: Vec<String>) -> Result<()> {
         json,
         direct: Cell::new(false),
     };
-    let group = ["bot", "choice", "queue", "room", "core", "soul", "memory", "skill", "change", "library", "task", "routine", "channel", "settings", "autostart"].contains(&command.as_str());
-    let action = if group && !args.is_empty() { args.remove(0) } else { String::new() };
+    let group = [
+        "bot",
+        "choice",
+        "approval",
+        "queue",
+        "room",
+        "core",
+        "soul",
+        "memory",
+        "skill",
+        "change",
+        "library",
+        "harness",
+        "task",
+        "routine",
+        "channel",
+        "settings",
+        "autostart",
+    ]
+    .contains(&command.as_str());
+    let action = if group && !args.is_empty() {
+        args.remove(0)
+    } else {
+        String::new()
+    };
     let context = &mut context;
     match (command.as_str(), action.as_str()) {
         ("serve", _) => serve(context, args),
@@ -373,10 +469,13 @@ fn run(mut args: Vec<String>) -> Result<()> {
         ("bot", "context") => bot_context(context, args),
         ("bot", "status") => bot_status(context, args),
         ("bot", "start") => bot_start(context, args),
+        ("bot", "stop") => bot_stop(context, args),
+        ("bot", "interrupt") => bot_interrupt(context, args),
         ("bot", "delete") => bot_delete(context, args),
         ("send", _) => send(context, args),
         ("dm", _) => dm(context, args),
         ("choice", _) => choices::run(context, &action, args),
+        ("approval", _) => approvals::run(context, &action, args),
         ("queue", "list") => queue_list(context, args),
         ("queue", "flush") => queue_flush(context, args),
         ("history", _) => history(context, args),
@@ -393,6 +492,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
         ("room", "send") => room_send(context, args),
         ("room", "history") => room_history(context, args),
         ("soul" | "memory" | "skill" | "change", _) => knowledge::run(context, &command, &action, args),
+        ("harness", _) => harness::run(context, &action, args),
         ("library", _) => library::run(context, &action, args),
         ("task", _) => tasks::run(context, &action, args),
         ("routine", _) => routines::run(context, &action, args),
@@ -402,6 +502,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
         ("settings", _) => background::settings(context, &action, args),
         ("autostart", _) => background::autostart(context, &action, args),
         ("mcp", _) => mcp::run(context, args),
+        ("tool", _) => tools::run(context, args),
         (_, "") if group => usage(format!("{command} needs a subcommand")),
         _ if group => usage(format!("unknown command \"{command} {action}\"")),
         _ => usage(format!("unknown argument {command:?}")),
@@ -487,12 +588,26 @@ fn core_status(context: &mut Context, args: Vec<String>) -> Result<()> {
 // Bots
 
 fn bot_write(context: &mut Context, args: Vec<String>, op: &str) -> Result<()> {
-    let values = ["name", "harness", "model", "autonomy", "cwd", "label", "memory-updates", "reflect-every", "about", "color", "shape", "packs"];
-    let args = Args::parse(args, &values, &["no-command"])?;
+    let values = [
+        "name",
+        "harness",
+        "driver",
+        "model",
+        "autonomy",
+        "cwd",
+        "label",
+        "memory-updates",
+        "reflect-every",
+        "about",
+        "color",
+        "shape",
+        "packs",
+    ];
+    let args = Args::parse(args, &values, &["no-command", "reply-tools", "no-reply-tools"])?;
     context.json |= args.switch("json");
     let [id] = args.exactly(["id"])?;
     let mut request = by_caller(Request::new(op).with("id", id));
-    for name in ["name", "harness", "autonomy"] {
+    for name in ["name", "harness", "driver", "autonomy"] {
         if let Some(value) = args.value(name) {
             request = request.with(name, value);
         }
@@ -515,6 +630,12 @@ fn bot_write(context: &mut Context, args: Vec<String>, op: &str) -> Result<()> {
         request = request.with("memory_updates", updates);
     }
     request = numbers(request, &args, &[("reflect-every", "reflect_every")])?;
+    match (args.switch("reply-tools"), args.switch("no-reply-tools")) {
+        (true, true) => return usage("--reply-tools and --no-reply-tools"),
+        (true, false) => request = request.with("reply_tools", true),
+        (false, true) => request = request.with("reply_tools", false),
+        (false, false) => {}
+    }
     match (&args.rest, args.switch("no-command")) {
         (Some(_), true) => return usage("--no-command and a program after --"),
         (Some(command), false) => request = request.with("command", json!(command)),
@@ -576,7 +697,7 @@ fn bot_context(context: &mut Context, args: Vec<String>) -> Result<()> {
 fn bot_status(context: &mut Context, args: Vec<String>) -> Result<()> {
     let ([id], _) = plain(context, args, ["id"], &[], &[])?;
     context.show(&Request::new("bot.status").with("id", id), |body| {
-        terminal(&body["terminal"])
+        running(body)
     })
 }
 
@@ -586,8 +707,51 @@ fn bot_start(context: &mut Context, args: Vec<String>) -> Result<()> {
         .with("id", id)
         .with("restart", args.switch("restart"));
     context.show(&request, |body| {
-        let how = if body["started"] == true { "started" } else { "already running" };
-        format!("{how}: {}", terminal(&body["terminal"]))
+        let how = if body["started"] == true {
+            "started"
+        } else {
+            "already running"
+        };
+        format!("{how}: {}", running(body))
+    })
+}
+
+fn bot_stop(context: &mut Context, args: Vec<String>) -> Result<()> {
+    let ([id], _) = plain(context, args, ["id"], &[], &[])?;
+    let request = by_caller(Request::new("bot.stop").with("bot", id.as_str()));
+    context.show(&request, |body| {
+        if body["stopping"] == true {
+            return format!("stopping {id}");
+        }
+        let counts = [("turns", "turn"), ("tasks", "background job"), ("runs", "routine run"), ("messages", "waiting message")];
+        let counts = counts.iter().filter_map(|(key, what)| match body[*key].as_u64() {
+            Some(0) | None => None,
+            Some(1) => Some(format!("1 {what}")),
+            Some(n) => Some(format!("{n} {what}s")),
+        });
+        let counts: Vec<String> = counts.collect();
+        let mut lines = vec![match counts.is_empty() {
+            true => format!("{id}: nothing was running"),
+            false => format!("stopped {id}: {}", counts.join(", ")),
+        }];
+        for left in items(&body["remaining"]) {
+            let what = match left["kind"].as_str() {
+                Some("turn") => format!("the turn of {}", word(&left["bot"])),
+                _ => format!("job {}", word(&left["id"])),
+            };
+            lines.push(format!("not confirmed as stopped: {what}: {}", word(&left["why"])));
+        }
+        lines.join("\n")
+    })
+}
+
+fn bot_interrupt(context: &mut Context, args: Vec<String>) -> Result<()> {
+    let ([id], _) = plain(context, args, ["id"], &[], &[])?;
+    let request = by_caller(Request::new("bot.interrupt").with("bot", id.as_str()));
+    context.show(&request, |body| match body["stopped"].as_str() {
+        Some("idle") => format!("{id} was not at anything"),
+        Some("killed") => format!("{id} did not stop in time: its program was ended, and goes on with the conversation at its next message"),
+        _ => format!("stopped the turn of {id}"),
     })
 }
 
@@ -640,10 +804,16 @@ fn or_stdin(mut text: String) -> Result<String> {
     Ok(text)
 }
 
-/// Says which core terminal asks, for what only the person may do.
+/// Says which core terminal asks, for what only the person may do; or which
+/// bot's session, which has no terminal.
 fn by_caller(request: Request) -> Request {
-    let caller = std::env::var("HC_TERMINAL_ID").ok().filter(|id| !id.is_empty());
-    request.with("caller", caller)
+    let named = |name: &str| std::env::var(name).ok().filter(|id| !id.is_empty());
+    let caller =
+        named("HC_TERMINAL_ID").or_else(|| named(herdr_bot_daemon::service::SESSION_VARIABLE));
+    match caller {
+        Some(caller) => request.with("caller", caller),
+        None => request,
+    }
 }
 
 fn send(context: &mut Context, args: Vec<String>) -> Result<()> {
@@ -667,12 +837,25 @@ fn dm(context: &mut Context, args: Vec<String>) -> Result<()> {
 }
 
 fn reply(context: &mut Context, args: Vec<String>) -> Result<()> {
-    let (mut request, args) = message(context, args, "bot.reply", "bot", &["answers"], &[])?;
+    let mut args = Args::parse(args, &["answers", "bot"], &[])?;
+    context.json |= args.switch("json");
+    args.positional.extend(args.rest.take().unwrap_or_default());
+    // With the text alone it is the bot itself that gives the answer of its turn.
+    if args.positional.len() == 1 && args.value("answers").is_none() {
+        let [text] = args.exactly(["text"])?;
+        let bot = tools::calling_bot(context, args.value("bot"), "reply")?;
+        let given = json!({ "text": or_stdin(text)? });
+        return tools::call(context, tools::catalog::REPLY, &given, &bot);
+    }
+    if args.value("bot").is_some() {
+        return usage("--bot is for reply <text>, by the bot itself");
+    }
+    let [bot, text] = args.exactly(["bot", "text"])?;
+    let mut request = Request::new("bot.reply").with("bot", bot).with("text", or_stdin(text)?);
+    request = request.with("message_id", new_message_id(time::now_ms()));
     if let Some(id) = args.value("answers") {
         request = request.with("answers", id);
     }
-    // Its answers have no key of their own.
-    request.params.remove("client_id");
     context.show(&request, |body| word(&body["message_id"]))
 }
 
@@ -687,11 +870,16 @@ fn hook(context: &mut Context, args: Vec<String>) -> Result<()> {
     };
     let input = input.map_or_else(|| std::io::read_to_string(std::io::stdin()), Ok);
     let input = input.map_err(|e| e.to_string());
-    let done = input.and_then(|input| replies::parse(harness, &input)).and_then(|report| {
+    let done = input.and_then(|input| Ok((replies::parse(harness, &input)?, replies::conversation(harness, &input)))).and_then(|(report, conversation)| {
+        // The harness's own name for the conversation: a later terminal goes on with it.
+        let named = |request: Request| match &conversation {
+            Some(conversation) => request.with("session", conversation.as_str()),
+            None => request,
+        };
         let request = match report {
             None => return Ok(()),
             Some(replies::Report::Ask { id, questions }) => choices::ask(bot, questions, id),
-            Some(replies::Report::Prompt(id)) => Request::new("bot.prompt").with("bot", bot.as_str()).with("message_id", id),
+            Some(replies::Report::Prompt(id)) => named(Request::new("bot.prompt").with("bot", bot.as_str()).with("message_id", id)),
             Some(replies::Report::Reply(reply)) => {
                 let mut request = Request::new("bot.reply").with("bot", bot.as_str()).with("text", reply.text).with("message_id", reply.id);
                 if reply.failed {
@@ -700,7 +888,7 @@ fn hook(context: &mut Context, args: Vec<String>) -> Result<()> {
                 if let Some(turn) = reply.turn {
                     request = request.with("answers", turn.message_id.unwrap_or_default()).with("mixed", turn.mixed);
                 }
-                request
+                named(request)
             }
         };
         let done = context.ask(&request).map_err(|e| match e {
@@ -841,11 +1029,18 @@ fn room_delete(context: &mut Context, args: Vec<String>) -> Result<()> {
 
 /// Joining, leaving and stopping.
 fn room_member(context: &mut Context, args: Vec<String>, op: &str) -> Result<()> {
-    let ([room, bot], _) = plain(context, args, ["room", "bot"], &[], &[])?;
-    let request = Request::new(op).with("room", room).with("bot", bot.as_str());
+    let switches: &[&str] = if op == "room.member.stop" { &["interrupt"] } else { &[] };
+    let ([room, bot], args) = plain(context, args, ["room", "bot"], &[], switches)?;
+    let mut request = Request::new(op).with("room", room).with("bot", bot.as_str());
+    if args.switch("interrupt") {
+        request = request.with("interrupt", true);
+    }
     context.show(&request, |body| {
         let cancelled = items(&body["cancelled"]).count();
         let mut line = match op {
+            "room.member.stop" if matches!(body["stopped"].as_str(), Some("turn" | "killed")) => {
+                format!("stopped {bot}: {cancelled} cancelled, and its turn ended")
+            }
             "room.member.stop" => format!("stopped {bot}: {cancelled} cancelled"),
             _ => room_line(&body["room"]),
         };
@@ -934,11 +1129,46 @@ fn reached(message: &Value) -> String {
     if targets.is_empty() { "to nobody".into() } else { format!("to {targets}") }
 }
 
+/// Where a bot runs, and how it does: its session, or its terminal.
+fn running(body: &Value) -> String {
+    let session = &body["session"];
+    if !session.is_object() {
+        return terminal(&body["terminal"]);
+    }
+    let mut line = format!(
+        "{} session {}",
+        word(&session["harness"]),
+        word(&session["status"])
+    );
+    if let Some(waiting) = session["approvals"].as_u64().filter(|waiting| *waiting > 0) {
+        line.push_str(&format!(
+            " ({waiting} to approve: nightherd-botd approval list)"
+        ));
+    }
+    if session["error"].is_string() {
+        line.push_str(&format!(": {}", word(&session["error"])));
+    }
+    line
+}
+
 fn terminal(terminal: &Value) -> String {
     if terminal.is_null() {
         return "no terminal".into();
     }
-    format!("{} {}", word(&terminal["address"]), word(&terminal["status"]))
+    let mut line = format!("{} {}", word(&terminal["address"]), word(&terminal["status"]));
+    // Where that comes from, unless its program said it itself.
+    if let Some(source) = terminal["source"].as_str().filter(|source| *source != "reported") {
+        line.push_str(&format!(" ({source})"));
+    }
+    if let Some(progress) = terminal["progress"].as_u64() {
+        line.push_str(&format!(" {progress}%"));
+    }
+    for name in ["title", "msg"] {
+        if let Some(said) = terminal[name].as_str() {
+            line.push_str(&format!(": {said}"));
+        }
+    }
+    line
 }
 
 fn line(message: &Value) -> String {

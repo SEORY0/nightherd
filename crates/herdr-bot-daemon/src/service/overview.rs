@@ -36,10 +36,10 @@ impl Service {
             "daemon": self.status()?,
             "problems": problems,
             "bots": bots["bots"].take(),
-            "rooms": self.room_list(Params(&none))?["rooms"],
-            "routines": self.routine_list(Params(&none))?["routines"],
-            "tasks": self.task_list(Params(&none))?["tasks"],
-            "channels": self.channel_list(Params(&none))?["connections"],
+            "rooms": self.room_list(Params::own(&none))?["rooms"],
+            "routines": self.routine_list(Params::own(&none))?["routines"],
+            "tasks": self.task_list(Params::own(&none))?["tasks"],
+            "channels": self.channel_list(Params::own(&none))?["connections"],
             "waiting": waiting,
             "settings": settings,
             "autostart": autostart::status(&self.home),
@@ -81,6 +81,7 @@ impl Service {
                 "terminal": task.terminal, "at": task.updated_at,
             }));
         }
+        all.extend(self.approvals_waiting());
         all.sort_by(|a, b| a["at"].as_str().cmp(&b["at"].as_str()));
         all
     }

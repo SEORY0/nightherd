@@ -297,6 +297,30 @@ fn an_answer_that_may_be_another_ones_or_has_a_secret_waits() {
 }
 
 #[test]
+fn what_was_taken_from_a_terminals_screen_is_never_posted_by_itself() {
+    let rig = Rig::new();
+    // A program of the person's own, which hands in no answer.
+    let a = rig.bot("a", json!({"harness": "mine", "command": ["agent"]}));
+    rig.connect();
+    rig.link(json!({"bot": "a"}));
+    rig.take(said("1", "U1", "What is the token?"));
+    rig.deliver("a", &a);
+    rig.core.print(&a, "export TOKEN=...\nIt is in your shell.\n");
+    // Its turn is over, and no answer came in time.
+    rig.ok("bot.status", json!({"id": "a"}));
+    rig.advance(15_000);
+    rig.ok("bot.status", json!({"id": "a"}));
+    let paper = Paper::default();
+    assert!(rig.send_out(&paper).is_empty());
+    let kept = rig.outbox()[0].clone();
+    assert_eq!((&kept["state"], &kept["text"]), (&json!("waiting"), &json!("export TOKEN=...\nIt is in your shell.")));
+    assert!(kept["reason"].as_str().unwrap().contains("taken from the screen"), "{kept}");
+    // The person can still send it.
+    rig.ok("channel.approve", json!({"id": kept["id"]}));
+    assert_eq!(rig.send_out(&paper).len(), 1);
+}
+
+#[test]
 fn what_a_bot_posts_by_itself_waits_for_the_person() {
     let rig = Rig::new();
     let a = rig.bot("a", json!({}));
@@ -870,4 +894,51 @@ fn slack_errors_say_whether_to_try_again() {
     assert!(matches!(post(200, "", json!({"ok": false, "error": "fatal_error"})), ChannelError::Unsure(_)));
     let nobody = Slack::new(tokens(), "http://127.0.0.1:1/api".into()).unwrap();
     assert!(matches!(nobody.send(&place(None), "hi"), Err(ChannelError::Later(..))));
+}
+
+#[test]
+fn the_owners_plain_word_to_stop_stops_the_bot_and_nobody_elses_does() {
+    let rig = Rig::new();
+    let a = rig.bot("a", json!({}));
+    rig.connect();
+    // An owner is somebody who may write there, and a room has none.
+    assert_eq!(rig.ask("channel.link", json!({"connection": "work", "channel": "C1", "bot": "a", "allow": ["U1"], "owners": ["U7"]})), Err("invalid".into()));
+    rig.link(json!({"bot": "a", "owners": ["U1"]}));
+    assert_eq!(rig.ok("channel.list", json!({}))["connections"][0]["links"][0]["owners"], json!(["U1"]));
+
+    // With nothing to stop it is a message like any other.
+    rig.take(said("1", "U1", "stop"));
+    assert_eq!(rig.waiting("a").len(), 1);
+    rig.turn("a", &a, "Stop what?");
+    let paper = Paper::default();
+    assert_eq!(rig.send_out(&paper).len(), 1);
+
+    // The bot at work, with something waiting: somebody else's word is for the bot to read.
+    rig.ok("message.send", json!({"bot": "a", "text": "Go"}));
+    rig.core.set_status(&a, Status::Idle);
+    assert_eq!(json!(rig.service().flush_bot("a", true).unwrap())["outcome"], "delivered");
+    rig.core.state().terminals.get_mut(&a).unwrap().stops_on = vec!["esc".into()];
+    rig.take(said("2", "U2", "stop"));
+    assert_eq!(rig.waiting("a").len(), 1);
+    assert_eq!(rig.core.state().terminals[&a].keys.len(), 0);
+    // And more than the word, from the owner, too.
+    rig.take(said("3", "U1", "stop using tabs"));
+    assert_eq!(rig.waiting("a").len(), 2);
+
+    // The owner's word alone stops it, and they are told there how it went. The bot never reads it.
+    rig.take(Incoming { mentions_us: true, ..said("4", "U1", "<@UAPP> 멈춰!") });
+    assert_eq!(rig.core.state().terminals[&a].keys, [["esc"]]);
+    assert_eq!(rig.waiting("a"), Vec::<Value>::new());
+    let posted = rig.send_out(&paper);
+    assert_eq!(posted, [(place(Some("4")), "Stopped: 1 turn, 2 waiting messages.".into())]);
+    // Sent again by the messenger, it is not one more.
+    rig.take(Incoming { mentions_us: true, ..said("4", "U1", "<@UAPP> 멈춰!") });
+    assert!(rig.send_out(&paper).is_empty());
+    assert_eq!(rig.waiting("a"), Vec::<Value>::new());
+
+    // Who may write there changes: an owner who no longer may is none.
+    let link = rig.ok("channel.allow", json!({"name": "eng", "allow": ["U2"]}));
+    assert_eq!(link["link"].get("owners"), None, "{link}");
+    let link = rig.ok("channel.allow", json!({"name": "eng", "allow": ["U2", "U3"], "owners": ["U3"]}));
+    assert_eq!(link["link"]["owners"], json!(["U3"]));
 }

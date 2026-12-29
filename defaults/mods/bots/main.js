@@ -1,7 +1,8 @@
 // Bots: the list, a chat with each, and rooms where several work together.
 // nightherd-botd keeps bots, transcripts and queues; this only shows them and
 // passes on what the person does. A bot's status comes live from its terminal,
-// which carries the label herdr.bot=<id>.
+// which carries the label herdr.bot=<id>, or from the daemon for a bot that runs
+// without one (`driver` structured or acp): that one has a session there.
 // Props: { bot }, { room } or { page } ("home", "automations") opens one;
 // { command } names another nightherd-botd. Narrow (a sidebar), the list and
 // what it opens take turns.
@@ -28,13 +29,13 @@ import { away, mainBot } from "./coding.js";
 import { Head } from "./head.js";
 import { HomePage, needs } from "./home.js";
 import { LibraryPage, beginWith, chosen, insert, naming, repertoire } from "./library.js";
-import { avatar, brief, card, edge, herd, legible, line, lit, pill, plate, round, toggle, unbreak, under } from "./look.js";
+import { avatar, brief, card, dropdown, edge, flip, herd, legible, line, lit, pill, plate, round, toggle, unbreak, under } from "./look.js";
 import { MemoryPage } from "./memory.js";
 import { RoutinesPage, notification } from "./routines.js";
 import { SideFoot, SideList, SideTop } from "./side.js";
 import { everyone, lookout } from "./store.js";
 import { SubagentsPage, taskColor, TASK_WORDS } from "./subagents.js";
-import { complete, items, segments, squeeze, unread } from "./transcript.js";
+import { complete, items, runsApart, segments, sessionWord, squeeze, stopSaid, structured, unread } from "./transcript.js";
 import { Crew, WorkHead, WorkOver } from "./work.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -60,6 +61,12 @@ let roused = false;
 /** Since when a bot's program says nothing of itself while messages wait for it. */
 const silent = new Map();
 const SILENT = 45000;
+/** A stop returns once the work has stopped, which a program that does not listen takes a while to. */
+const STOPS = 120000;
+/** A message this short may be a word to stop, which the daemon answers only after the stop. */
+const BRIEF = 40;
+/** The programs a bot ran on before the daemon had a list of them. */
+const FIRST = [{ id: "claude", name: "Claude Code" }, { id: "codex", name: "Codex" }];
 
 /** A scroll area that stays at its end until the person scrolls up or opens something in it. */
 const end = () => ({ handle: ScrollHandle.new(), y: 0, on: true, held: 0 });
@@ -87,6 +94,8 @@ export default class Bots extends View {
     this.problems = [];
     this.routines = [];
     this.waiting = []; // what only the person can decide
+    this.approvals = []; // what bots ask in their terminals that can be answered from here
+    this.harnesses = []; // the programs a bot can run on, as the daemon knows them
     this.settings = null;
     this.autostart = null;
     this.agents = []; // the programs this window knows, installed or not
@@ -261,7 +270,13 @@ export default class Bots extends View {
   /** Shows what a bot works in, or a job of its: in its own tab if it has one, else in the place that the layout has for it. */
   watch(id, job = null) {
     const task = job && (this.tasks.find((one) => one.id === job) ?? { id: job }), address = (task ? this.taskTerminal(job) : this.terminal(id))?.address;
-    const own = address && panes().some((one) => one.terminal === address);
+    const own = address && panes().some((one) => one.terminal === address), bot = this.bots.find((one) => one.id === id);
+    // A bot without a terminal has nothing to show there: what it does is in its chat.
+    if (!job && structured(bot)) {
+      this.notice = { text: `${bot.name} runs without a terminal: what it does shows in its chat.` };
+      if (this.part && this.node(HOME)) this.go({ kind: "bot", id });
+      return;
+    }
     if (props()?.overlay) closeOverlay(props().overlay);
     this.looked(id);
     if (own || !this.node(CREW)) {
@@ -288,7 +303,8 @@ export default class Bots extends View {
     const at = this.at(), bot = at.kind === "bot" ? this.bots.find((one) => one.id === at.id) : null;
     if (!bot) return null;
     // What is in the cloud is not there.
-    const job = this.jobs(bot.id).find((one) => !away(one)), word = this.status(bot.id);
+    // Nor is what a bot does without a terminal: that shows in its chat.
+    const job = this.jobs(bot.id).find((one) => !away(one)), word = structured(bot) ? "" : this.status(bot.id);
     if (word === "blocked") return { bot, word };
     // What it handed over is where the work goes on, also while it says so.
     if (job) return { bot, job, word: job.state === "blocked" ? "blocked" : "working" };
@@ -409,11 +425,11 @@ export default class Bots extends View {
 
   /** What the last look found, by this copy or another one. */
   take() {
-    const { version, daemon, rooms, routines, tasks, connections, outgoing, waiting, problems, settings, autostart, agents, library } = this.store;
+    const { version, daemon, rooms, routines, tasks, connections, outgoing, waiting, approvals, problems, settings, autostart, agents, library, harnesses } = this.store;
     this.taken = version;
     // Everywhere the one the person talks to first comes first.
     const bots = [...this.store.bots].sort((a, b) => Number(Boolean(b.primary)) - Number(Boolean(a.primary)));
-    Object.assign(this, { daemon, bots, rooms, routines, tasks, waiting, problems, settings, autostart, agents, library: library ?? [], channels: { connections, waiting: outgoing } });
+    Object.assign(this, { daemon, bots, rooms, routines, tasks, waiting, problems, settings, autostart, agents, library: library ?? [], approvals: approvals ?? [], harnesses: harnesses ?? [], channels: { connections, waiting: outgoing } });
     if (!this.known()) return;
     if (this.selected && !this.item(this.selected)) this.part === "page" ? setShared("bots.at", { ...START, t: Date.now() }) : this.select(null);
     if (!this.selected) this.besideOf = null;
@@ -451,7 +467,7 @@ export default class Bots extends View {
 
   /** Reads the bot's screen. Not its history: for that hc scrolls the agent's own screen, for seconds. */
   async peek(at, mine) {
-    const terminal = this.peeking && at.kind === "bot" ? this.terminal(at.id)?.address : null;
+    const terminal = this.peeking && at.kind === "bot" && !structured(this.item(at)) ? this.terminal(at.id)?.address : null;
     const read = terminal && await hc(["read", terminal]).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
     if (mine !== this.asked) return;
     this.screen = !read ? null : read.code === 0 ? squeeze(read.stdout) : `Couldn't read ${terminal}: ${(read.stderr ?? "").trim()}`;
@@ -500,10 +516,19 @@ export default class Bots extends View {
   }
 
   status(bot) {
+    const one = this.bots.find((each) => each.id === bot);
+    // Without a terminal the daemon says what its session is at. It lives in the daemon, and one that is closed opens with the next message.
+    if (structured(one)) {
+      silent.delete(bot);
+      return this.daemon.state === "offline" ? "offline" : sessionWord(one.session);
+    }
     const t = this.terminal(bot);
     // agents() knows that a finished one was looked at.
-    const word = !t ? null : agents().find((a) => a.address === t.address)?.status ?? t.status;
-    const { queue, command, message_count } = this.bots.find((one) => one.id === bot) ?? {};
+    const told = !t ? null : agents().find((a) => a.address === t.address)?.status ?? t.status;
+    // Of a program that reports nothing the daemon follows the turn itself, or takes a still screen for its end.
+    const seen = one?.terminal, follows = t && (!(told in WORDS) || told === "unknown") && seen?.address === t.address && seen.status !== "unknown" && seen.status in WORDS;
+    const word = follows ? seen.status : told;
+    const { queue, command, message_count } = one ?? {};
     const mute = t && !(word in WORDS) && word !== "error" && !command && (queue?.queued ?? 0) + (queue?.delivering ?? 0) > 0;
     if (!mute) silent.delete(bot);
     if (!t) return this.daemon.state === "offline" ? "offline" : "off";
@@ -523,7 +548,7 @@ export default class Bots extends View {
 
   /** How much goes on in the terminals, and how much there waits for the person. */
   going() {
-    const words = [...this.bots.map((bot) => this.status(bot.id)), ...this.tasks.map((task) => (task.state === "blocked" ? "blocked" : "working")), ...this.others().map((one) => one.status)];
+    const words = [...this.bots.filter((bot) => !structured(bot)).map((bot) => this.status(bot.id)), ...this.tasks.map((task) => (task.state === "blocked" ? "blocked" : "working")), ...this.others().map((one) => one.status)];
     return { n: words.filter((word) => word === "working").length, asks: words.filter((word) => word === "blocked").length };
   }
 
@@ -535,7 +560,25 @@ export default class Bots extends View {
 
   /** What only the person can decide, here and in the terminals of all agents. */
   needs() {
-    return needs({ waiting: this.waiting, bots: this.bots, agents: this.others(), status: (id) => this.status(id) });
+    return needs({ waiting: this.waiting, bots: this.bots, agents: this.others(), approvals: this.approvals, status: (id) => this.status(id) });
+  }
+
+  /**
+   * What a bot waits to be allowed, each with a yes and a no: what its harness asks
+   * in a session, and what it asks in its terminal where the keys for that are known.
+   */
+  approvalsOf(bot) {
+    const here = structured(this.bots.find((one) => one.id === bot)) || this.status(bot) !== "blocked" ? [] : this.approvals.filter((one) => one.bot === bot);
+    return [...this.waiting.filter((one) => one.kind === "approval" && one.bot === bot),
+      ...here.map((one) => ({ kind: "approval", id: one.id, bot, title: "", text: one.reason || one.title || "", terminal: one.terminal, at: one.at }))];
+  }
+
+  /** The person's yes or no to one of them. */
+  decide(id, allow, cx) {
+    this.act(cx, `need:${id}`, async () => {
+      await this.botd(["approval", allow ? "allow" : "deny", id], { timeout: 60000 });
+      await this.overview();
+    });
   }
 
   /** The last question of a bot that waits for the person, with options to pick from. */
@@ -544,7 +587,8 @@ export default class Bots extends View {
   /** What a bot's picture shows: the state of its terminal, unless it waits for an answer in its chat. */
   mood(bot) {
     const word = this.status(bot);
-    return ["idle", "done", "off"].includes(word) && this.asks(bot) ? "blocked" : word;
+    // One that could not start looks for the person too.
+    return word === "error" || (["idle", "done", "off"].includes(word) && this.asks(bot)) ? "blocked" : word;
   }
 
   /** The button that leads back to the bots is another mod's, and says how many things wait there. */
@@ -657,7 +701,13 @@ export default class Bots extends View {
       for (let one; (one = this.outbox.get(key).find((each) => !each.told));) {
         try {
           // A lone "-" would mean standard input.
-          await this.botd([...(at.kind === "bot" ? ["send"] : ["room", "send"]), at.id, "--client-id", one.id, "--", one.text === "-" ? "- " : one.text]);
+          const answer = await this.botd([...(at.kind === "bot" ? ["send"] : ["room", "send"]), at.id, "--client-id", one.id, "--", one.text === "-" ? "- " : one.text],
+            { timeout: at.kind === "bot" && one.text.trim().length <= BRIEF ? STOPS : undefined });
+          // It was a word to stop: the bot never got it, and the daemon stopped all that the bot was at.
+          if (answer.stopped) {
+            this.stopped(answer.stopped, cx);
+            await this.overview();
+          }
         } catch (e) {
           // It can be there all the same, when only the answer did not come.
           if (!(await this.arrived(at, one.id))) {
@@ -744,20 +794,40 @@ export default class Bots extends View {
   openTerminal(address) {
     const { labels } = terminals().find((one) => one.address === address) ?? {}, task = this.tasks.find((one) => one.id === labels?.["herdr.task"]), bot = task?.bot ?? labels?.["herdr.bot"];
     if (this.bots.some((one) => one.id === bot)) return this.watch(bot, task?.id);
+    // It may be gone since it was listed.
+    if (!address) return;
     if (props()?.overlay) closeOverlay(props().overlay);
     run(panes().some((p) => p.terminal === address) ? "agent.focus" : "terminal.peek", { terminal: address });
   }
 
-  /** Ends a job, or the turn that a bot is at. What waits for the bot comes after that all the same. */
+  /** Ends a job, or all that a bot is at: its turn, what it handed over, and what waits for it. */
   stop(bot, task, cx) {
     this.act(cx, `stop:${task?.id ?? bot.id}`, async (cx) => {
       if (task) {
         await this.botd(["task", "stop", task.id], { timeout: 60000 });
         return void await this.overview();
       }
-      const address = this.terminal(bot.id)?.address;
-      if (address) this.say(await this.interrupt(address), cx);
+      let report;
+      try {
+        report = await this.botd(["bot", "stop", bot.id], { timeout: STOPS });
+      } catch (e) {
+        // A daemon from before the last update cannot. Its turn in a terminal ends all the same.
+        const address = this.terminal(bot.id)?.address;
+        if (!["unknown_op", "usage"].includes(e.code) || !address) throw e;
+        return void this.say(await this.interrupt(address), cx);
+      }
+      this.stopped(report, cx);
+      await this.overview();
+      if (this.shows(`bot:${bot.id}`)) await this.converse();
     });
+  }
+
+  /** Says how a stop went. That it stopped is said only when the daemon confirms it; what it does not confirm stays there to read. */
+  stopped(report, cx) {
+    const { text, bad } = stopSaid(report);
+    if (bad) this.notice = { text, bad };
+    else this.say(text, cx);
+    cx.notify();
   }
 
   /** Presses the key that ends an agent's turn, and says what came of it. */
@@ -778,9 +848,21 @@ export default class Bots extends View {
 
   stopMember(room, bot, cx) {
     this.act(cx, `stop:${bot}`, async () => {
-      const { cancelled = [] } = await this.botd(["room", "stop", room, bot], { timeout: 60000 });
+      // The daemon ends the turn too, if a message of this room began it: in a terminal or without one.
+      let answer, old = false;
+      try {
+        answer = await this.botd(["room", "stop", room, bot, "--interrupt"], { timeout: STOPS });
+      } catch (e) {
+        // A daemon from before the last update only takes back what waits.
+        if (!["unknown_op", "usage", "invalid"].includes(e.code)) throw e;
+        answer = await this.botd(["room", "stop", room, bot], { timeout: 60000 });
+        old = true;
+      }
+      const { cancelled = [], stopped = null } = answer, address = this.terminal(bot)?.address;
       const said = [`@${bot}: ${cancelled.length} waiting ${cancelled.length === 1 ? "message" : "messages"} taken back.`];
-      if (this.status(bot) === "working") said.push(await this.interrupt(this.terminal(bot).address));
+      if (stopped === "turn") said.push("Its turn has ended.");
+      if (stopped === "killed") said.push("Its turn did not end in time, so its program was ended.");
+      if (old && address && this.status(bot) === "working") said.push(await this.interrupt(address));
       this.notice = { text: said.join(" ") };
       await this.converse();
     });
@@ -808,6 +890,12 @@ export default class Bots extends View {
     this.page = null;
     for (const input of [this.newId, this.newName, this.newAbout, this.newModel]) input.set_value("");
     this.draft = { ...BLANK, main: kind === "bot" && Boolean(main) };
+    // The person may have added a program since the daemon was last asked which there are.
+    if (kind === "bot" && this.known()) cx.spawn(async (cx) => {
+      const { harnesses } = await this.botd(["harness", "list"]).catch(() => ({}));
+      if (harnesses) this.store.harnesses = this.harnesses = harnesses;
+      cx.notify();
+    });
     if (this.draft.main && !this.bots.some((bot) => bot.id === "assistant")) this.newId.set_value("assistant");
     this.newName.focus();
     cx.notify();
@@ -870,7 +958,7 @@ export default class Bots extends View {
   }
 
   dot(t, word) {
-    return div().flex_none().size(8).rounded(4).bg(t[word] ?? t.dim)
+    return div().flex_none().size(8).rounded(4).bg(word === "error" ? t.blocked : t[word] ?? t.dim)
       .when(word === "working", (el) => el.loop("opacity", { from: 0.4, to: 1, period: 1200 }));
   }
 
@@ -943,7 +1031,7 @@ export default class Bots extends View {
     const waiting = (bot.queue?.queued ?? 0) + (bot.queue?.delivering ?? 0);
     return this.row(t, { kind: "bot", id: bot.id }, bot.name, this.dot(t, word),
       h_flex().gap(5).items_center().overflow_hidden()
-        .child(div().flex_none().text_size(11).text_color(word === "blocked" ? t.blocked : t.dim).child(WORDS[word]))
+        .child(div().flex_none().text_size(11).text_color(word === "blocked" || word === "error" ? t.blocked : t.dim).child(WORDS[word]))
         .when(Boolean(bot.primary), (el) => el.child(this.badge(t, "main", t.accent)))
         .child(this.badge(t, [bot.harness, bot.model].filter(Boolean).join(" · ")))
         .when(waiting > 0, (el) => el.child(this.badge(t, `${waiting} queued`, t.working)))
@@ -1034,8 +1122,10 @@ export default class Bots extends View {
   botHead(t, bot) {
     const word = this.status(bot.id), terminal = this.terminal(bot.id);
     const starting = this.doing.has(`start:${bot.id}`);
-    const buttons = terminal ? [
-      ...(word === "working" ? [this.button(t, "bots-stop", this.doing.has(`stop:${bot.id}`) ? "Stopping…" : "Stop", (_e, cx) => this.stop(bot, null, cx))] : []),
+    const stops = word === "working" ? [this.button(t, "bots-stop", this.doing.has(`stop:${bot.id}`) ? "Stopping…" : "Stop", (_e, cx) => this.stop(bot, null, cx))] : [];
+    // Without a terminal there is no screen to look at, and nothing to start: its session opens with the next message.
+    const buttons = structured(bot) ? stops : terminal ? [
+      ...stops,
       this.button(t, "bots-peek", this.peeking ? "Hide screen" : "Peek", (_e, cx) => {
         this.peeking = !this.peeking;
         this.screen = null;
@@ -1065,7 +1155,7 @@ export default class Bots extends View {
       return h_flex().id(`bots-member-${id}`).flex_none().h(28).pl(10).pr(4).gap(7).items_center().rounded(14).bg(card(t))
         .child(this.dot(t, word))
         .child(div().text_size(12).text_color(t.foreground).child(`@${id}${room.default_host === id ? " (host)" : ""}`))
-        .child(div().text_size(11.5).text_color(word === "blocked" ? t.blocked : t.muted).child(this.doing.has(`stop:${id}`) ? "stopping…" : WORDS[word]))
+        .child(div().text_size(11.5).text_color(word === "blocked" || word === "error" ? t.blocked : t.muted).child(this.doing.has(`stop:${id}`) ? "stopping…" : WORDS[word]))
         .child(round(UI, t, `bots-stop-${id}`, "mods/bots/stop.svg", "Take back what this room has queued for it and end its turn", (_e, cx) => this.stopMember(room.id, id, cx), { size: 20, glyph: 9, bare: true }))
         .child(round(UI, t, `bots-leave-${id}`, I("x"), `Remove ${id} from the room`, (_e, cx) => this.member(room.id, id, false, cx), { size: 20, glyph: 11, bare: true }));
     };
@@ -1115,6 +1205,24 @@ export default class Bots extends View {
     for (let n = named ? 2 : 1; ; n++) if (!taken.has(`${named || kind}-${n}`)) return `${named || kind}-${n}`;
   }
 
+  /**
+   * The programs a new bot can run on: those of the daemon's list that are installed here, each with
+   * how a bot on it runs. Before the daemon said which there are, the two that always were.
+   */
+  programs() {
+    if (!this.harnesses.length) return FIRST;
+    const here = (one) => !one.built_in || one.id === this.draft.harness || (this.agents.find((agent) => agent.key === one.id)?.installed ?? true);
+    return this.harnesses.filter(here).map((one) => {
+      const apart = runsApart(one);
+      return {
+        id: one.id, name: one.name || one.id, how: apart ? "Without a terminal" : "In a terminal",
+        says: apart ? "It runs without a terminal: its answers, and what it asks before it uses a tool, come to its chat."
+          : one.structured ? "It runs in a terminal of its own. Without one it was not tried with a real account yet; its settings can switch to that."
+            : "It runs in a terminal of its own.",
+      };
+    });
+  }
+
   /** Whether there is enough to make one: a name or an id. */
   ready() {
     return ID.test(this.idOf()) && Boolean(this.newId.value().trim() || this.newName.value().trim()) && !(this.form === "bot" && this.draft.autonomy !== "ask" && !this.draft.folder);
@@ -1136,10 +1244,14 @@ export default class Bots extends View {
       draft.folder = await pickFolder({ prompt: "Work here" }) ?? draft.folder;
       cx.notify();
     }) });
+    const programs = this.programs(), program = programs.find((one) => one.id === draft.harness) ?? { id: draft.harness, name: draft.harness };
+    const runs = dropdown(UI, t, this.menus, "bots-harness", pill(UI, t, "bots-harness", { label: program.name, more: true, tip: "The program it runs on", onClick: (_e, cx) => flip(this.menus, "bots-harness", cx) }),
+      programs.map((one) => ({ key: one.id, label: one.name, note: one.how, on: one.id === draft.harness, pick: (cx) => { draft.harness = one.id; cx.notify(); } })), { width: 270 });
     const who = plate(UI, t).child(row("Name", field(this.newName))).when(bot, (el) => el.child(row("What it does", field(this.newAbout)))).child(row("Id", field(this.newId)))
       .child(wrong ? says("Use 1 to 64 letters, digits, - or _.", true) : says(`${bot ? "It is" : "The room is"} @${id} where it is mentioned. That stays.`));
     const how = plate(UI, t)
-      .child(row("Runs", ...["claude", "codex"].map((name) => this.chip(t, `bots-harness-${name}`, name, choose(() => { draft.harness = name; }), draft.harness === name))))
+      .child(row("Runs", runs))
+      .when(Boolean(program.says), (el) => el.child(says(program.says)))
       .child(row("Model", field(this.newModel)))
       .child(row("Works in", folder))
       .child(row("Asks", ...Object.entries(AUTONOMY).map(([key, [name]]) => this.chip(t, `bots-new-${key}`, name, choose(() => { draft.autonomy = key; }), draft.autonomy === key))))
@@ -1153,7 +1265,7 @@ export default class Bots extends View {
     const members = plate(UI, t).child(row("Members", ...(this.bots.length ? this.bots.map(member) : [div().text_size(12.5).text_color(t.muted).child("Make a bot first, or add them later.")])))
       .when(draft.members.length > 0, (el) => el.child(row("Host", ...[null, ...draft.members].map(host))).child(says("Who gets your messages that mention nobody.")));
     return v_flex().size_full().min_h(0)
-      .when(!this.part, (el) => el.child(this.header(t, bot ? "New bot" : "New room", bot ? "An agent with its own terminal, queue and transcript" : "Several bots and you in one conversation", [])))
+      .when(!this.part, (el) => el.child(this.header(t, bot ? "New bot" : "New room", bot ? "An agent with its own queue and transcript, in a terminal or without one" : "Several bots and you in one conversation", [])))
       .child(v_flex().id("bots-form").flex_1().min_h(0).w_full().overflow_y_scroll().items_center().px(20).pt(14).pb(40)
         .child(v_flex().flex_none().w_full().max_w(520).gap(14)
           .when(Boolean(this.part), (el) => el.child(h_flex().gap(6).justify_center().child(other("bot", "A bot")).child(other("room", "A room of bots")).child(other("channel", "A messenger"))))
@@ -1188,7 +1300,7 @@ export default class Bots extends View {
     const frame = v_flex().id(`bots-${this.part}`).size_full().min_h(0).bg(t.background).text_color(t.foreground)
       .on_size_change((size, cx) => { this.size = size; cx.notify(); });
     if (this.part === "panel") return frame.children(this.page ? [this.page.view(t)] : []).child(this.noticeView(t));
-    const bot = this.selected?.kind === "bot" ? this.selected.id : null, peeking = Boolean(bot) && shared("bots.peek") === bot;
+    const bot = this.selected?.kind === "bot" ? this.selected.id : null, peeking = Boolean(bot) && shared("bots.peek") === bot && !structured(this.item(this.selected));
     if (peeking !== this.peeking) {
       Object.assign(this, { peeking, screen: null });
       toEnd(this.screenScroll);

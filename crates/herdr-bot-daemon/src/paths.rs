@@ -95,6 +95,21 @@ impl BotHome {
         self.root.join(".state")
     }
 
+    /// What all bots have in common. Its dot, too, keeps it apart from bot ids.
+    pub fn shared_dir(&self) -> PathBuf {
+        self.root.join(".shared")
+    }
+
+    /// Harnesses that the person added, one `<id>.json` each.
+    pub fn harness_dir(&self) -> PathBuf {
+        self.shared_dir().join("harnesses")
+    }
+
+    /// What is known of the bots' sessions without a terminal, one `<bot>.json` each.
+    pub fn sessions_dir(&self) -> PathBuf {
+        self.state_dir().join("sessions")
+    }
+
     pub fn ensure(&self) -> io::Result<()> {
         fs::create_dir_all(&self.root)
     }
@@ -212,6 +227,8 @@ mod tests {
         assert_eq!(bot.memory, Path::new("/bots/alpha_1/MEMORY.md"));
         assert_eq!(bot.skills, Path::new("/bots/alpha_1/skills"));
         assert_eq!(home.socket_path(), Path::new("/bots/nightherd-botd.sock"));
+        assert_eq!(home.harness_dir(), Path::new("/bots/.shared/harnesses"));
+        assert!(home.bot(".shared").is_err());
     }
 
     #[test]

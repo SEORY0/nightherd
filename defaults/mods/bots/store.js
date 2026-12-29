@@ -2,7 +2,7 @@
 // copies of this mod that show together: they draw from the same look, so that
 // the daemon is asked once and not by each of them.
 
-const NOTHING = { bots: [], rooms: [], routines: [], tasks: [], connections: [], waiting: [], outgoing: [], problems: [], settings: null, autostart: null, agents: [], library: null };
+const NOTHING = { bots: [], rooms: [], routines: [], tasks: [], connections: [], waiting: [], outgoing: [], approvals: [], problems: [], settings: null, autostart: null, agents: [], library: null, harnesses: null };
 /** A look that takes longer than this belongs to a copy that is gone. */
 const LOST = 15000;
 
@@ -23,8 +23,11 @@ async function ask(botd) {
     // The daemon that runs does not know yet that there are skills for coding work, that such work can go to the cloud, or that bots ask with options to pick from.
     const { coding } = all.settings ?? {}, early = (all.settings && !(coding?.packs && "cloud" in coding)) || all.bots?.some((bot) => bot.open_choices === undefined);
     if (daemon.state === "online" && early) daemon = { state: "old" };
+    // What a bot asks in its terminal can be answered from here only where the keys for yes and no are known: the daemon says which.
+    const asks = (all.bots ?? []).some((bot) => bot.terminal?.status === "blocked");
+    const approvals = asks ? ((await botd(["approval", "list"]).catch(() => null))?.approvals ?? []).filter((one) => one.terminal && one.keys === true) : [];
     return {
-      daemon, waiting, outgoing, bots: all.bots ?? [], rooms: all.rooms ?? [], routines: all.routines ?? [], tasks: all.tasks ?? [],
+      daemon, waiting, outgoing, approvals, bots: all.bots ?? [], rooms: all.rooms ?? [], routines: all.routines ?? [], tasks: all.tasks ?? [],
       connections: all.channels ?? [], problems: all.problems ?? [], settings: all.settings ?? null, autostart: all.autostart ?? null,
     };
   } catch (e) {
@@ -48,7 +51,9 @@ export function lookout() {
     /** Whether somebody should look: it has been a while, less so with work under way. */
     due(now = Date.now()) {
       if (since && now - since < LOST) return false;
-      return now - this.at >= (this.tasks.length > 0 || this.bots.some((bot) => (bot.queue?.queued ?? 0) + (bot.queue?.delivering ?? 0) > 0) ? 2500 : 8500);
+      // A session at work may end its turn, or ask to be allowed something, at any moment.
+      const busy = (bot) => (bot.queue?.queued ?? 0) + (bot.queue?.delivering ?? 0) > 0 || ["working", "blocked"].includes(bot.session?.status);
+      return now - this.at >= (this.tasks.length > 0 || this.bots.some(busy) ? 2500 : 8500);
     },
 
     /** A look of the caller's own: never one that began before what the caller just did. `meet` finds the programs there are. */
@@ -59,6 +64,8 @@ export function lookout() {
       found.agents = agents ?? this.agents;
       // It comes with the program, so once is enough.
       found.library = this.library ?? (found.settings?.coding?.packs ? (await botd(["library", "list"]).catch(() => null))?.packs ?? null : null);
+      // The programs a bot can run on, and how. Asked for again when a bot is made: the person may have added one.
+      found.harnesses = this.harnesses ?? (found.bots ? (await botd(["harness", "list"]).catch(() => null))?.harnesses ?? [] : null);
       if (mine === asked) since = 0;
       // One that began later has already told.
       if (mine < told) return;

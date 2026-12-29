@@ -29,6 +29,7 @@ use crate::rooms::{NewRoomMessage, Via};
 use crate::routines::RunState;
 use crate::store::{Kind, NewMessage, State, Store, new_message_id, validate_text};
 use crate::time;
+use crate::work;
 
 const HOUR_MS: u64 = 3_600_000;
 /// An answer that did not come by then is not waited for.
@@ -42,6 +43,7 @@ const PACE: Duration = Duration::from_millis(1_100);
 /// Of who was not let in, for the person to find an id to allow.
 const SEEN: usize = 10;
 const DEFAULT_OUT: usize = 50;
+const SCREEN: &str = "the bot handed in no answer, so this was taken from the screen of its terminal";
 const UNSURE: &str = "something else was typed into the bot's terminal in between, or its program does not say what it answers";
 /// Tokens that could not be read are looked at again after that.
 const DIAL_AGAIN_MS: u64 = 30_000;
@@ -118,7 +120,7 @@ impl Service {
 
     pub(super) fn channel_link(&self, params: Params) -> Reply {
         params.only(&[
-            "connection", "channel", "thread", "name", "bot", "room", "allow", "mention_only", "notices", "per_hour", "caller",
+            "connection", "channel", "thread", "name", "bot", "room", "allow", "owners", "mention_only", "notices", "per_hour", "caller",
         ])?;
         self.person_only(&params)?;
         let reader = match (params.optional("bot")?, params.optional("room")?) {
@@ -127,13 +129,16 @@ impl Service {
             _ => return Err(ServiceError::new("invalid", "say which bot or which room reads it")),
         };
         let channel = params.text("channel")?;
+        let allow: Vec<String> = params.optional("allow")?.unwrap_or_default();
+        let owners = owners_among(&allow, params.optional("owners")?.unwrap_or_default(), &reader)?;
         let mut store = self.store();
         self.reads(&store, &reader)?;
         let link = Link {
             name: params.optional("name")?.unwrap_or_else(|| channel.to_lowercase()),
             place: Place { channel, thread: params.optional("thread")? },
             reader,
-            allow: params.optional("allow")?.unwrap_or_default(),
+            allow,
+            owners,
             mention_only: params.flag("mention_only")?,
             notices: params.flag("notices")?,
             per_hour: params.optional("per_hour")?.unwrap_or(DEFAULT_PER_HOUR),
@@ -152,16 +157,22 @@ impl Service {
         Ok(json!({ "link": link }))
     }
 
-    /// Who may write there from now on, in place of who could until now.
+    /// Who may write there from now on, in place of who could until now. With
+    /// `owners`, who of them is the person; without, those who still may write stay it.
     pub(super) fn channel_allow(&self, params: Params) -> Reply {
-        params.only(&["name", "allow", "caller"])?;
+        params.only(&["name", "allow", "owners", "caller"])?;
         self.person_only(&params)?;
         let name = params.text("name")?;
         let allow: Vec<String> = params.optional("allow")?.unwrap_or_default();
+        let owners: Option<Vec<String>> = params.optional("owners")?;
         let mut store = self.store();
         let mut connection = store.channels.named(&name)?.0.clone();
         let mut changed = None;
         for link in connection.links.iter_mut().filter(|l| l.name == name) {
+            link.owners = match &owners {
+                Some(owners) => owners_among(&allow, owners.clone(), &link.reader)?,
+                None => link.owners.iter().filter(|id| allow.contains(id)).cloned().collect(),
+            };
             link.allow = allow.clone();
             changed = Some(link.clone());
         }
@@ -356,6 +367,7 @@ impl Service {
             Err(e) => return turn_away(&e.message),
             Ok(()) => {}
         }
+        let new = known.is_none();
         let received = known.unwrap_or_else(|| Received {
             id: new_message_id(now),
             outer_id: message.id.clone(),
@@ -369,6 +381,28 @@ impl Service {
         });
         if !store.channels.received(&connection.id).iter().any(|r| r.id == received.id) {
             store.channels.save_received(&connection.id, received.clone(), now)?;
+        }
+        // The person's own word to stop, to a bot with something to stop, is
+        // not for the bot to read: the bot is stopped, and they are told how it went.
+        if let (Reader::Bot(bot), true, true) = (&link.reader, new, link.owners.contains(&message.from) && work::asks_to_stop(&message.text)) {
+            drop(store);
+            if self.has_work(bot) {
+                self.store().channels.close(&received.id, now)?;
+                let asked = format!("You asked to stop, in {}.", link.name);
+                let text = self.stop_for(bot, &asked)?;
+                let new = NewOutgoing {
+                    key: Some(format!("stop:{}", received.id)),
+                    connection: connection.id.clone(),
+                    link: link.name.clone(),
+                    to: message.reply_to.clone(),
+                    bot: Some(bot.clone()),
+                    text,
+                    reason: None,
+                };
+                self.queue_out(&mut self.store(), new)?;
+                return Ok(());
+            }
+            store = self.store();
         }
         // Also for one that is known: a crash may have come between the two logs. Under the same id it is there once.
         let title = connection.messenger.title();
@@ -463,6 +497,9 @@ impl Service {
         };
         let reason = if answer.failed {
             Some("the turn ended in an error, and this is what it said".into())
+        } else if answer.screen {
+            // Never sent by itself: it may hold anything that the terminal showed.
+            Some(SCREEN.into())
         } else if !answer.sure {
             Some(UNSURE.into())
         } else {
@@ -683,6 +720,17 @@ impl Service {
         });
         adapter
     }
+}
+
+/// The owners of a link, who all may write there. Only a bot can be stopped.
+fn owners_among(allow: &[String], owners: Vec<String>, reader: &Reader) -> Result<Vec<String>, ServiceError> {
+    if let Some(other) = owners.iter().find(|id| !allow.contains(id)) {
+        return Err(ServiceError::new("invalid", format!("{other} is not among those who may write there")));
+    }
+    if !owners.is_empty() && matches!(reader, Reader::Room(_)) {
+        return Err(ServiceError::new("invalid", "a room has no owner to stop it for; name owners where a bot reads"));
+    }
+    Ok(owners)
 }
 
 pub(super) fn for_the_person(out: &Outgoing) -> bool {

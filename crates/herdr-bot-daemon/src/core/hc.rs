@@ -10,7 +10,17 @@
 //! | | or with `--parent <terminal> [--outlive-parent]` |
 //! | send | `hc send --json [--if idle] -- <terminal> <text>` |
 //! | kill | `hc kill --json <terminal>` |
+//! | read | `hc read --json --lines <n> <terminal>` |
+//! | keys | `hc keys --json <terminal> <key>...` |
+//! | interrupt | `hc interrupt --json --timeout <s> <terminal>` |
+//! | wait | `hc wait --json [--output <text>] --timeout <s> <terminal>` |
+//! | put | `hc put --json <terminal> <file>` |
+//! | processes | `hc ls --json`, or the first line of `hc events --json` |
 //! | watch | `hc events --json` |
+//!
+//! The app supports cores down to 0.1.11. One that lacks a command answers
+//! with an error that is no JSON, which is a plain failure here: whoever asked
+//! does without.
 
 use serde_json::Value;
 use std::env;
@@ -22,7 +32,10 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use super::{CoreClient, CoreError, CoreEvent, CoreInfo, Launch, Seen, Status, Terminal, TerminalRecord, is_bare_shell};
+use super::{
+    CoreClient, CoreError, CoreEvent, CoreInfo, Interrupted, Launch, Report, Screen, Seen, Status, Terminal, TerminalRecord, Waited,
+    is_bare_shell,
+};
 use crate::process::{self, Output};
 
 /// Long enough for hc to start a stopped core.
@@ -89,6 +102,28 @@ impl HcCli {
     }
 }
 
+impl HcCli {
+    /// All terminals as `hc events --json` shows them when it begins: its first line.
+    fn snapshot(&self) -> Result<Value, CoreError> {
+        let hc = self.locate()?.hc;
+        let unavailable = |e: io::Error| CoreError::Unavailable(format!("cannot run hc: {e}"));
+        let mut command = command(&hc, &["events".into(), "--json".into()]);
+        process::hide_console(&mut command);
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut child = command.spawn().map_err(unavailable)?;
+        let mut lines = BufReader::new(child.stdout.take().expect("it is piped")).lines();
+        // On a thread, so that an hc that says nothing is ended instead of waited for.
+        let (sender, first) = std::sync::mpsc::channel();
+        std::thread::spawn(move || drop(sender.send(lines.next())));
+        let line = first.recv_timeout(CALL_TIMEOUT);
+        let _ = child.kill();
+        let _ = child.wait();
+        let line = line.ok().flatten().and_then(Result::ok);
+        let line = line.ok_or_else(|| CoreError::Failed("hc events said nothing".into()))?;
+        serde_json::from_str(&line).map_err(|e| CoreError::Failed(format!("hc answered something unexpected: {e}")))
+    }
+}
+
 impl CoreClient for HcCli {
     fn probe(&self) -> Result<CoreInfo, CoreError> {
         let info = self.locate()?;
@@ -128,6 +163,62 @@ impl CoreClient for HcCli {
     fn kill(&self, address: &str) -> Result<(), CoreError> {
         let args = ["kill", "--json", address].map(OsString::from);
         self.call(args.into(), CALL_TIMEOUT).map(drop)
+    }
+
+    fn processes(&self) -> Result<Vec<super::Process>, CoreError> {
+        let list = self.call(["ls", "--json"].map(OsString::from).into(), CALL_TIMEOUT)?;
+        let known = processes(&list);
+        if !known.is_empty() || list["terminals"].as_array().is_none_or(Vec::is_empty) {
+            return Ok(known);
+        }
+        // The list of 0.1.23 has neither processes nor labels. What `events`
+        // begins with has both, for all terminals at once.
+        Ok(processes(&self.snapshot()?))
+    }
+
+    fn read(&self, address: &str, lines: usize) -> Result<Screen, CoreError> {
+        let lines = lines.to_string();
+        let args = ["read", "--json", "--lines", &lines, address].map(OsString::from);
+        let read = self.call(args.into(), CALL_TIMEOUT)?;
+        let text = read["text"].as_str().map(str::to_owned);
+        let text = text.ok_or_else(|| CoreError::Failed("hc read gave no text".into()))?;
+        Ok(Screen { text, complete: read["complete"] != false })
+    }
+
+    fn keys(&self, address: &str, keys: &[String]) -> Result<(), CoreError> {
+        let mut args: Vec<OsString> = ["keys", "--json", "--", address].map(OsString::from).into();
+        args.extend(keys.iter().map(OsString::from));
+        self.call(args, CALL_TIMEOUT).map(drop)
+    }
+
+    fn interrupt(&self, address: &str, timeout: Duration) -> Result<Interrupted, CoreError> {
+        let seconds = timeout.as_secs().max(1).to_string();
+        let args = ["interrupt", "--json", "--timeout", &seconds, address].map(OsString::from);
+        let done = self.call(args.into(), timeout + CALL_TIMEOUT)?;
+        Ok(interrupted(&done))
+    }
+
+    fn wait(&self, address: &str, output: Option<&str>, timeout: Duration) -> Result<Waited, CoreError> {
+        let seconds = timeout.as_secs().max(1).to_string();
+        let mut args = vec!["wait", "--json", "--timeout", &seconds];
+        if let Some(output) = output {
+            args.extend(["--output", output]);
+        }
+        args.push(address);
+        let args = args.into_iter().map(OsString::from).collect();
+        let waited = self.call(args, timeout + CALL_TIMEOUT)?;
+        Ok(Waited {
+            ended: waited["ended"] == true,
+            reason: waited["reason"].as_str().unwrap_or_default().to_owned(),
+            status: Status::from_word(waited["status"].as_str()),
+        })
+    }
+
+    fn put(&self, address: &str, file: &Path) -> Result<PathBuf, CoreError> {
+        let args = ["put".into(), "--json".into(), address.into(), file.as_os_str().to_owned()];
+        let put = self.call(args.into(), SEND_TIMEOUT)?;
+        let path = put["path"].as_str().map(PathBuf::from);
+        path.ok_or_else(|| CoreError::Failed("hc put did not say where the file is".into()))
     }
 
     fn watch(&self, each: &mut dyn FnMut(Option<CoreEvent>) -> bool) -> Result<(), CoreError> {
@@ -200,15 +291,61 @@ fn first_terminal(list: &Value) -> Option<Terminal> {
     })
 }
 
-/// The parts of `hc get --json` that say whose a terminal is.
+/// The live terminals of `hc ls --json` that say which process they run, with their labels.
+fn processes(list: &Value) -> Vec<super::Process> {
+    let terminals = list["terminals"].as_array().into_iter().flatten();
+    // Those of other machines are `machine/t7`, and their processes are not here.
+    let here = |t: &&Value| t["address"].as_str().is_some_and(|address| !address.contains('/'));
+    let live = terminals.filter(|t| t["state"] == "live").filter(here);
+    live.filter_map(|t| {
+        let pid = u32::try_from(t["pid"].as_u64()?).ok().filter(|pid| *pid > 1)?;
+        let labels = t["labels"].as_object()?.iter();
+        Some((pid, labels.filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect()))
+    })
+    .collect()
+}
+
+/// What `hc interrupt --json` says came of it. A word nobody knows is no proof that it stopped.
+fn interrupted(done: &Value) -> Interrupted {
+    match done["outcome"].as_str() {
+        Some("stopped") => Interrupted::Stopped,
+        Some("exited") => Interrupted::Exited,
+        Some("still_working") => Interrupted::StillWorking,
+        _ => Interrupted::Unknown,
+    }
+}
+
+/// What a terminal's record says of its program's work. The status is a word
+/// alone in older cores, and an object with more in newer ones.
+fn report(terminal: &Value) -> (Status, Report) {
+    let status = &terminal["status"];
+    let word = status.as_str().or_else(|| status["state"].as_str());
+    let text = |value: &Value| value.as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned);
+    let report = Report {
+        // Older cores do not say whether it ever reported: a word is proof enough.
+        reported: terminal["reported"].as_bool().unwrap_or(word.is_some()),
+        kind: text(&status["kind"]),
+        progress: status["progress"].as_u64().map(|progress| progress.min(100) as u8),
+        // The program's own word for what it is at, else what it named its window.
+        title: text(&status["title"]).or_else(|| text(&terminal["title"])),
+        msg: text(&status["msg"]),
+        pid: terminal["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()).filter(|pid| *pid > 1),
+    };
+    (Status::from_word(word), report)
+}
+
+/// The parts of `hc get --json` that say whose a terminal is, and what it is at.
 fn record(terminal: &Value) -> TerminalRecord {
     let labels = terminal["labels"].as_object().into_iter().flatten();
     let argv = terminal["argv"].as_array().into_iter().flatten();
     let argv: Vec<_> = argv.filter_map(|arg| arg.as_str().map(str::to_owned)).collect();
+    let (status, report) = report(terminal);
     TerminalRecord {
         labels: labels.filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect(),
         parent: terminal["parent"].as_str().map(str::to_owned),
         bare_shell: is_bare_shell(&argv) && terminal["foreground"]["pid"] == terminal["pid"],
+        status,
+        report,
     }
 }
 
@@ -484,6 +621,13 @@ case "$1" in
   ls) echo '{"terminals":[{"address":"t3","state":"live","status":"idle"}]}' ;;
   run) echo '{"address":"t4","state":"live"}' ;;
   send) echo '{"error":{"kind":"blocked","message":"t3 is blocked","hint":""}}' >&2; exit 9 ;;
+  read) printf '%s\n' '{"complete":true,"how":"history","text":"ready\n> hi"}' ;;
+  keys) echo '{"status":null,"turn":0}' ;;
+  interrupt) echo '{"key":"ctrl+c","outcome":"unknown"}' ;;
+  wait) echo '{"children":[],"ended":true,"reason":"status","status":"idle","terminal":"t3","turn":1}' ;;
+  put) echo '{"bytes":3,"path":"/core/files/t3/note.txt"}' ;;
+  events) echo '{"seq":1,"terminals":[{"address":"t3","state":"live","pid":4242,"labels":{"herdr.bot":"a"}}]}'; sleep 5 ;;
+  resume) echo "error: unrecognized subcommand 'resume'" >&2; exit 2 ;;
 esac
 "#;
         // Copied by another process: a write handle here could leak into a
@@ -510,6 +654,50 @@ esac
         let log = std::fs::read_to_string(tmp.path().join("hc.log")).unwrap();
         assert!(log.contains("--label\nherdr.bot=a\n"), "{log}");
         assert!(log.ends_with("--if\nidle\n--\nt3\nhello there\n"), "{log}");
+
+        // What a terminal shows, keys, the stop key, a wait and a file beside it.
+        assert_eq!(hc.read("t3", 40).unwrap(), Screen { text: "ready\n> hi".into(), complete: true });
+        hc.keys("t3", &["esc".into(), "ctrl+c".into()]).unwrap();
+        assert_eq!(hc.interrupt("t3", Duration::from_secs(3)).unwrap(), Interrupted::Unknown);
+        let waited = hc.wait("t3", Some("> "), Duration::from_secs(2)).unwrap();
+        assert_eq!((waited.ended, waited.reason.as_str(), waited.status), (true, "status", Status::Idle));
+        assert_eq!(hc.put("t3", Path::new("/tmp/note.txt")).unwrap(), PathBuf::from("/core/files/t3/note.txt"));
+        // The list has no processes, so they are taken from what `events` begins with.
+        assert_eq!(hc.processes().unwrap(), [(4242, [("herdr.bot".to_owned(), "a".to_owned())].into())]);
+        let log = std::fs::read_to_string(tmp.path().join("hc.log")).unwrap();
+        for line in [
+            "read\n--json\n--lines\n40\nt3\n",
+            "keys\n--json\n--\nt3\nesc\nctrl+c\n",
+            "interrupt\n--json\n--timeout\n3\nt3\n",
+            "wait\n--json\n--timeout\n2\n--output\n> \nt3\n",
+            "put\n--json\nt3\n/tmp/note.txt\n",
+        ] {
+            assert!(log.contains(line), "{line:?} is not in {log}");
+        }
+        // A command that this core does not have is a failure, and nothing worse.
+        let missing = hc.call(vec!["resume".into()], CALL_TIMEOUT);
+        assert!(matches!(missing, Err(CoreError::Failed(_))), "{missing:?}");
+    }
+
+    #[test]
+    fn a_terminals_record_says_what_its_program_is_at() {
+        // As hc 0.1.23 shows a program that reports.
+        let blocked = json!({"address": "t3", "pid": 204284, "reported": true, "title": "", "labels": {"herdr.bot": "a"},
+            "status": {"app": "fake", "state": "blocked", "kind": "permission", "msg": "May I run make?", "progress": 40, "title": "Building"}});
+        let record = record(&blocked);
+        assert_eq!(record.status, Status::Blocked);
+        let report = Report { reported: true, kind: Some("permission".into()), progress: Some(40), title: Some("Building".into()),
+            msg: Some("May I run make?".into()), pid: Some(204284) };
+        assert_eq!(record.report, report);
+        // One that says nothing, and what an older core shows of one that does.
+        let silent = super::record(&json!({"address": "t1", "pid": 7, "reported": false, "status": null, "title": "vim"}));
+        assert_eq!((silent.status, silent.report.reported, silent.report.title.as_deref()), (Status::Unknown, false, Some("vim")));
+        let old = super::record(&json!({"address": "t1", "status": "working"}));
+        assert_eq!((old.status, old.report.reported, old.report.pid), (Status::Working, true, None));
+        for (word, outcome) in [("stopped", Interrupted::Stopped), ("exited", Interrupted::Exited), ("still_working", Interrupted::StillWorking),
+            ("unknown", Interrupted::Unknown), ("something-new", Interrupted::Unknown)] {
+            assert_eq!(interrupted(&json!({"key": "esc", "outcome": word})), outcome);
+        }
     }
 
     #[cfg(unix)]

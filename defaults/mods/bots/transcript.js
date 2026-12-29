@@ -105,6 +105,40 @@ export function fromChannel(message) {
   }
 }
 
+/** Whether a bot runs without a terminal: the daemon keeps a session with its harness, and says what that is at. */
+export const structured = (bot) => ["structured", "acp"].includes(bot?.driver);
+
+/** What a bot without a terminal is at, in the words of the lists. A session that was closed, or is not open yet, opens with the next message: the bot is there. */
+export function sessionWord(session) {
+  const { status } = session ?? {};
+  return ["working", "blocked", "error"].includes(status) ? status : "idle";
+}
+
+/** Whether a new bot on this harness runs without a terminal unless the person says otherwise: where that was tried with a real account. */
+export const runsApart = (harness) => Boolean(harness?.structured) && harness.verified === "live";
+
+/** How a stop went, as the daemon answers it: `bad` unless it confirms that all of it has stopped, and then what remains is said. */
+export function stopSaid(report) {
+  const count = (n, one, many) => (n > 0 ? `${n} ${n === 1 ? one : many}` : null);
+  const parts = [count(report?.turns, "turn", "turns"), count(report?.tasks, "job", "jobs"), count(report?.runs, "routine run", "routine runs"), count(report?.messages, "waiting message", "waiting messages")].filter(Boolean);
+  const done = parts.length ? `Stopped: ${parts.join(", ")}.` : "Nothing was running.";
+  const left = (report?.remaining ?? []).map((one) => {
+    const what = one.kind === "turn" ? `the turn of @${one.bot}` : `${one.kind === "cloud_task" ? "the job in the cloud" : "the job"} ${one.title || one.id || ""}`.trimEnd();
+    return one.why ? `${what} (${one.why})` : what;
+  });
+  if (report?.stopped === true && !left.length) return { text: done, bad: false };
+  return { text: `${parts.length ? `${done} ` : ""}Not confirmed as stopped: ${left.join("; ") || "the daemon did not say what"}.`, bad: true };
+}
+
+/** What the daemon tells the person in a bot's chat: a name for it, and its words without the mark that it is the daemon's. */
+export function noticeOf(text) {
+  const said = String(text ?? "").replace(/^\[nightherd\]\s*/, "");
+  if (/ now runs without a terminal\b/.test(said)) return { title: "Runs without a terminal now", text: said, bad: false };
+  if (/\bNot confirmed as stopped:/.test(said)) return { title: "Not everything stopped", text: said, bad: true };
+  if (/\b(Stopped: |Nothing was running\.)/.test(said)) return { title: "Stopped", text: said, bad: false };
+  return { title: "A note", text: said, bad: false };
+}
+
 /** Whether a question with options still waits for the person. */
 export const waits = ({ choice }) => Boolean(choice) && !choice.picked && !choice.over;
 
@@ -138,6 +172,8 @@ export function items(entries) {
       } else {
         const room = fromRoom(message), task = outgoing ? null : fromTask(message) ?? fromAnswer(message) ?? fromRoutine(message) ?? fromChannel(message);
         item = { id, key: message.client_id ?? null, kind: message.kind, from: message.from, to: message.bot, room: room?.room ?? null, title: task?.title, text: room?.text ?? task?.text ?? message.text, coding: Boolean(task?.coding), cloud: task?.cloud, at, outgoing, steps: [] };
+        // An answer that the bot did not hand in: the daemon read it off its terminal.
+        if (message.screen) item.screen = true;
         // As the daemon has it: whatever the person writes next is the answer to what was asked before.
         if (message.kind === "message") for (const one of all.values()) if (waits(one)) one.choice.over = true;
       }

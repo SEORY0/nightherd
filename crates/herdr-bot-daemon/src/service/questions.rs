@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
 use super::Service;
+use crate::config::Driver;
 use crate::core::{BOT_LABEL, Status, TASK_LABEL};
 use crate::registry;
 use crate::store::Store;
@@ -55,7 +56,13 @@ impl Service {
             }
             let mut wait = if silent { SILENT_MS } else { ASKS_MS };
             let (key, bot, name) = if let Some(id) = terminal.labels.get(BOT_LABEL) {
-                let Ok(config) = registry::load(&self.home, id) else { continue };
+                let Ok(config) = registry::load(&self.home, id) else {
+                    continue;
+                };
+                // A terminal left from before the bot ran without one. What it asks comes by its session.
+                if config.driver.is_some_and(Driver::structured) {
+                    continue;
+                }
                 // Without messages it has nothing to begin, and a program of the
                 // person's own may never say what it is at.
                 let counts = store.counts(Some(id));

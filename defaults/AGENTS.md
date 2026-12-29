@@ -1226,6 +1226,46 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   Skills come with the app in packs (`everyday`, `grok-build`, `pstack`; `nightherd-botd library list`): the person
   switches them on for a bot in the Library beside its chat (`bot update <bot> --packs`), and for coding work with
   `settings set coding-packs`. A message to a bot that begins with `/<skill>` has it use that one.
+  `nightherd-botd harness list` has the agent programs the bots' daemon knows and how far each was tried.
+  The person can add one as `.shared/harnesses/<id>.json` in the bots' home, such as
+  `{"name": "Mine", "argv": ["mine"], "structured": {"protocol": "acp", "argv": ["mine", "acp"]}}`.
+  A bot runs on any of them (`bot create <id> --harness <name>`), and `--driver structured|acp|terminal` says how:
+  without a terminal, in a session the daemon keeps, or typed to in a terminal. Only the person sets the driver.
+  Without it claude bots run without a terminal and the others in one; `bot update <id> --driver terminal` goes back,
+  as does "Runs in" in the bot's settings beside its chat.
+  `bot status <id>` has the session (`idle`, `working`, `blocked`, `error`, `exited`, `none`). What such a bot's
+  harness asks before it uses a tool waits in `nightherd-botd approval list`; `approval allow|deny <id>` is the
+  person's alone: leave it to them. They see it in the bot's chat and under "Needs you" on the first page, with
+  Allow and Deny.
+  A bot in a terminal can run any program, also one that reports no status: the daemon then follows its turns
+  itself, and `bot status <id>` says where the status comes from (`reported`, `tracked`, or `inferred` from a
+  screen that stood still), with the program's `title`, `msg` and `progress` if it has them. A turn that ends
+  without an answer leaves what the terminal showed, marked as taken from the screen; that is never sent to a
+  channel or another bot by itself. What the person writes reaches a bot at work at once, into its work or after
+  stopping it (claude is stopped for it, in a terminal as without one); a message too long to type (up to 256 KiB) arrives as a file to read. In the harness file,
+  `"terminal": {"ready": "^> ?$", "stop_keys": ["esc"], "resume_args": ["--resume", "{session}"],
+  "mcp_config_option": "--mcp-config", "steer_while_working": true, "approval_keys": {"allow": ["y"], "deny": ["n"]}}`
+  says how a program behaves there; all are optional. A bot that waits in its terminal shows in `approval list`
+  as `terminal:<bot>`; with `approval_keys` the window answers it with Allow and Deny too, and else the person
+  answers in the terminal. `bot update <id> --reply-tools` (the person's alone, also a switch in the bot's settings) lets a bot whose program has no MCP
+  call harmless tools from a block in its answer: a fence named `nightherd-tool` with
+  `{"tool": "list_bots", "arguments": {}}` in it.
+  A bot uses the daemon's tools (`task`, `ask_bot`, `ask_person`, `remember`, `read_skill`...) through its harness, or
+  from its shell: `nightherd-botd tool list`, then `nightherd-botd tool <name> --json '<arguments>'` or with
+  `<argument>=<value>` words. `nightherd-botd reply <text>` hands in the answer of its turn, for a bot whose program
+  does not report it. Both act for the bot that runs them; `--bot <id>` is for the person. The daemon knows a bot by
+  its process, so what is the person's (settings, approvals, another bot's files, writing as the person) is refused
+  to it and noted in `.state/refused.jsonl` of the bots' home.
+  `nightherd-botd bot stop <id>` stops all of a bot's work for good: its turn, its subagents and coding jobs, the
+  runs of its routines (the routines stay), what waits for it, and what it handed to other bots with all they
+  started for it; what those bots do for themselves goes on. It answers when that is confirmed, and says what
+  is not (a cloud session cannot be stopped from here). Stop in the window is this command. A message to the bot that is only `stop`, `stop all`,
+  `멈춰` or `그만` does the same while the bot has something to stop, as does that word from an owner of a
+  channel (`channel link ... --owner <id,...>`). A bot stops its own work with the tool `stop_all`, never
+  another bot's. `bot interrupt <id>` stops only the turn under way, and `room stop <room> <bot> --interrupt`
+  the turn that a message of the room began.
+  Every bot is told how to work before anything else. The person can replace that text for all bots with
+  `.shared/prompts/base.md` in the bots' home; `nightherd-botd bot context <id>` shows what a bot is told.
   What a bot asks with answers to pick from is a card in its chat (`nightherd-botd choice list` has those that
   wait). Answering is the person's: leave it to them.
   A bot is drawn as a shape in a color whose eyes show what it is at. Clicking the picture beside its chat changes

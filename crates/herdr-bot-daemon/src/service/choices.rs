@@ -159,6 +159,24 @@ impl Service {
     }
 }
 
+/// Questions as a harness asks them by itself: claude says `multiSelect` for `several`.
+pub(super) fn checked_questions(
+    questions: Vec<Value>,
+) -> Result<Vec<(String, Choice)>, ServiceError> {
+    if questions.is_empty() {
+        return Err(invalid("there is no question"));
+    }
+    let asked = questions.into_iter().map(|mut question| {
+        if let Some(several) = question.get("multiSelect").cloned() {
+            question["several"] = several;
+        }
+        let question = json!({ "question": question["question"], "options": question["options"], "several": question["several"] == true });
+        let asked: Asked = serde_json::from_value(question).map_err(|e| invalid(format!("it has no answers to pick from ({e})")))?;
+        checked(asked)
+    });
+    asked.collect()
+}
+
 /// As the window shows it, from A.
 fn letter(n: usize) -> char {
     char::from(b'A' + n.min(25) as u8)

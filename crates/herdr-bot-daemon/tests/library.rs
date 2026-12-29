@@ -148,7 +148,9 @@ fn only_the_person_switches_packs() {
     let kept = rig.ok("bot.update", json!({"id": "a", "packs": ["pstack", "tomorrow"]}));
     assert_eq!(kept["bot"]["packs"], json!(["pstack", "tomorrow"]));
     assert_eq!(rig.ok("bot.update", json!({"id": "a", "packs": []}))["bot"].get("packs"), None);
-    assert_eq!(rig.told("a"), "");
+    // What is left is what every bot is told.
+    let left = rig.told("a");
+    assert!(left.starts_with("# How you work") && !left.contains("# Your skills"), "{left}");
 }
 
 #[test]

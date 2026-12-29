@@ -51,6 +51,9 @@ $HERDR_BOT_HOME/
   <id>/
     bot.json            settings (the truth about which bots exist)
     SOUL.md  MEMORY.md  skills/
+  .shared/              what all bots have in common; no bot id begins with a dot
+    harnesses/<id>.json agent programs that the person added (Phase 16)
+    prompts/base.md     the person's own words for how every bot works (Phase 16)
   .state/               the daemon's own; the dot keeps it apart from bot ids
     lock                held by the one process that owns the store
     messages/<id>.jsonl one bot's transcript and queue
@@ -58,6 +61,8 @@ $HERDR_BOT_HOME/
     rooms/<id>.jsonl    a room's transcript (Phase 2)
     changes/<id>.jsonl  every change to a bot's persona, memory and skills (Phase 3)
     context/<id>.*      what a bot's terminal was told of them (Phase 3)
+    ep/<key>.sock       the endpoint of one bot's session, while it runs (Phase 16)
+    refused.jsonl       what a bot asked for that is not a bot's (Phase 16)
     tasks/<id>.jsonl    the jobs a bot handed to subagents (Phase 4)
     routines/<id>.jsonl what a bot does by itself, and its runs (Phase 5)
     channels/<id>.json  a connection to a messenger, with its links (Phase 6)
@@ -105,8 +110,8 @@ States: `queued` → `delivering` → `delivered` or `failed`. A queued room mes
 `cancelled` (see Phase 2); `queue list` shows those only with `--all`.
 
 - A prompt is typed only when the bot's terminal says `idle` or `done`. Never while it is
-  `working`, `blocked`, in `error`, or reports nothing (`unknown`). A program that does not report its status
-  (OSC 7501) therefore never gets messages.
+  `blocked` or in `error`, and while it is `working` only what the person writes (Phase 16, "Bots in a terminal").
+  For a program that does not report its status (OSC 7501) the daemon follows the turn itself, see there.
 - Messages go in order, one per turn. The daemon looks every 2 seconds.
 - Sending a known `message_id`, or a `client_id` known from the same sender, returns the
   first record with `duplicate: true`.
@@ -135,7 +140,13 @@ the `CoreClient` trait, and tests use one in memory. A bot's terminal has the la
 | send a prompt | `hc send --json [--if idle] -- <terminal> <text>` |
 | start a subagent's | the same with `--parent <terminal> [--outlive-parent]` for `--no-parent`, without `--keep` |
 | end one | `hc kill --json <terminal>` |
-| whose a terminal is | `hc get --json <terminal>` |
+| whose a terminal is, and what its program says of its work | `hc get --json <terminal>` |
+| what it shows | `hc read --json --lines <n> <terminal>` |
+| press keys | `hc keys --json -- <terminal> <keys...>` |
+| stop its work | `hc interrupt --json --timeout <s> <terminal>` |
+| wait for its work to end | `hc wait --json [--output <text>] --timeout <s> <terminal>` |
+| a file beside it | `hc put --json <terminal> <file>` |
+| which process each terminal runs | `hc ls --json`, or what `hc events --json` begins with (0.1.23 lists neither processes nor labels) |
 | check core | `hc --version`, `hc server status --json` |
 
 hc is `--hc`, else `$HERDR_BOT_HC`, else found on PATH and in the usual install places.
@@ -158,12 +169,12 @@ failure `{"ok":false,"error":"…","code":"not_found"}`. Unknown parameters are 
 | --- | --- | --- |
 | `ping` | | `pong` |
 | `status` | | `version`, `pid`, `home`, `endpoint`, `bots`, `rooms`, `problems`, `queue`, `core` |
-| `bot.create`, `bot.update` | `id`, `name`, `harness`, `command`, `model`, `autonomy`, `working_directory`, `labels`, `memory_updates`, `reflect_every`, `about`, `color`, `shape`, `caller` | `bot` |
+| `bot.create`, `bot.update` | `id`, `name`, `harness`, `driver` (Phase 16), `command`, `model`, `autonomy`, `working_directory`, `labels`, `memory_updates`, `reflect_every`, `about`, `color`, `shape`, `caller` | `bot` |
 | `bot.list` | | `bots`, `problems` |
 | `bot.show` | `id` | `bot` |
 | `bot.delete` | `id`, `kill_terminal` | `deleted`, `killed_terminal` |
-| `bot.status` | `id` | `id`, `terminal` |
-| `bot.start` | `id`, `restart` | `id`, `terminal`, `started` |
+| `bot.status` | `id` | `id`, `driver`, `terminal`, `session` (Phase 16) |
+| `bot.start` | `id`, `restart` | `id`, `driver`, `terminal`, `session`, `started` |
 | `message.send` | `bot`, `text`, `client_id`, `message_id`, `deliver` | `message`, `duplicate`, `delivery` |
 | `dm` | `from`, `to`, `ask` (Phase 11), and as above | the same |
 | `queue.list` | `bot`, `all` | `messages` |
@@ -175,7 +186,7 @@ Bots in answers also have `message_count`, `pending_changes`, `open_choices` (Ph
 
 A dm is typed as `[dm from <id>] <text>` and is in both bots' transcripts. In history, only
 the first entry of a message (`queued` or `sent`) carries its text. A message has at most 24,000 bytes, since hc takes
-it as a command line argument.
+it as a command line argument. For a bot without a terminal (Phase 16) it is 256 KiB.
 
 ### Command line
 
@@ -276,7 +287,8 @@ Answers show each target with a `state`: that of its delivery (`queued`, `delive
 
 `room stop <room> <bot>` cancels what the room still has queued for the bot, and answers with its terminal.
 Leaving the room and deleting it cancel too. A message being typed at that moment may still arrive,
-but is cancelled instead of tried again if that fails. A turn already under way goes on; the daemon does not interrupt a program.
+but is cancelled instead of tried again if that fails. A turn already under way goes on, unless `--interrupt` is given: then the turn that a message of the room began in the
+bot is stopped too (Phase 16, "Stopping a bot"), and one that something else began is left alone.
 
 ### Room IPC
 
@@ -289,7 +301,7 @@ but is cancelled instead of tried again if that fails. A turn already under way 
 | `room.delete` | `id` | `deleted` |
 | `room.member.add` | `room`, `bot` | `room` |
 | `room.member.remove` | `room`, `bot` | `room`, `cancelled` |
-| `room.member.stop` | `room`, `bot` | `room`, `bot`, `cancelled`, `terminal` |
+| `room.member.stop` | `room`, `bot`, `interrupt` | `room`, `bot`, `cancelled`, `terminal`, `stopped` (`idle`, `turn` or `killed` with `interrupt`) |
 | `room.send` | `room`, `text`, `from` (`user`), `hop`, `turn_id`, `client_id`, `message_id` | `message`, `duplicate`, `routed`, `blocked` |
 | `room.history` | `room`, `limit` (100), `before` (a `seq`) | `room`, `messages` |
 
@@ -336,7 +348,8 @@ The default layout shows it (Phase 9). In others, open it with **Bots** or **Bot
 - **Unread** counts are kept as the shared value `bots.seen`, per app home, so every view of the mod agrees on them.
 - **Enter** sends, **Shift+Enter** starts a new line. What is sent shows in the chat at once and goes out in order, while the next can be written. What got no answer
   and is not in the log either is back where it was written, and sending it again uses the same `client_id`.
-- **Stop** ends the turn that a bot is at (`hc interrupt`). On a member of a room it runs `room stop` first, which takes back what the room has queued for it.
+- **Stop** stops all that a bot is at (`bot stop`, since Phase 16; before that it ended the turn with `hc interrupt`). On a member of a room it is `room stop --interrupt`, which
+  takes back what the room has queued for it and ends the turn that a message of the room began.
 - **Approvals** are answered in the terminal: a blocked bot shows a card that leads there. What a bot asks with answers to pick from is answered in the chat (Phase 15).
 - **No daemon**: lists and history still work, because the CLI then reads the store itself. Nothing is delivered until
   "Start the daemon" (`core ensure`). A missing `nightherd-botd` and other failures are shown in place.
@@ -387,7 +400,8 @@ between `---` lines, then Markdown. A folder that is no such skill is listed und
 
 The daemon puts one text together (`src/context.rs`, `nightherd-botd bot context <id>`): the persona, the memory, the name and description
 of each skill, and how to propose something for the memory. Skills themselves are not in it: the bot reads one with
-`nightherd-botd skill show <bot> <name>` when a job needs it. With no persona, memory or skills there is no text, and nothing is added anywhere.
+`nightherd-botd skill show <bot> <name>` when a job needs it. Since Phase 16 this text always has how every bot works in front and its tools at the end
+(see "What every bot is told" there), so it is never empty.
 
 | | At the start of its terminal | After a change |
 | --- | --- | --- |
@@ -396,7 +410,8 @@ of each skill, and how to propose something for the memory. Skills themselves ar
 | a custom `command` | in front of the first message | the same |
 
 `.state/context/<id>.json` remembers which terminal was told what, so each terminal hears of each state once, also after the
-daemon restarts. It is written only after the message was delivered. A text of more than 6,000 bytes is not typed; the bot is told to read the file.
+daemon restarts. It is written only after the message was delivered. The text is not typed: the bot is told to read the file (since Phase 16; the text
+itself, up to 6,000 bytes, only when the file cannot be written).
 The transcript keeps only the message itself. Two limits: a bot that was running before this hears of its context with the
 next message, and one that was told by a message can lose it when its harness shortens a long conversation. `bot start <id> --restart` tells it again.
 
@@ -519,6 +534,7 @@ only records the job; the daemon looks every 2 seconds at each job that is not o
 ### Tools over MCP
 
 `nightherd-botd mcp <bot>` is a small MCP server on standard input and output. `claude` bots get it with `--mcp-config`, `codex` bots with `-c mcp_servers.herdr=…`; subagents do not.
+The tools themselves are in `src/tools/catalog.rs` since Phase 16, where `nightherd-botd tool` runs the same ones from a shell.
 
 | Tool | What it does |
 | --- | --- |
@@ -526,6 +542,7 @@ only records the job; the daemon looks every 2 seconds at each job that is not o
 | `start_coding` | `task.start` with `coding` (Phase 11): `job`, `description`, `folder`, `agent`, `cloud` (Phase 14) |
 | `check_subagent` | one job by `id`, or all under way |
 | `stop_subagent` | `task.stop` |
+| `stop_all` | `bot.stop` for this bot (Phase 16, "Stopping a bot") |
 | `list_bots`, `ask_bot` | `bot.list`, and `dm` with `ask` (Phase 11) |
 | `ask_person` | `choice.ask` with one question (Phase 15): `question`, `options`, `several` |
 | `remember` | `memory.propose` with one line (Phase 3) |
@@ -534,7 +551,7 @@ only records the job; the daemon looks every 2 seconds at each job that is not o
 | `read_skill` | `skill.show` (Phase 3) |
 
 A harness asks before it uses a tool. Those that only look, or only suggest what the person then decides about, need no question, so that a bot does not stand still
-there while nobody is at the machine: all but `task` and `stop_subagent`. `start_coding` is among them once the person chose who does coding work. `claude` has them
+there while nobody is at the machine: all but `task` and `stop_subagent`. `stop_all` is among them: it ends only the bot's own work. `start_coding` is among them once the person chose who does coding work. `claude` has them
 allowed in the bot's settings file. `codex` goes by what a tool says of itself, so they say that they destroy nothing and do not reach out of this app (`annotations`).
 A rule of the person's own that denies one still holds.
 
@@ -749,6 +766,7 @@ posted with who wrote it, and `@mentions` in it count; the hop and turn limits o
 | --- | --- | --- |
 | `--bot <id>` or `--room <id>` | who reads it | needed |
 | `--allow <id,...>` | who may write; `channel allow <name> <id,...>` changes it | needed |
+| `--owner <id,...>` | who of them is the person: their plain word to stop, to a bot with something to stop, stops the bot (Phase 16). Not for a room. `channel allow` keeps the owners who still may write, or takes new ones with `--owner` | nobody |
 | `--thread <ts>` | only that thread; its link goes before the channel's | the whole channel |
 | `--mention-only` | only what mentions the app, and what follows in a thread that it answers in | off |
 | `--notices` | how the bot's routines ended is posted there (not those with `--no-notify`) | off |
@@ -1298,6 +1316,377 @@ A question has 2 to 6 answers to pick from, and a bot at most 8 open questions; 
 - A question that is still open is told once more after the daemon was started again.
 - The real `claude` (2.1.357) and `codex` (0.179.0) were tried with a stand-in for their model. When a real model chooses to ask was not.
 
+## Phase 16: harnesses
+
+A bot runs on an agent program, its harness. In a terminal the daemon can only type into it and look at the screen. Many of these programs also have a protocol: they say what they do while
+they do it, ask for approvals in a way that can be answered from elsewhere, and can be stopped for certain. `src/harness/` has the parts for that.
+
+A bot says with `driver` how it runs: `structured` (the harness's own protocol), `acp` (the Agent Client Protocol), or `terminal` (as in Phase 1). The first two have no terminal: the
+daemon keeps a session for the bot and talks to it there. See "Bots without a terminal" below.
+
+### The registry
+
+`src/harness/registry.rs` has every program of `defaults/programs.json` that can be started, with its command in a terminal, its protocol if it has one, and how far that was tried:
+
+| Level | Meaning | Which |
+| --- | --- | --- |
+| `live` | real turns with a real account | `claude` (2.1.355) |
+| `protocol-only` | the real program, without an account | `codex` (0.180.0) and `opencode` (1.19.6) with a stand-in for their model; `gemini` (0.74.1) only up to its first turn, which fails without a key |
+| `simulated` | only a stand-in for the program | `grok` |
+| `unverified` | only its command is known | the others |
+
+What the person adds is in `.shared/harnesses/<id>.json`. The file's name is the id, and one that comes with the app cannot be replaced.
+
+```json
+{
+  "name": "Mine",
+  "argv": ["mine"],
+  "structured": { "protocol": "acp", "argv": ["mine", "acp"], "sign_in": ["cached_token"] },
+  "terminal": { "stop_keys": ["esc"], "resume_args": ["--resume", "{session}"], "ready": "^> " }
+}
+```
+
+- Only `argv` is needed. `protocol` is `acp`, `claude-stream-json` or `codex-app-server`. `sign_in` has ACP's ways to sign in that need nobody, the first choice first.
+- `terminal` can also have `mcp_config_option`, `steer_while_working`, `approval_keys` (`allow` and `deny`) and `reply_hook` (`claude` or `codex`).
+- An added harness is always `unverified`. A file that cannot be used is listed under `problems` and hides no other.
+
+### Sessions
+
+An adapter opens a `Session`: a conversation with a harness in a process of its own. What happens arrives as `HarnessEvent`s, the same for all. Each turn that starts also ends, once.
+
+| | `claude.rs` | `codex.rs` | `acp.rs` |
+| --- | --- | --- | --- |
+| Runs | `claude -p` with `stream-json` both ways | `codex app-server` | `<agent> acp` or the like |
+| System prompt | `--append-system-prompt-file` | `developerInstructions` | in front of the first message |
+| Tools | `--mcp-config`, a private file | `config` of the thread | `mcpServers` of the session |
+| Approvals | `--permission-prompt-tool stdio` | requests of the server | `session/request_permission` |
+| A message while it works | stops the turn and begins one | `turn/steer`, else as the others | stops the turn and begins one |
+| It shortened the conversation | `compact_boundary` | `thread/compacted` | `compaction_update`, if it has that |
+| Stop | `interrupt`, and `stop_task` for the background | `turn/interrupt` | `session/cancel` |
+| Go on later | `--resume` | `thread/resume` | `session/resume`, else `session/load` |
+
+- `interrupt` returns only once the work has stopped. What does not stop in time is ended with all it started, and the session can be resumed.
+- claude would take a message in only between two tools, and not at all while it writes. So its turn is interrupted for one, and the message begins the next turn, saying that it stopped
+  the work. Its `steer` capability says `interrupt_and_redirect`, as for ACP. If codex refuses `turn/steer` while the turn still runs, the same is done there.
+- An approval is for the one request. It is never given for a session, also where the harness offers that.
+- `autonomy` means the same as in a terminal (Phase 8). An ACP agent asks less only if it has a mode for that. A mode that approves everything is never chosen.
+- `claude -p` does not ask whether a folder is trusted, so it runs with the person's own settings (`--setting-sources user`) and only the MCP servers it is given (`--strict-mcp-config`). Settings,
+  hooks and servers of a project do not apply.
+- What a harness asks of the daemon that nobody here knows is refused, so that it does not wait forever.
+
+A harness never outlives the daemon. On Unix it has a process group, and a small shell beside it ends that group and what was started outside of it if the daemon is killed. On Windows it is a job object.
+
+### Bots without a terminal
+
+`src/service/sessions.rs` keeps one session for each bot whose driver is `structured` or `acp`. The queue, the transcript, rooms, routines, channels, `ask_bot` and the chat are the same as for
+a bot in a terminal: only how a message gets in and how the answer comes out differ.
+
+**Which driver.** `bot create` and `bot update` take `--driver structured|acp|terminal`. Only the person sets it.
+
+- Without one, a new bot is `structured` if its harness was tried `live` and it has no command of the person's own. Today that is `claude`. Everything else is `terminal`.
+- Harnesses that are `protocol-only`, `simulated` or `unverified` run without a terminal only when the person asks: `--driver structured`.
+- A command of the person's own runs in a terminal. With `--driver acp` it is started as an ACP agent.
+- Every harness of the registry can be a bot, also one the person added.
+- A bot from before this phase has no `driver`. It is decided when its program is next started: a terminal that still runs is kept, and otherwise the rule above applies and the choice is
+  written to `bot.json`. A bot that left the terminal that way gets one notice in its chat (kind `notice`, not sent to the bot), with the way back: `bot update <id> --driver terminal`.
+- When a session cannot be opened, the message fails with the harness's reason and that same way back. No terminal is started in its place.
+
+**The session.** It is opened when the first message is due, or by `bot start`. `.state/sessions/<bot>.json` has its `harness`, `driver`, `handle`, `capabilities`, `started_at`,
+`last_active_at`, `prompt_hash` and `active_turn`.
+
+- It gets what the bot is told (see below) as its system prompt, `model` and `autonomy`, and the daemon's tools as the MCP server `herdr`. If that text changes later, the next message
+  says so in front. An ACP agent has it from a message only, so it is also told again after it shortened the conversation.
+- A program of the person's own (`command`) is started as it is: it gets none of the options of the harness the bot names.
+- After 30 minutes without work it is closed. So it is on `bot delete`, `bot start --restart`, a change of `harness`, `command` or `driver`, and when the daemon stops.
+- The next one resumes from `handle`. If the harness cannot, a new conversation begins, and its first message has the end of what the person and the bot said in front.
+- Its processes never have `HC_TERMINAL_ID`. They have `HERDR_BOT_ENDPOINT`, the address of an endpoint that is the session's alone, and `HERDR_BOT_SESSION`, which names the session
+  with a key from the system's randomness. The daemon's tools and commands ask at that endpoint, and pass the name on as `caller` (see "Who asks"). Both are good for that one session.
+- A session lives in the daemon. A command that runs without one only queues: `not_ready`, "no daemon is up".
+
+**Delivery.** The states are those of Phase 1. A message is `delivering` when it is handed to the harness and `delivered` when the harness says that it has it.
+
+- What the person writes does not wait for the turn to end: it is steered into the work under way. A harness that cannot take it in is interrupted, and begins again with it. If its program
+  ends over that, or had to be ended because it did not stop, a new session resumes the conversation and gets the message. Messages of every other kind (routines, jobs, other bots, rooms,
+  channels, reflection) wait until the session is idle.
+- A message to a session has a few lines in front that are not the sender's: `[nightherd] Context for this turn`, the time here and who it is from, then `[nightherd] End of context`.
+- A message found in `delivering` after a restart is not sent again: nobody knows whether it arrived. It becomes `failed` (event `uncertain`) with that reason, for the person to send again.
+- A turn that was under way when the daemon stopped gets a failed answer, so that nobody waits for it forever.
+
+**Answers.** When a turn ends, its last text is recorded as the bot's answer to the message that began the turn, as the hooks of Phase 2 do for a terminal. If the bot gave an answer
+with `reply` during the turn, that is the answer instead. A turn that failed is a failed
+answer with the reason. One that was interrupted keeps what was said, with `[interrupted]` below.
+
+**Status.** `bot.status`, `bot.list` and `overview` have `driver` and `session` for these bots: `status` (`idle`, `working`, `blocked`, `error`, `exited` or `none`), `harness`,
+`capabilities`, `handle`, `active_turn`, `approvals` and `error`. Routines and `ask_bot` look at this status where they look at a terminal's for other bots.
+
+**Approvals.** What a harness asks before it uses a tool waits in the daemon, and the bot is `blocked`. Only the person decides. It is under `waiting` in `overview`, and they are told
+once, like the other things that wait. The daemon's own tools that only look are allowed without a question, as in a terminal: codex and ACP agents name such a tool in ways of their
+own (`herdr__read_skill`, `read_skill (herdr MCP Server)`...), which are all taken for `mcp__herdr__read_skill`. Approvals do not outlive the session or the daemon: the turn
+that asked is over then.
+
+A question with answers to pick from that the harness asks by itself (`AskUserQuestion`, `requestUserInput`) becomes a card as in Phase 15, and the harness is told that the person sees
+it. One that cannot be a card is refused with the reason, so that the harness never stands still.
+
+### Who asks
+
+The person may do everything. A bot or a subagent may do what is its own, and never what is the person's to decide. Until now the daemon went by what a request said of itself (`caller`).
+Now it goes by where the request comes from (`src/service/identity.rs`, `src/peer.rs`), in this order:
+
+1. **The session's endpoint.** Every session without a terminal has an endpoint of its own: a Unix socket `.state/ep/<16 hex>.sock`, or a named pipe on Windows. It is made when the session
+   opens and removed when it closes. A request there is that bot's, whatever it says. Only the operations a bot needs are taken: those of the tools, `bot.reply`, `whoami`, and what a bot
+   may read of itself, of transcripts, of rooms and of the library. The parameter that says who acts (`bot`, `from`, `id`) is replaced by the bot. Everything else is refused with `not_allowed`.
+2. **The process, at the daemon's own endpoint.** The system says which process is at the other end (`SO_PEERCRED` on Linux, `LOCAL_PEERPID` on macOS, `GetNamedPipeClientProcessId` on
+   Windows), and the daemon walks up from it. If that line reaches the process of a session, the request is that bot's. If it reaches the process of a bot's or a subagent's terminal
+   (`pid` in `hc ls`, for terminals on this machine), it is that one's. A process that ended before anybody could look is nobody's: what needs to know who asks is refused.
+3. **`caller`.** Otherwise the request counts as before: the terminal it says it was sent from, or the session. `nightherd-botd` now adds it to every request. It is looked at only when
+   the process says nothing, so it can make a caller a bot and never the person.
+
+The desktop app and the person's shell descend from no bot, so they are the person as before, with no token and nothing to set up. `whoami` answers `who` (`person`, `bot` or
+`subagent`), `id` and `by` (`session`, `process`, `process_and_caller` or `caller`).
+
+A bot acts only as itself. From a bot or a subagent, `dm` and `room.send` with another `from`, `bot.reply`, `bot.prompt`, `choice.ask`, `memory.propose` and `skill.propose` for another
+`bot`, `task.report` for another job, and `message.send` (which is the person writing) are refused. The person may still act for any bot, as the app and the hooks do.
+
+Every refusal of these kinds is printed and added to `.state/refused.jsonl` (`at`, `who`, `op`, `why`), which begins anew beyond 256 KiB.
+
+**What this does not hold back.** The daemon, the bots and the person's programs all run as one user of the system. A bot's program that cuts itself loose from what started it
+(a double fork, `setsid` with a parent that ends, a job handed to `systemd-run`, `at` or the like) is no longer below its session or terminal and passes for the person. So does one that
+writes to the files of the bots' home directly, or types into another terminal through herdr-core. This stops a bot that means well, and one that is talked into something by what it
+reads; it is not a sandbox against a program that sets out to deceive. Over TCP (the fallback on Windows) the process is not known, and only `caller` counts.
+
+### One list of tools
+
+`src/tools/catalog.rs` has every tool once: its name, what it takes, the request it is, and what the bot is told of the outcome. Two ways run them, with the same result:
+
+- `nightherd-botd mcp <bot>` for a harness that speaks MCP (Phase 4). Names and answers are as they were.
+- `nightherd-botd tool <name> [--json '<arguments>' | <argument>=<value>...]` from a shell, and `nightherd-botd tool list`. With words, text stays text and anything else is read as JSON.
+  The bot is the one that calls, as `whoami` has it. The person names one with `--bot <id>`; a bot that names another is refused.
+
+There is one new tool, `reply`: the answer of the present turn, also as `nightherd-botd reply <text>`. It is `bot.reply` with `current`. In a session the turn then ends with that text
+in place of what was written last. In a terminal it is recorded as the answer to the message that began the turn. It is for bots whose harness reports nothing by itself, so `mcp` does
+not list it, and takes it all the same; `mcp <bot> --reply` lists it, for a harness in a terminal that nothing reports for. It is among the tools that need no question.
+
+Inside a session, `mcp` and every command ask at `HERDR_BOT_ENDPOINT`. If nothing listens there any more, they ask at the daemon's own endpoint, where `caller` says that this is
+a session that is over.
+
+### What every bot is told
+
+`src/prompt/` puts together what `src/context.rs` made alone before (`nightherd-botd bot context <id>`):
+
+1. How any assistant of the person works: `prompts/base.md`, built into the program. The person can put their own text in `<home>/.shared/prompts/base.md` (up to 16 KiB; an empty file
+   counts as none). No operation of the daemon writes below `.shared`, and `.shared` can be no bot's directory, so a bot cannot change it through the daemon.
+2. The bot's persona, its part as the main bot, its memory and its skills, as in Phase 3.
+3. `# Tools in Nightherd`: the tools there are, and how this bot calls them. A bot whose harness has them by MCP is told their names. Any other is told to run
+   `nightherd-botd --home <home> tool <name> --json '<arguments>'`, and to end every turn with `reply`, since nothing else reports its answers. `remember` is left out for a bot without
+   `memory_updates`.
+
+Every bot gets this, also one with no persona, memory or skills, which got nothing before. How it arrives is as in Phase 3 and in the table above: claude with its system prompt, codex
+as instructions of the thread (in a terminal: told to read the file), an ACP agent in front of its first message, and any other program in a terminal in front of the first message
+to a new terminal, as one line that names the file to read (`.state/context/<id>.md`). After a change it is said again in front of the next message, the same way. Nothing of it is
+typed, so it takes none of the room a message has.
+
+`prompts/base.md` is the design's text for this phase: it names only what there is. Attachments, cards, reactions, drafts, a vault, connected apps, shared memory and stopping everything
+are not in it yet.
+
+### Bots in a terminal
+
+`driver: terminal` is Phase 1's way, for any program. `src/harness/terminal.rs` has what a terminal lacks compared to a protocol, and `src/service/terminals.rs` uses it. What the
+daemon follows of a bot's terminal is in `.state/terminals/<bot>.json`.
+
+**Status.** What a program reports (OSC 7501) is believed, as before. Of one that reports nothing the daemon follows the turn itself:
+
+| | Status | `source` |
+| --- | --- | --- |
+| started, its screen still changes or shows no prompt yet | `unknown` | |
+| its screen shows the registry's `ready` pattern, a regular expression that is tried on each line | `idle` | `tracked` |
+| no pattern, and its screen stood still for 5 seconds (with a pattern that never fits: 30) | `idle` | `inferred` |
+| the daemon typed a message | `working` | `tracked` |
+| it handed in an answer (`reply`), or shows the `ready` pattern after its output | `idle` | `tracked` |
+| its screen stood still for 30 seconds | `idle` | `inferred` |
+
+`claude` and `codex` report, and while they have not yet (they are starting), nothing is typed, as before. `bot status` has `terminal`: `address`, `status` (the one above),
+`reported_status` (core's word), `source` (`reported`, `tracked` or `inferred`), `turn` (the message whose turn is under way), `handle`, `capabilities`, and what the program says of
+its work: `kind` (`permission`, `question`, `auth`), `msg`, `title`, `progress`. `bot list` and `bot show` have `terminal` with `address`, `status`, `source` and `turn` as far as the
+daemon knows them without asking core.
+
+**Input.** A message of up to 256 KiB is taken for any bot. What is longer than 24,000 bytes with all that goes in front of it is written to `.state/inbox/<bot>/` (a folder only
+the user can open; files older than a week are removed), put beside the terminal with `hc put` where core can, and one line that names the file is typed. claude reads its inbox
+itself, which its settings allow.
+
+**Answers.** In this order: the harness's own hook (`claude`, `codex`, or a harness with `reply_hook`); the bot itself with `reply`; and when a turn ends without either, what the
+terminal showed after the input (`hc read`, without the echo of the input and without the prompt, at most its last 16 KiB). Such an answer has `screen: true` in the transcript. It is
+never used as the answer to another bot (that one is told that there was none), a routine run that ends with it counts as unsure, and for a channel it waits in the outbox until the
+person sends it. Of a harness with a hook the screen is never taken.
+
+**Stopping.** `harness::terminal::stop` presses the registry's `stop_keys`, or else core's own stop key (`hc interrupt`; with a core that has none, `esc` for a program that reports
+and `ctrl+c` for one that does not). Then it looks: a program that reports has to leave `working`, and the screen of one that does not has to stand still for 2 seconds. What goes on
+after 10 seconds is ended with its terminal (`hc kill`). `Service::stop_terminal` is that for a bot, and what `bot stop` and `bot interrupt` call. A terminal whose status nobody
+can tell (`unknown`: claude or codex that still starts, a silent program that still settles) and that the daemon gave no turn is left alone: a stop key would end it for nothing.
+One that is `blocked` in the middle of work is stopped like one that works.
+
+**Steering.** What the person writes to a bot at work is typed at once where the registry says `steer_while_working` (`codex`). Anywhere else the work is stopped as above
+and the message is typed with a line in front that says so. `claude` is among those: what is typed while it writes waits there for the end of its turn, as its structured adapter
+showed, so in a terminal its work is stopped for the message as in a session. If the terminal had to be ended for that, the message is the first one that the next terminal takes,
+before anything that waited longer, and still has that line in front. What bots, rooms, routines and channels send
+waits for the end of the turn, as before. A core that cannot show a screen stops nothing: the message waits.
+
+**Approvals.** A bot whose program says that it waits (`blocked`) is in `approval list` as `terminal:<bot>`, with `kind` and what it says (`reason`), and `keys`: whether
+`approval allow|deny` can answer it. That presses the registry's `approval_keys`, and only for a request for permission. No harness that comes with the app has such keys, since
+none was tried; the person's own file is their word for it. Anything else is answered in the terminal.
+
+**Going on.** Where the harness's hook names its conversation (claude's `session_id`, codex's `thread-id`), the daemon keeps it as the `handle` and starts the bot's next terminal
+with the registry's `resume_args`. If that terminal ends before it took a message, the handle is dropped and the next one begins anew. A new terminal that does not go on with a
+conversation, while the bot has one, is told the end of it in front of its first message, as a session is. Another harness, command, driver or folder forgets the handle.
+
+**Tools.** `claude` and `codex` have the daemon's tools by MCP as before. A harness of the registry with `mcp_config_option` is started with that option and
+`.state/harness/<bot>.mcp.json`, which names `nightherd-botd mcp <bot> --reply`. Any other program uses `nightherd-botd tool`. What a bot is told of its tools follows that.
+
+**Tools from an answer.** With `reply_tools` (`bot update <id> --reply-tools`; off by default, only the person sets it, not for a bot without a terminal) a bot whose program has
+no tools by MCP can call them from its answer:
+
+````
+```nightherd-tool
+{"tool": "list_bots", "arguments": {}}
+```
+````
+
+Only the tools that need no question anywhere (`replies::in_blocks`) are run, as the bot, and at most 5 from one answer. The blocks are taken out of what is recorded, and what the
+tools returned is the bot's next message (kind `tool`). After 3 such turns in a row no more are run until something else was typed. This also holds for an answer that was taken
+from the screen, which is why only the person can turn it on.
+
+### Stopping a bot
+
+`bot stop <id>` (`bot.stop`) stops everything a bot is at, for good (`src/service/stops.rs`):
+
+- its turn: a session's `interrupt`, or `stop_terminal` in a terminal;
+- its subagents and coding jobs, whoever started them;
+- the runs of its routines that are under way. The routines stay, and come due again as they would;
+- what waits in its queue, follow-ups included;
+- what it handed to other bots (`dm`, `ask_bot`, what it said in a room) and is not over, with everything those bots started for it: their turn if it is the one that works on
+  the request, their subagents from that turn, what they asked of others in it. What another bot does for itself, or has waiting from somebody else, goes on.
+
+**The work tree.** `.state/work.jsonl` (`src/work.rs`) says what was started from what. A piece of work is `turn:<bot>:<message>` (a message and the turn it begins; kind
+`request` when another bot handed it over), `task:<id>` or `run:<id>`, with its `bot`, its `parent`, a `state` (`open`, `stopping`, `cancelled`, `done`) and `stopped_by`.
+The parent is the turn that the starting bot is at: the turn of its session, or the one the daemon follows in its terminal. It is written down when a bot sends a `dm` or a
+question, speaks in a room, or starts a job; when a job's report or a question's answer is queued (below the job or the question); and when a routine's run starts something.
+A message that nothing was started from is not in it. The daemon marks what came to its own end as `done` every 5 seconds and drops it once nothing is below it; what was
+stopped is dropped after a week. The file is one line per change and is written anew at a start once most of it is history.
+
+**In this order.** First everything the stop reaches is marked `stopping` on record, queued messages are cancelled, messages being typed are revoked, and the runs are skipped.
+From then on a bot whose turn is marked gets `stopped` for `dm`, `task.start` and `room.send`; tools from its answer are not run; and the answer to a question it asked is
+recorded as told and cancelled instead of delivered. Then the jobs are ended (no report goes to their bot) and the turns are stopped, each after a delivery to that bot that
+is under way. Then all of it is `cancelled`. Pending approvals of a stopped session turn go with it. The answer comes when that is done:
+
+| Field | |
+| --- | --- |
+| `stopped` | whether everything is confirmed as stopped |
+| `turns`, `tasks`, `runs`, `messages` | how many were stopped |
+| `remaining` | what is not confirmed: `kind` (`turn`, `task`, `cloud_task`), `bot`, `id`, `why` |
+
+A job in a cloud session that has begun is never claimed as stopped: its report is not waited for any more, and `remaining` names it with where to end it. A terminal
+that core cannot reach is named too; on record it is over all the same, and its turn starts nothing new. Nothing of it is taken up again: after a restart of the daemon a stop
+that was cut off is finished on record, and messages, jobs and runs that were stopped stay so.
+
+**Who and how.**
+
+- The person: `bot stop <id>`, or a message to the bot that is nothing but a word to stop while the bot has something to stop (`work::asks_to_stop`: `stop`, `stop all`,
+  `stop it`, `stop now`, `stop everything`, `stop that`, `please stop`, `멈춰`, `멈춰줘`, `그만`, `그만해`, `정지`, `중지`, `스톱` and a few more, whatever the case and with `.` or `!`
+  after it). That message is recorded and cancelled, never given to the bot, and `message.send` answers with `stopped`. Anything longer, or the word to a bot with nothing to
+  stop, is a message like any other.
+- An owner in a channel (`channel link --owner`): the same word there, also after a mention of the app. The outcome is posted in its thread. Nobody else's word does that.
+- The bot itself: the tool `stop_all`, which what every bot is told now names. A bot stops only its own work; `bot.stop` for another bot, or from a subagent, is `not_allowed`.
+  At a session's endpoint `bot` is always the session's bot. Called through the daemon, the tool is answered first (`stopping`) and the stop follows 300 ms later, so that
+  the turn does not end under the call that asked for it.
+
+Each of these leaves a notice in the bot's chat that says how it went, except `bot stop` by the person, whose answer says it.
+
+`bot interrupt <id>` (`bot.interrupt`, the person's) stops only what the bot is at now: `stopped` is `idle`, `turn` or `killed`. What it started goes on and what waits comes next.
+
+### In the window
+
+The `bots` mod shows these bots where it showed the others. It is no new look: answers still arrive when a turn ends.
+
+- **Status.** For a bot without a terminal, `status()` takes `session.status` from `overview`: `idle`, `working`, `blocked` or `error` ("could not start"). `none` and `exited`
+  read as `idle`: the session opens with the next message. With the daemon down it is "daemon offline", since a session lives there. For a bot in a terminal, what herdr-core
+  reports comes first; where it reports nothing, the window takes `terminal.status` of `overview` (`tracked` or `inferred`), if that is about the terminal the window sees.
+- **Chat.** Answers of a session and of a terminal are bubbles as before. One with `screen` has a line below it that says it was read off the terminal's screen. A failed answer
+  says `Failed`. A notice (kind `notice`) is a card named after what it says ("Runs without a terminal now", "Stopped", "Not everything stopped"), and what tools from an
+  answer returned (kind `tool`) is a card too. Neither shows the `[nightherd]` in front.
+- **Approvals.** `waiting` of kind `approval` is a card over the place to write and a line under "Needs you", each with Deny and Allow (`approval deny|allow <id>`). Such a bot
+  is never listed as asking in its terminal. For a bot that is `blocked` in a terminal, the window asks `approval list` (only while `overview` has such a terminal) and
+  keeps the entries with `keys`: those get Deny and Allow beside the way to the terminal, under the one id `terminal:<bot>` that the first page always had. Without `keys`
+  it is "Open" as before.
+- **Stop.** Stop is `bot stop <id>`, with two minutes to answer. "Stopped: …" is said only when `stopped` is true; otherwise `remaining` is listed and stays until the next
+  thing is done. A message of up to 40 letters to a bot gets the same two minutes, since it may be a word to stop; its `stopped` is said the same way. Stopping a member of a
+  room is `room stop <room> <bot> --interrupt`. Only for a daemon from before this phase (`unknown_op`, `usage`) does the window press the stop key in a terminal itself.
+- **No terminal.** A bot without one has no Peek, Terminal or Start, no row among the terminals' bots, and the button to the terminals does not lead to it. "Watch" in its
+  chat is a plain "Working". What is beside its chat says "Runs without a terminal" in place of its terminal. Its jobs are watched in their terminals as before.
+- **A session that cannot open.** `session.error` is over the place to write, with a button for `bot update <id> --driver terminal`.
+- **Making and setting up.** The form for a new bot offers the programs of `harness list` that are installed (and all the person added), each with whether a bot on it runs
+  without a terminal (`structured` and `verified: live`) or in one. It passes only `--harness`: the daemon decides the driver. A bot's settings have "Runs in" (`bot update
+  <id> --driver structured|terminal`, for a harness with a protocol and no command of the person's own; a restart is offered after it) and, for a bot in a terminal whose
+  program has no tools by MCP, a switch for `reply_tools`.
+
+### Trying them
+
+`tests/stops.rs` stops a bot whose work reaches into another bot and a subagent, with work of that bot's own beside; starts the daemon again; takes core away; and tries the
+words to stop. `tests/terminals.rs` runs a program that reports nothing and a harness of the registry against the core in memory: the first message, the status and where it comes from, answers by
+`reply` and from the screen, stopping, steering, long messages, tools and what the bot is told. `tests/sessions.rs` runs bots without terminals against the same stand-ins: delivery, answers, steering, approvals, resuming, the move of older bots, and failures; and who a request
+is taken for at a session's endpoint and by its process.
+
+`tests/harness.rs` puts all three through the same checks, against stand-ins for the programs. The same with an installed one, which may cost something:
+
+```sh
+TRY_HARNESS=claude TRY_MODEL=haiku cargo test -p herdr-bot-daemon --test harness -- --ignored --nocapture
+```
+
+### IPC and command line
+
+| Command | Op | Parameters | Answer |
+| --- | --- | --- | --- |
+| `harness list` | `harness.list` | | `harnesses`: `id`, `name`, `argv`, `structured`, `verified`, `terminal`, `built_in`, and `capabilities` at best; `problems` |
+| `bot create\|update --driver <how>` | `bot.create`, `bot.update` | `driver`: `structured`, `acp` or `terminal` | `bot` |
+| `approval list [--bot]` | `approval.list` | `bot` | `approvals`: `id`, `bot`, `tool`, `args`, `reason`, `at`; for a terminal also `terminal`, `kind`, `title`, `keys` |
+| `approval allow\|deny <id> [--reason]` | `approval.decide` | `id`, `allow`, `reason`, `caller` | `approval`, `allowed`; for a terminal also `keys` |
+| `bot create\|update --reply-tools\|--no-reply-tools` | `bot.create`, `bot.update` | `reply_tools` | `bot` |
+| `bot status <id>` | `bot.status` | `id` | `terminal` as in "Bots in a terminal", or `session` |
+| `mcp <bot> [--reply]` | | | |
+| `hook claude\|codex <bot>` | `bot.reply`, `bot.prompt` | also `session`: the harness's name for the conversation | |
+| `tool list` | | | `tools`, as MCP lists them |
+| `tool <name> [--json '<arguments>' \| <argument>=<value>...] [--bot <id>]` | the tool's own | | `tool`, `text`, `result` |
+| `reply <text> [--bot <id>]` | `bot.reply` | `bot`, `text`, `current` | `bot`, `message_id`, `duplicate`, and `accepted`: `session` when a turn takes it |
+| | `whoami` | `caller` | `who`, `id`, `by` |
+| `bot stop <id>` | `bot.stop` | `bot`, `caller` | `bot`, `stopped`, `turns`, `tasks`, `runs`, `messages`, `remaining`; or `stopping` for the bot's own call through the daemon |
+| `bot interrupt <id>` | `bot.interrupt` | `bot`, `caller` | `bot`, `stopped` |
+| `room stop <room> <bot> --interrupt` | `room.member.stop` | `interrupt` | also `stopped` |
+| `channel link\|allow --owner <id,...>` | `channel.link`, `channel.allow` | `owners` | `link` |
+
+### Limits
+
+- Only Linux was tried. For Windows it is compiled, and for macOS not even that. That holds for a session's endpoint and for finding the process that asks, too.
+- Who asks is known as far as "Who asks" says: a program that detaches itself, or that goes around the daemon, passes for the person.
+- A request for which the daemon has to know who asks costs one `hc ls` when it comes from a process that is no session's.
+- That a silent program is ready, or done, is a guess from a still screen unless the registry has a `ready` pattern for it or it hands in its answers. One that thinks for more
+  than 30 seconds without writing anything is taken for done, and gets the next message. What was taken from its screen may have more in it than the answer, or less.
+- A message of the person's stops a turn only with a core that has `hc read`; an older one makes it wait. Resuming was tried with stand-ins only, and `approval_keys` with none.
+- In the window, the answers of a bot without a terminal arrive when a turn ends, not while it writes, and nothing shows what it does meanwhile. An approval shows the
+  tool and a summary of what it is called with, not all of it.
+- The window was tried with a stand-in for the window (`scripts/bots.test.ts`), not in the app itself.
+- Subagents, coding work and the fresh runs of routines still start in terminals, with the harnesses that come with the app. A bot without a terminal can start them; they are not
+  below a terminal of its own then.
+- A routine that waits for an event of herdr-core (a terminal's status) does not see a bot without a terminal.
+- A stop that could not be confirmed is not tried again by itself: `remaining` says what to look at. A terminal whose turn may still run keeps running until somebody
+  ends it; what it still asks of the daemon for that turn is refused.
+- A stop reaches what the daemon began or was asked for. What a harness runs by itself (its own background shells, its own subagents) ends with its turn or not, as the
+  harness has it. A turn that the person typed into a terminal themselves has no place in the work tree: what a bot starts from it is not tied to anything.
+- Words to stop are a fixed list in English and Korean. Anything else is read by the bot, which is told to call `stop_all`.
+- The window's Stop is `bot stop`: it also takes back what waits and ends the bot's jobs. It has no button that ends only the turn (`bot interrupt`).
+- A failure to open a session is retried like any failed delivery before the message is given up.
+- claude's turn is stopped for a message of the person's, so what it was writing ends with `[interrupted]`, and what it was running is stopped.
+- If a harness ends by itself, something it had started in a process group of its own can stay. When the daemon ends it, that is found and ended too, unless its parent had ended before.
+- What codex runs in the background after a turn cannot be seen or stopped alone: that is only in its experimental protocol. Closing the session ends it.
+- An ACP agent that cannot allow something just once cannot be allowed it here.
+
 ## Roadmap
 
 | Phase | Goal |
@@ -1318,6 +1707,7 @@ A question has 2 to 6 answers to pick from, and a bot at most 8 open questions; 
 | **13** | A calm look: talking to bots has a view of its own, and all of it is made of the same few shapes. |
 | **14** | Coding work in cloud sessions of Claude Code, which go on while the machine is off. |
 | **15** | Questions with answers to pick from: a card in the chat instead of a dialog in a terminal, and the answer as a message. |
+| **16** | Harnesses: one way to run Claude Code, Codex and ACP agents without a terminal. Bots on a harness that was tried for real run in a session of the daemon's, with approvals that wait for the person; the others stay in terminals unless asked. |
 
 `nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.

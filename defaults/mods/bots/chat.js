@@ -11,7 +11,7 @@ import { slash } from "./library.js";
 import { WIDE, avatar, card, chevron, desk, dropdown, edge, flip, lit, round, tilde } from "./look.js";
 import { oneLine } from "./routines.js";
 import { TASK_WORDS, taskColor } from "./subagents.js";
-import { clock, hints, moment, notices, runs, typing } from "./transcript.js";
+import { clock, hints, moment, noticeOf, notices, runs, structured, typing } from "./transcript.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
 const STATES = { queued: "Queued", delivering: "Delivering", delivered: "Delivered", failed: "Failed", cancelled: "Cancelled", blocked: "Not asked", pending: "Pending", lost: "Not queued", sending: "Sending…" };
@@ -48,9 +48,18 @@ export class Chat {
   /** One of a bot's messages: a bubble of the two that talk, or a card about something else. */
   ofBot(m) {
     if (m.choice) return this.choices.of(m);
-    const { host } = this, one = { id: m.id, at: m.at, text: m.text, steps: m.steps, state: m.outgoing ? null : m.state, error: m.error };
+    // Of what the bot wrote only an answer has a state of its own: that its turn failed.
+    const { host } = this, one = { id: m.id, at: m.at, text: m.text, steps: m.steps, state: m.outgoing && !(m.kind === "reply" && m.state === "failed") ? null : m.state, error: m.error };
+    // The bot handed in no answer, so this is what its terminal showed: it may hold more than the answer, or less.
+    if (m.screen) one.notes = ["Read off its terminal's screen: it handed in no answer"];
     // What the daemon asks by itself is no part of the conversation.
     if (m.kind === "reflection") return { ...one, quiet: `Asked what is worth remembering · ${(STATES[m.state] ?? m.state).toLowerCase()}` };
+    if (m.kind === "notice") {
+      const { title, text, bad } = noticeOf(m.text);
+      return { ...one, text, card: { icon: I(bad ? "x" : "terminal"), title, note: "Nightherd", bad } };
+    }
+    // What the tools returned that it called from its answer: the daemon tells the bot, not the person.
+    if (m.kind === "tool") return { ...one, text: m.text.replace(/^\[nightherd\]\s*/, ""), card: { icon: I("terminal"), title: "What its tools returned", note: "Nightherd" } };
     const from = host.bots.find((bot) => bot.id === m.from), to = host.bots.find((bot) => bot.id === m.to);
     if (m.room) return { ...one, card: { icon: I("layers"), title: `${m.from === "user" ? "You" : this.name(m.from)} in ${host.rooms.find((room) => room.id === m.room)?.name ?? m.room}`, note: "A room" } };
     if (m.kind === "task") return { ...one, card: { icon: I("terminal"), title: m.title || "A job", note: m.cloud ? "Claude in the cloud" : m.coding ? "Coding agent" : "Subagent" } };
@@ -100,7 +109,7 @@ export class Chat {
       const bad = ["failed", "blocked", "lost"].includes(one.state);
       lines.push(h_flex().id(`bots-${steps}`).when(Boolean(one.steps), (el) => el.cursor_pointer().tooltip("How it got there").on_click((_e, cx) => host.toggle(steps, cx))).child(line(`${one.choice ? "Your answer: " : ""}${STATES[one.state] ?? one.state}${one.error ? `: ${one.error}` : ""}`, bad ? t.blocked : t.muted)));
     }
-    lines.push(...(one.late ?? []).map((text) => line(text, one.bad ? t.blocked : t.muted)), ...(one.warns ?? []).map((text) => line(text, t.blocked)));
+    lines.push(...(one.notes ?? []).map((text) => line(text, t.dim)), ...(one.late ?? []).map((text) => line(text, one.bad ? t.blocked : t.muted)), ...(one.warns ?? []).map((text) => line(text, t.blocked)));
     if (open) lines.push(...(one.steps ?? []).map((s) => line(`${clock(s.at)}  ${STEPS[s.event] ?? s.event}${s.error ? `: ${s.error}` : ""}`, t.dim)), ...(one.about ?? []).map((text) => line(text, t.dim)));
     return lines.length ? [v_flex().px(8).pt(3).gap(1).when(Boolean(one.mine), (el) => el.items_end()).children(lines)] : [];
   }
@@ -116,7 +125,7 @@ export class Chat {
   /** What is no part of the talk itself, folded where it is long. */
   aside(t, one, most) {
     const { div, h_flex, v_flex, svg } = this.ui, { host } = this, { icon, bot, title, note } = one.card, key = `card-${one.id}`;
-    const long = !one.whole && one.text.length > LONG, open = !long || host.open.has(key), bad = /^\*\*(Failed|No answer)\*\*/.test(one.text);
+    const long = !one.whole && one.text.length > LONG, open = !long || host.open.has(key), bad = Boolean(one.card.bad) || /^\*\*(Failed|No answer)\*\*/.test(one.text);
     return v_flex().w(most).rounded(16).bg(card(t)).border_1().border_color(edge(t))
       .child(h_flex().id(`bots-${key}`).px(13).pt(11).pb(long && !open ? 0 : 8).gap(10).items_center().when(long, (el) => el.cursor_pointer().on_click((_e, cx) => host.toggle(key, cx)))
         .child(bot ? avatar(this.ui, t, bot, "idle", 22, card(t)) : svg(icon).size(15).flex_none().text_color(bad ? t.blocked : t.muted))
@@ -142,9 +151,11 @@ export class Chat {
       .children(mine ? beside : face).child(said).children(mine ? [] : beside);
   }
 
-  /** That the bot is at it, and the way to where that can be seen. */
+  /** That the bot is at it, and the way to where that can be seen. Without a terminal there is no such place: its answer comes here when its turn ends. */
   working(t, bot) {
     const { div, h_flex } = this.ui, { host } = this, dot = (i) => div().size(6).rounded(3).bg(t.muted).loop("opacity", { from: 0.25, to: 1, period: 900 + i * 180 });
+    if (structured(bot)) return h_flex().id("bots-working").flex_none().h(38).px(14).gap(10).items_center().rounded(19).bg(card(t)).border_1().border_color(edge(t))
+      .child(h_flex().gap(4).items_center().children([0, 1, 2].map(dot))).child(div().text_size(12.5).text_color(t.muted).child("Working"));
     return h_flex().id("bots-working").flex_none().h(38).px(14).gap(10).items_center().rounded(19).bg(card(t)).border_1().border_color(edge(t)).cursor_pointer().hover((s) => s.bg(lit(t)))
       .tooltip("Watch it in its terminal").on_click(() => host.watch(bot.id))
       .child(h_flex().gap(4).items_center().children([0, 1, 2].map(dot))).child(div().text_size(12.5).text_color(t.muted).child("Watch")).child(chevron(this.ui, t));
@@ -157,18 +168,46 @@ export class Chat {
       .child(avatar(this.ui, t, bot, host.mood(bot.id), 72, t.background))
       .child(div().pt(8).text_size(18).font_semibold().text_color(t.foreground).child(bot.name))
       .child(div().max_w(380).text_center().text_size(13).line_height("20px").text_color(t.muted).child(bot.about || (bot.primary ? "Your main bot. It answers what it can, asks your other bots, and hands coding work to the agent you chose."
-        : "Write to it below. It works in a terminal of its own, also while this window is closed.")))
+        : structured(bot) ? "Write to it below. It works also while this window is closed, and asks here before it uses a tool."
+          : "Write to it below. It works in a terminal of its own, also while this window is closed.")))
       .child(div().pt(6).text_size(12).text_color(t.dim).child("Nothing said yet."));
   }
 
   // Over the place to write
 
-  /** Something that waits for the person: what it is, and the one thing to do about it. */
-  asks(t, id, { mark, title, text, button }) {
+  /** Something that waits for the person: what it is, and what to do about it. */
+  asks(t, id, { mark, title, text, button, buttons = [button] }) {
     const { div, h_flex, v_flex } = this.ui;
     return h_flex().id(id).flex_none().w_full().pl(15).pr(11).py(11).gap(13).items_center().rounded(20).bg(card(t)).border_1().border_color(edge(t)).shadow_md()
       .child(mark).child(v_flex().flex_1().min_w(0).gap(1).child(div().truncate().text_size(13).font_medium().text_color(t.foreground).child(title))
-        .child(div().text_size(12).line_height("17px").text_color(t.muted).child(text))).child(button);
+        .child(div().text_size(12).line_height("17px").text_color(t.muted).child(text))).child(h_flex().flex_none().gap(6).items_center().children(buttons));
+  }
+
+  /** What the bot waits to be allowed, each with its yes and its no. One that it asks in a terminal can be looked at there first. */
+  approvals(t, item, shows) {
+    const { host } = this;
+    return host.approvalsOf(item.id).map((one) => {
+      const busy = host.doing.has(`need:${one.id}`), button = (key, label, onClick, primary = false) => host.button(t, `bots-approval-${key}-${one.id}`, label, onClick, { primary, off: busy });
+      const about = one.text.length > LONG ? `${one.text.slice(0, LONG).trimEnd()}…` : one.text;
+      return this.asks(t, `bots-approval-${one.id}`, {
+        mark: avatar(this.ui, t, item, "blocked", 30, card(t)), title: one.terminal ? `${item.name} needs you` : `${item.name} wants to use ${one.title || "a tool"}`,
+        text: about || (one.terminal ? "It asks for permission in its terminal." : "It waits until you say yes or no."),
+        buttons: [...(one.terminal ? [button("open", shows ? "Go there" : "Look", () => host.watch(item.id))] : []),
+          button("deny", "Deny", (_e, cx) => host.decide(one.id, false, cx)), button("allow", "Allow", (_e, cx) => host.decide(one.id, true, cx), true)],
+      });
+    });
+  }
+
+  /** Its session could not be opened: why, and the way on. The daemon starts no terminal in its place by itself. */
+  failed(t, item) {
+    const { host } = this, busy = host.doing.has(`bot:${item.id}`);
+    return this.asks(t, "bots-failed", {
+      mark: avatar(this.ui, t, item, "blocked", 30, card(t)), title: `${item.name} could not start`, text: item.session?.error || "Its program could not be started without a terminal.",
+      button: host.button(t, "bots-failed-terminal", "Run it in a terminal", (_e, cx) => host.act(cx, `bot:${item.id}`, async () => {
+        await host.botd(["bot", "update", item.id, "--driver", "terminal"]);
+        await host.overview();
+      }), { off: busy }),
+    });
   }
 
   /** The jobs of a bot that are under way. Each leads to the terminal where it is done, or to what is known of it. */
@@ -236,7 +275,8 @@ export class Chat {
     const older = h_flex().w(width).justify_center().pb(12).child(host.chip(t, "bots-older", "Show older", (_e, cx) => host.older(cx)));
     const waiting = host.channels.waiting.filter((out) => isRoom ? room.members.includes(out.bot) && host.linkOf(out)?.reader.room === at.id : out.bot === at.id);
     const buried = isRoom ? null : this.choices.buried(at.id, said);
-    const word = isRoom ? "" : host.status(at.id), shows = host.app.panes().some((pane) => pane.terminal === host.terminal(at.id)?.address);
+    const word = isRoom ? "" : host.status(at.id), address = isRoom ? null : host.terminal(at.id)?.address, shows = Boolean(address) && host.app.panes().some((pane) => pane.terminal === address);
+    const allows = isRoom ? [] : this.approvals(t, item, shows);
     const messages = said.map((one, i) => {
       const { up, down, label } = groups[i];
       return v_flex().flex_none().w(width).pt(i === 0 ? 14 : up ? 4 : 11)
@@ -258,7 +298,10 @@ export class Chat {
         .when(Boolean(host.logError), (el) => el.child(div().px(8).text_size(12).text_color(t.blocked).child(`Couldn't load the messages: ${host.logError}`)))
         .children(isRoom ? [] : host.peeked(t))
         .when(waiting.length > 0, (el) => el.child(v_flex().id("bots-outgoing").flex_none().max_h(280).overflow_y_scroll().gap(8).children(waiting.map((out) => outgoing(host, this.ui, t, out)))))
-        .when(word === "blocked", (el) => el.child(this.asks(t, "bots-approval", {
+        .children(allows)
+        .when(word === "error", (el) => el.child(this.failed(t, item)))
+        // What it asks in a terminal, where nobody knows the keys for yes and no, is answered there.
+        .when(word === "blocked" && !allows.length && !structured(item), (el) => el.child(this.asks(t, "bots-approval", {
           mark: avatar(this.ui, t, item, "blocked", 30, card(t)), title: `${item.name} needs you`, text: "It asks something in its terminal. Messages wait until it has an answer.",
           button: host.button(t, "bots-respond", shows ? "Go there" : "Respond", () => host.watch(at.id), { primary: true }),
         })))

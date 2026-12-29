@@ -12,6 +12,35 @@ use herdr_bot_daemon::service::RetryPolicy;
 use herdr_bot_daemon::{BotHome, Request, Service, ServiceOptions};
 use serde_json::{Value, json};
 
+/// The harnesses as they are, but none verified to run without a terminal:
+/// the bots of these tests stay in terminals unless they are told otherwise.
+pub fn in_terminals() -> herdr_bot_daemon::service::Harnesses {
+    use herdr_bot_daemon::harness::registry::{self, Verification};
+    Box::new(|home| {
+        let (mut harnesses, problems) = registry::list(home)?;
+        for harness in &mut harnesses {
+            if harness.verified == Verification::Live {
+                harness.verified = Verification::ProtocolOnly;
+            }
+        }
+        Ok((harnesses, problems))
+    })
+}
+
+/// What a bot reads of what was typed to it: a terminal is not typed what its
+/// bot is told about itself, but the name of a file with it, which the bot
+/// reads. That file's text stands here in place of the line that names it.
+pub fn as_read(typed: &str) -> String {
+    let Some((before, rest)) = typed.split_once("Read the file ") else {
+        return typed.to_owned();
+    };
+    let Some((path, after)) = rest.split_once(" before you go on.") else {
+        return typed.to_owned();
+    };
+    let text = std::fs::read_to_string(path).unwrap();
+    format!("{before}{}{after}", text.trim_end())
+}
+
 pub struct Rig {
     pub tmp: tempfile::TempDir,
     pub core: Arc<MemoryCore>,
@@ -50,6 +79,7 @@ impl Rig {
             clock: Box::new(move || clock.load(Ordering::Relaxed)),
             // The tests' GitHub is a folder.
             cloud_remote: Box::new(|url| std::path::Path::new(url).is_dir()),
+            harnesses: in_terminals(),
             ..Default::default()
         }
     }
@@ -71,7 +101,11 @@ impl Rig {
     }
 
     pub fn ok(&self, op: &str, params: Value) -> Value {
-        self.ask(op, params.clone()).unwrap_or_else(|code| panic!("{op} {params}: {code}"))
+        let mut request = Request::new(op);
+        request.params = params.as_object().unwrap().clone();
+        let response = self.service().handle(&request);
+        assert!(response.ok, "{op} {params}: {:?}", response.error);
+        response.body
     }
 
     /// A bot with a running, idle terminal; returns its address.
@@ -89,19 +123,20 @@ impl Rig {
         address
     }
 
-    /// Sends one message and delivers it, as one turn of the bot; returns what was typed.
+    /// Sends one message and delivers it, as one turn of the bot; returns what it reads.
     pub fn say(&self, bot: &str, address: &str, text: &str) -> String {
         self.ok("message.send", json!({"bot": bot, "text": text}));
         self.deliver(bot, address)
     }
 
-    /// Types the bot's next message in and lets the turn end.
+    /// Types the bot's next message in and lets the turn end. Returns it as the
+    /// bot reads it (see [`as_read`]).
     pub fn deliver(&self, bot: &str, address: &str) -> String {
         self.core.set_status(address, Status::Idle);
         let flushed = json!(self.service().flush_bot(bot, true).unwrap());
         assert_eq!(flushed["outcome"], "delivered", "{flushed}");
         self.core.set_status(address, Status::Idle);
-        self.core.received(address).pop().unwrap()
+        as_read(&self.core.received(address).pop().unwrap())
     }
 
     pub fn write(&self, path: impl AsRef<Path>, text: &str) {
