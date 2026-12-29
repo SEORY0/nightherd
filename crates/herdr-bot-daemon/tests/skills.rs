@@ -85,6 +85,11 @@ fn every_bot_begins_with_core_and_the_person_can_switch_it_off() {
             && said.contains("bot update old --packs=everyday"),
         "{said}"
     );
+    // The notice reads as one line of plain words.
+    assert!(
+        said.contains("remembering and finding things") && !said.contains("  "),
+        "{said}"
+    );
     let quiet = rig.ok("history.list", json!({"bot": "picky"})).to_string();
     assert!(!quiet.contains("every assistant begins with"), "{quiet}");
     let audit = rig.ok("audit.list", json!({"bot": "old"})).to_string();
@@ -410,6 +415,79 @@ fn a_suggested_skill_waits_for_the_person_who_can_make_it_shared() {
         json!({"bot": "a", "name": "deploy", "text": secret}),
     );
     assert_eq!(asked, Err("refused".into()));
+}
+
+#[test]
+fn a_change_to_its_own_skill_made_shared_moves_it_with_its_files() {
+    let rig = Rig::new();
+    rig.bot("a", json!({}));
+    rig.bot("b", json!({}));
+    let old = skill("pack-list", "Write the packing list for a trip", "");
+    rig.ok(
+        "skill.write",
+        json!({"bot": "a", "name": "pack-list", "text": old}),
+    );
+    rig.write("a/skills/pack-list/lists/winter.md", "Gloves.");
+    let better = skill("pack-list", "Write the packing list, by weather", "");
+    let suggest = |text: &str| {
+        let params = json!({"bot": "a", "name": "pack-list", "text": text});
+        rig.ok("skill.propose", params)["change"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let own = rig.home().bot("a").unwrap().skills.join("pack-list");
+
+    // Its own having changed since the suggestion is not removed without force.
+    let id = suggest(&better);
+    let edited = skill("pack-list", "The person's own edit", "");
+    rig.ok(
+        "skill.write",
+        json!({"bot": "a", "name": "pack-list", "text": edited}),
+    );
+    let asked = rig.ask(
+        "change.approve",
+        json!({"bot": "a", "id": id, "shared": true}),
+    );
+    assert_eq!(asked, Err("conflict".into()));
+    assert!(own.join("SKILL.md").is_file() && !rig.home().shared_skills_dir().exists());
+    rig.ok("change.reject", json!({"bot": "a", "id": id}));
+
+    // Made shared, every bot reads the new text, the one that suggested it too, with what is beside it.
+    let id = suggest(&better);
+    let done = rig.ok(
+        "change.approve",
+        json!({"bot": "a", "id": id, "shared": true}),
+    );
+    assert_eq!(done["change"]["state"], "shared");
+    assert_eq!(rig.read(".shared/skills/pack-list/SKILL.md"), better);
+    assert_eq!(
+        rig.read(".shared/skills/pack-list/lists/winter.md"),
+        "Gloves."
+    );
+    assert!(!own.exists());
+    for bot in ["a", "b"] {
+        let read = shown(&rig, bot, "pack-list").unwrap();
+        assert_eq!(
+            (&read["text"], &read["shared"]),
+            (&json!(better), &json!(true)),
+            "{bot}"
+        );
+    }
+
+    // Its own was removed by a change of the person's, which brings it back with its files.
+    let changes = rig.ok("change.list", json!({"bot": "a"}));
+    let gone = changes["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["summary"] == "made a shared skill of all bots")
+        .unwrap_or_else(|| panic!("{changes}"));
+    assert_eq!(gone["state"], "applied");
+    assert_eq!(gone["approved"], true);
+    rig.ok("change.undo", json!({"bot": "a", "id": gone["id"]}));
+    assert_eq!(shown(&rig, "a", "pack-list").unwrap()["text"], edited);
+    assert_eq!(rig.read("a/skills/pack-list/lists/winter.md"), "Gloves.");
 }
 
 #[test]

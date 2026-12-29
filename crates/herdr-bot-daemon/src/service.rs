@@ -1011,7 +1011,7 @@ impl Service {
             }
             let rest: Vec<&str> = config.packs.iter().map(String::as_str).filter(|pack| *pack != library::CORE).collect();
             let text = format!(
-                "[nightherd] {} now has the skills that every assistant begins with: writing for you to send, remembering and                  finding things, handing work on, making files and showing results. To see them: {} library show {}. To switch                  them off: {} bot update {} --packs={}",
+                "[nightherd] {} now has the skills that every assistant begins with: writing for you to send, remembering and finding things, handing work on, making files and showing results. To see them: {} library show {}. To switch them off: {} bot update {} --packs={}",
                 config.name,
                 self.command(),
                 library::CORE,

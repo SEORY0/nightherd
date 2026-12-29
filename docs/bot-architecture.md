@@ -3442,8 +3442,10 @@ is refused. One that cannot be read shows as the problem `shared-skill:<name>` i
 
 **A bot's suggestion still waits for the person**, and they choose where it goes. `change approve <bot> <id>` makes it the bot's own
 as before. `change approve <bot> <id> --shared` writes it to the shared skills in place of that: the change ends in the new state
-`shared`, the bot's folder stays as it was, and the record has it. A shared skill of that name that says something else is not written
-over without `--force`. A change in the state `shared` cannot be undone as a change of the bot's files; `skill shared delete` removes
+`shared`, and the record has it. The files that the bot has beside the skill are copied along. When the suggestion changes a skill
+that the bot has of its own, that one is then removed by a change of the person's (which `change undo` takes back, with its files), as
+`skill share` does: by one name a bot's own comes first, so it would go on reading the old text. A shared skill of that name that says
+something else is not written over without `--force`, and neither is the bot's own removed when it changed since the suggestion. A change in the state `shared` cannot be undone as a change of the bot's files; `skill shared delete` removes
 the skill. In the window, a suggested skill has **Accept for all bots** beside **Accept**, and the Library shows the shared skills.
 
 **In the window** (`defaults/mods/bots/library.js`, `memory.js`):
