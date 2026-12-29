@@ -1322,7 +1322,10 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   `recall` for memory and `search_past` for its own chat and the rooms it is in, and never finds another bot's.
   Search goes by words unless the person sets up a model on their own machine for search by meaning:
   `nightherd-botd settings set embedder ollama <model> [<url>]` or `embedder command <program>` (`embedder none`
-  to stop); it is kept with the daemon's settings in the bots' home, and nothing is sent anywhere else. Long conversations are
+  to stop); it is kept with the daemon's settings in the bots' home, and nothing is sent anywhere else.
+  `nightherd-botd settings embedder` says whether it is on and ready, which embedding models the Ollama on this
+  machine has, those for many languages first, and what to install when there is none (`ollama pull bge-m3`).
+  After `--` a fact or a query may begin with dashes (`know save project -- "--release is the flag"`). Long conversations are
   summed up in the background (`nightherd-botd summary list bot:<id>`), and a bot's new session is told the newest
   summaries; `settings set summaries off` stops that. Now and then the daemon also looks back at
   a chat and saves facts worth keeping, under the same rules as a bot and never a rule (`bot update <id>
@@ -1374,10 +1377,21 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   changed the work; Stop says "Stopping…" until the daemon confirms that all has stopped, or lists what has not;
   a turn that failed or was cut off has Continue, until the person writes or the bot is at a later turn. Up to where each conversation was read is the daemon's, the
   same in every window.
+  Memory beside a bot's chat lists what is known by category (about the person, standing preferences, people and
+  places, projects: shared by all bots; and that bot's own notes). A fact opens to where it is from and what it
+  was before, with Correct (it was wrong), It changed (a newer state, the old one kept) and Forget, which after a
+  second press removes it everywhere and offers new sessions to the bots that may still remember it. Add writes
+  one by hand, and facts that wait for the person have Accept and Reject there and on Overview. The field at the
+  top of the bots' sidebar, and the Search page, search memory and earlier conversations at once, with filters
+  for where (memory, conversations, one category), which bot, and when; a fact that is found opens in Memory, and
+  something said opens its chat at that message. The Search page and a bot's settings (the gear beside its chat)
+  say whether search also goes by meaning and switch it on with a model for many languages found in the Ollama on
+  this machine, or say what to install. A bot's settings also have how it saves what it learns: by itself (the
+  default), after the person agrees, or not at all.
   A bot is drawn as a shape in a color whose eyes show what it is at. Clicking the picture beside its chat changes
   both, as does `bot update <bot> --shape star --color red` (the shapes are in the mod's `shapes/`).
   In another layout the palette's Bots and `mod.open {"name": "bots"}` open the
-  same as a dialog, or take a block with props `{bot}`, `{room}` or `{page: "home" | "automations"}`.
+  same as a dialog, or take a block with props `{bot}`, `{room}` or `{page: "home" | "automations" | "safety" | "search"}`.
   `{part}` draws one part of the default layout and relies on its node ids, so
   to arrange these otherwise, clone that layout.
   The window starts the daemon when there are bots; the switch on Automations stops that.

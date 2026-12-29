@@ -288,6 +288,8 @@ export class Chat {
     const beside = !one.tools && !one.approval && !one.draft && !editing && (this.over === one.id || host.open.has(`steps-${one.id}`) || host.menus.open === `bots-react-${one.id}` || (Boolean(one.entry) && host.deleting === one.entry)) ? [this.actions(t, one)] : [];
     const face = faces && !mine ? [div().flex_none().w(28).child(down ? div() : bot ? avatar(this.ui, t, bot, "idle", 28, t.background) : h_flex().size(28).rounded(14).bg(card(t)).items_center().justify_center().child(this.ui.svg("mods/bots/chat.svg").size(14).text_color(t.muted)))] : [];
     return h_flex().id(`bots-msg-${one.id}`).w(width).gap(8).when(mine, (el) => el.justify_end())
+      // What a search led here for stands out.
+      .when(host.isSought(one), (el) => el.py(4).rounded(14).bg(t.hover))
       .when(face.length > 0, (el) => el.items_end()).when(!face.length, (el) => el.items_center())
       .on_hover((over, cx) => { if (over ? this.over !== one.id : this.over === one.id) { this.over = over ? one.id : null; cx.notify(); } })
       .children(mine ? beside : face).child(said).children(mine ? [] : beside);

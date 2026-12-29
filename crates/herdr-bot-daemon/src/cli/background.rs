@@ -37,6 +37,11 @@ Background
                             and prints {\"embeddings\": [[numbers]]}. Never a
                             service elsewhere. none (default): search goes by
                             words, with common Korean paraphrases
+  settings embedder [--url <url>]
+                            whether search goes by meaning, and what there is
+                            on this machine to turn that on with: the embedding
+                            models of the Ollama here, those for many languages
+                            first, and what to install when there is none
   settings set summaries <on|off>
                             whether summaries of conversations are written in the
                             background (default on)
@@ -168,6 +173,31 @@ pub(super) fn settings(context: &mut Context, action: &str, args: Vec<String>) -
                 _ => return usage(format!("unknown setting {name:?}; there are keep-awake, primary, coding-agent, projects, coding-autonomy, coding-packs, coding-cloud, embedder and summaries")),
             };
             context.show(&by_caller(Request::new("settings.update").with(param, value)), shown)
+        }
+        "embedder" => {
+            let (_, args) = plain(context, args, [], &["url"], &[])?;
+            let request = Request::new("embedder.status").with("url", args.value("url"));
+            context.show(&by_caller(request), |body| {
+                let ollama = &body["ollama"];
+                let names = |list: &Value| or_else(items(list).map(word).collect(), "none").replace('\n', ", ");
+                let state = match (body["on"] == true, &body["ready"]) {
+                    (false, _) => "off (search goes by words)".to_owned(),
+                    (true, Value::Bool(false)) => format!("on, but not ready: {}", embedder_line(&body["embedder"])),
+                    (true, _) => format!("on: {}", embedder_line(&body["embedder"])),
+                };
+                let mut lines = vec![
+                    format!("search by meaning: {state}"),
+                    format!("ollama at {}: {}", word(&ollama["url"]), if ollama["running"] == true { "runs" } else { "does not answer" }),
+                    format!("embedding models: {}", names(&ollama["models"])),
+                    format!("for many languages: {}", names(&ollama["multilingual"])),
+                    format!("vectors: {} of {} texts", body["vectors"], body["texts"]),
+                ];
+                if let Some(model) = body["suggested"]["model"].as_str().filter(|_| body["on"] != true) {
+                    lines.push(format!("turn it on with: nightherd-botd settings set embedder ollama {model}"));
+                }
+                lines.extend(["problem", "needs"].iter().filter_map(|key| body[*key].as_str().map(str::to_owned)));
+                lines.join("\n")
+            })
         }
         "" => usage("settings needs a subcommand"),
         _ => usage(format!("unknown command \"settings {action}\"")),

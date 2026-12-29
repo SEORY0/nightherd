@@ -332,7 +332,8 @@ nightherd-botd room stop design bob
 | `chat.js`, `about.js` | a chat or a room, and what is beside it |
 | `choices.js` | a question with answers to pick from, as a card in the chat (Phase 15) |
 | `composer.js`, `cards.js` | the files that go with a message and the files of a chat, and the cards a bot shows (Phase 19) |
-| `memory.js`, `subagents.js`, `routines.js`, `coding.js` | a bot's pages for its memory (Phase 3), subagents (Phase 4) and routines (Phase 5), and who does coding work and where (Phase 11) |
+| `memory.js`, `subagents.js`, `routines.js`, `coding.js` | a bot's pages for its memory (Phase 3; since Phase 20 the facts every bot shares and its own notes), subagents (Phase 4) and routines (Phase 5), and who does coding work and where (Phase 11) |
+| `search.js` | the search over memory and earlier conversations, and whether it also goes by meaning (Phase 20) |
 | `library.js` | the skills a bot can use, its own and those of the app, and the list after a `/` (Phase 12) |
 | `work.js` | in the view of the terminals: what bots have under way, the row over a terminal of theirs, and what came of a job whose terminal is gone |
 | `characters.js`, `shapes/` | what a bot looks like, and what the person chooses that from (Phase 10) |
@@ -2742,7 +2743,8 @@ common. Now there are single facts, kept by the daemon (`src/memory/`, `src/serv
 | `bot` | what only this bot needs: the note of one bot, never shared |
 
 Search over memory and earlier conversations, summaries of conversations and the upkeep of memory in the background
-are the second part ("Phase 20: search and summaries" below). The window's side comes after that.
+are the second part ("Phase 20: search and summaries" below). The window's side comes after that ("Phase 20: memory
+and search, the window").
 
 ### A fact
 
@@ -2955,6 +2957,17 @@ entry.
 | --- | --- | --- |
 | `search` | `query`, `scope` (`all`, `memory`, `chats`, or a category), `bot`, `conv`, `since`, `until` (a day in UTC, `2026-12-22`, or a time), `literal`, `subject`, `limit` | `results`, the best first; `more`; `semantic` |
 | `summary.list` | `conv`, `limit` | `summaries`, the oldest first; `more` |
+| `embedder.status` | `url` (an Ollama on this machine other than the one of the settings) | `on`, `embedder`, `ready`, `problem`, `ollama` (`url`, `running`, `models`, `multilingual`), `suggested`, `needs`, `get`, `texts`, `vectors` |
+
+`embedder.status` is the person's alone, and for the window: whether a model is set (`on`), whether it is there to be
+asked (`ready`: the Ollama answers and has the model; not known for a program of the person's, which is not run to
+find out), and what there is to turn it on with. The Ollama on this machine is asked for its models (`/api/tags`,
+two seconds at most, never through a proxy): `models` are those whose names say that they embed, `multilingual`
+those of them known to be made for many languages (`bge-m3`, `multilingual-e5`, `paraphrase-multilingual`,
+`snowflake-arctic-embed2`, `granite-embedding:278m`, `embeddinggemma`, `qwen3-embedding`, ...; a guess by the name,
+and the person may set any model with `settings set embedder`). `suggested` is the first of those as a setting to
+turn on with, and without one `needs` says in words what to install (`get`: `ollama pull bge-m3`). `texts` and
+`vectors` say how far the vectors are made.
 
 A result is `{kind: "fact", fact, open?}` or `{kind: "message", conv, entry, seq, author, text, outside?, open: {conv,
 entry, seq}}`, each with `score`, `exact`, `by` (`words`, `meaning`) and `at`.
@@ -2965,6 +2978,7 @@ nightherd-botd search INC-2026-0412
 nightherd-botd search '"release plan"' --scope chats --bot ada --since 2026-12-01
 nightherd-botd search 환불 --scope project --until 2026-12-22 --literal
 nightherd-botd summary list bot:ada
+nightherd-botd settings embedder
 nightherd-botd settings set embedder ollama bge-m3
 nightherd-botd settings set embedder command my-embedder --fast
 nightherd-botd settings set embedder none
@@ -3056,6 +3070,94 @@ upkeep under the guard and never a rule; mixed turns; a rule after a read from o
 - The date filters are UTC days.
 - Tools used inside a terminal are not seen, so the rule about reading from outside holds for sessions only.
 
+## Phase 20: memory and search, the window
+
+The `bots` mod shows and does all of the above: `defaults/mods/bots/memory.js` (what is known), `search.js` (the
+search and whether it goes by meaning), and `side.js`, `head.js`, `home.js`, `about.js` and `main.js` for the ways to
+them.
+
+### Memory
+
+The Memory page beside a bot's chat begins with what is known (`know list --bot <id>`): the facts of the four shared
+categories, each headed "every bot knows", and that bot's own notes. A row of names with counts shows one category
+at a time.
+
+- **A fact** is its words, and below them its id, what it is about, where it is from ("You told Ada", "Bob concluded
+  it", "From acme.example/news, checked by Ada", "From Ada's old MEMORY.md") and since when it holds. A press opens
+  it: its earlier states with their days (`know history`), when it was corrected, a link to the conversation it was
+  learnt in, which opens at that message, and three buttons.
+- **Correct** (it was wrong: `know correct <id> [--category <c>] -- <text>`), **It changed** (a newer state:
+  `know save <category> --replaces <id> -- <text>`) and **Add** (`know save <category> [--bot <id>] -- <text>`) write
+  in one place, with the category to choose where it can be chosen. What the daemon refuses (a secret, an address,
+  a rule that is not the person's) is said below, and what was written stays to be changed. The text follows `--`,
+  which `know save`, `know correct` and `search` take since this phase, so that it may begin with dashes.
+- **Forget** asks once more ("Sure?"), then `know forget <id>`. What follows says which bots were told, that a
+  session which runs may still remember it, and offers **New session** (`bot start <id> --new`) for those bots; when
+  no bot runs, for this one, whose session would otherwise be taken up again with it.
+- **Waiting for you** has the facts that wait (`know list --pending`) with why (what the guard found, in words), and
+  Accept (`know accept`) and Reject (forget, at the second press). They are also among what needs the person on
+  Overview, and count in the number on the Memory tab and the dot in the sidebar (`pending_facts`).
+
+Who the bot is and its skills follow as before. A daemon from before there were facts answers `know list` with
+`unknown_op` (or its program with `usage`): then the page of notes shows in place of the facts, to be edited as it
+was (Phase 3).
+
+### Search
+
+A field at the top of the bots' sidebar (`side.js`; in a rail, a button) takes a query and opens the Search page
+with it; the page is also one of the names over the pages that belong to no bot, and one of the lines in the dialog.
+One search over memory and earlier conversations (`search ... --limit 40 -- <query>`), the best first:
+
+- **Filters**: where (everything, memory, conversations, or one category), which bot, when (since yesterday, the
+  last 7, 30 or 365 days, or between two days, as UTC days), and "Word for word" (`--literal`). Changing one searches
+  again.
+- **A result** says where it is ("Memory · Ongoing projects", "Chat with Ada · You", a room by its name), what it
+  says, and "word for word" or "by meaning" where that is how it was found. A fact opens in the Memory of the bot
+  whose note it is, else of the bot whose chat is open, the main bot or the first, shown first there ("From your
+  search"). Something said opens its chat or room at that message (`reveal`, which reads further back until it is
+  there), and the message stands out until another chat is chosen.
+- Over the results it says whether they were found "by words" or "by words and by meaning".
+
+### Search by meaning
+
+A card on the Search page ("How it searches") and in a bot's settings ("Search, for all bots") says what
+`settings embedder` answers, and has the switch:
+
+| What the daemon says | What shows |
+| --- | --- |
+| off, a model for many languages is in the Ollama here | "Off: search goes by words. bge-m3 is here to turn it on with." The switch sets `settings set embedder ollama <model> <url>` |
+| off, none there | what to install in words (Ollama, then `ollama pull bge-m3`), with buttons that copy the command and look again. The switch does nothing until then |
+| on and ready | "On · bge-m3 in Ollama on this machine", and how many texts have vectors while they are made. The switch sets `embedder none` |
+| on, not ready | why, in the color of what is wrong: no Ollama answers, or it has not got the model |
+| on, a program of the person's | "On · your program <name>" |
+
+With several models for many languages there, each is a name to press. Nothing of this shows with a daemon that
+does not know `settings embedder`.
+
+### A bot's settings
+
+"Memory" in a bot's settings (the gear beside its chat) has how it saves what it learns (`bot update <id>
+--memory-updates`): **By itself** (`auto`, the usual way since this phase), **After you agree** (`review`) or
+**Nothing** (`off`), each with what it means, and a switch for the look back in the background (`--reflect-every 20`
+or `0`). For a bot of a daemon from before (it has no `pending_facts`) the words are those of that daemon: each
+change waits unless the person says otherwise, and it is asked in its chat.
+
+### Tests
+
+`scripts/bots.test.ts`: facts in words; the list by category with source and history; adding, correcting and
+replacing, with a refusal that keeps what was written; forgetting in two presses with the offer of new sessions;
+accepting and rejecting what waits, on the page and on Overview; the filters as arguments; the sidebar's field, the
+results and where each opens; the page without results, with an error and with a daemon from before; the card for
+search by meaning in each of its states; a bot's memory settings; the page of notes with a daemon from before.
+`tests/search.rs` has `embedder.status` against an Ollama of the test's, and `tests/cli.rs` the `--` before a text.
+
+### Limits
+
+- A fact opens in one bot's Memory: there is no page of memory that belongs to no bot.
+- The Memory page asks for 500 facts at once and says how many more there are; search finds the rest.
+- Whether a model is for many languages is told by its name; any other is set from the command line.
+- A program of the person's (`embedder command`) is not tried by the status, so that it shows as on, not as ready.
+
 ## Roadmap
 
 | Phase | Goal |
@@ -3080,7 +3182,7 @@ upkeep under the guard and never a rule; mixed turns; a rule after a read from o
 | **17** | Chat as it happens, the daemon's half: a timeline for each conversation and events that follow it, with texts while they are written, tools, approvals, how a message went into work, how each turn ended, and what the person has seen. |
 | **18** | Safety, in the daemon: a record of what was decided, a vault for secrets that no bot is started with, secrets masked in chats, drafts that only the person sends, and balanced autonomy with a safety review and the person's rules for it. In the window: cards for approvals with the reason and for drafts, and a Safety page with the rules, the vault and the record. |
 | **19** | Rich chat, the daemon's half: files and images with a message, kept once by what they are and given to each harness as it takes them (shown to claude, codex and ACP agents that take images, a path for the rest), and the tools `attach` and `say` for what a bot shows while it works. Cards of fixed shapes and emoji reactions (`card`, `react`), and the person editing and deleting their own messages, with the bot told at its next turn and a deleted text gone from all that is kept. In the window: files picked or dropped on a chat and sent with or without words, images shown in the chat, the five cards, reactions, Edit and Delete on the person's own messages with the offer of a new session (`bot start --new`), all of it as it happens. |
-| **20** | Memory, the daemon's first part: facts that every bot knows (profile, rules, world, projects) and each bot's own notes, saved at once with where they are from, with a history of what changed, corrections, and forgetting that removes a fact everywhere and tells running bots. No secrets or contact details, and no rule from anybody but the person. The tools `remember`, `correct`, `forget` and `recall`, and two layers of the prompt for the rules and what is known. Second part: one search over memory and earlier conversations, by words (Korean stems and character pairs, ids whole) and, with a local embedder the person sets up, by meaning, merged and filtered by scope, bot, conversation and date (`search`, the tools `recall` and `search_past`, "Possibly relevant memory" with a turn); summaries of conversations written in the background for new sessions; and memory upkeep in the background in place of the question in the chat. |
+| **20** | Memory, the daemon's first part: facts that every bot knows (profile, rules, world, projects) and each bot's own notes, saved at once with where they are from, with a history of what changed, corrections, and forgetting that removes a fact everywhere and tells running bots. No secrets or contact details, and no rule from anybody but the person. The tools `remember`, `correct`, `forget` and `recall`, and two layers of the prompt for the rules and what is known. Second part: one search over memory and earlier conversations, by words (Korean stems and character pairs, ids whole) and, with a local embedder the person sets up, by meaning, merged and filtered by scope, bot, conversation and date (`search`, the tools `recall` and `search_past`, "Possibly relevant memory" with a turn); summaries of conversations written in the background for new sessions; and memory upkeep in the background in place of the question in the chat. In the window: Memory beside a chat lists the shared facts by category and the bot's notes, with source and history, Correct, It changed, Forget (with the offer of new sessions), Add, and Accept or Reject for what waits; a field at the top of the sidebar and a Search page find memory and earlier conversations with filters for scope, bot and date, and open a fact in Memory or a chat at the message; search by meaning is shown and switched there and in a bot's settings (`settings embedder`), with what to install when no local model is found. |
 
 `nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.

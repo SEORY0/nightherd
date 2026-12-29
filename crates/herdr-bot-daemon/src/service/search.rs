@@ -170,6 +170,94 @@ impl Service {
         made
     }
 
+    /// `embedder.status`: whether search goes by meaning too, and what there
+    /// is on this machine to turn that on with. For the window, which shows
+    /// it beside the search and in the settings. Only this machine is asked:
+    /// the Ollama of the settings, of `url`, or where one usually listens.
+    ///
+    /// `on` says that a model is set, and `ready` that it is there to be
+    /// asked (not known for a program of the person's, which is not run for
+    /// this). `suggested` is a model for many languages that the Ollama has,
+    /// and `needs` says what to install when there is none.
+    pub(super) fn embedder_status(&self, params: Params) -> Reply {
+        params.only(&["url", "caller"])?;
+        self.person_only(&params)?;
+        let set = Settings::load(&self.home)?.embedder;
+        let asked = params.optional::<String>("url")?;
+        let url = asked.unwrap_or_else(|| match &set {
+            Some(embed::Config::Ollama { url, .. }) => url.clone(),
+            _ => embed::OLLAMA_URL.to_owned(),
+        });
+        let installed = match embed::ollama_models(&url, embed::LOOK_WAIT) {
+            Ok(models) => Some(models),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return Err(e.into()),
+            Err(_) => None,
+        };
+        let models: Vec<&String> = installed.iter().flatten().collect();
+        let embedding: Vec<&str> = models
+            .iter()
+            .filter(|name| embed::embeds(name))
+            .map(|name| embed::plain(name))
+            .collect();
+        let many: Vec<&str> = embedding
+            .iter()
+            .copied()
+            .filter(|name| embed::multilingual(name))
+            .collect();
+        let get = format!("ollama pull {}", embed::SUGGESTED_MODEL);
+        let (ready, problem) = match &set {
+            None => (json!(false), None),
+            Some(embed::Config::Command { .. }) => (Value::Null, None),
+            Some(embed::Config::Ollama { model, .. }) => match &installed {
+                None => {
+                    let problem = format!(
+                        "No Ollama answers at {url}, so search goes by words for now. Start Ollama, or turn search by meaning off."
+                    );
+                    (json!(false), Some(problem))
+                }
+                Some(_)
+                    if models
+                        .iter()
+                        .any(|name| embed::plain(name) == embed::plain(model)) =>
+                {
+                    (json!(true), None)
+                }
+                Some(_) => {
+                    let problem = format!(
+                        "The Ollama at {url} has no model {model}, so search goes by words for now. Get it with: ollama pull {model}"
+                    );
+                    (json!(false), Some(problem))
+                }
+            },
+        };
+        let needs = match (&installed, many.is_empty()) {
+            (_, false) => None,
+            (None, _) => Some(format!(
+                "Search by meaning needs an embedding model for many languages that runs on this machine. Install Ollama (ollama.com), start it, and get a model with: {get}. Nothing of your chats leaves this machine for it."
+            )),
+            (Some(_), _) => Some(format!(
+                "Ollama runs here, but has no embedding model for many languages. Get one with: {get}"
+            )),
+        };
+        self.search_refresh();
+        let (texts, vectors) = self.search.counts();
+        Ok(json!({
+            "on": set.is_some(),
+            "embedder": set,
+            "ready": ready,
+            "problem": problem,
+            "ollama": {
+                "url": url, "running": installed.is_some(),
+                "models": embedding, "multilingual": many,
+            },
+            "suggested": many.first().map(|model| json!({ "kind": "ollama", "model": model, "url": url })),
+            "needs": needs,
+            "get": get,
+            "texts": texts,
+            "vectors": if set.is_some() { vectors } else { 0 },
+        }))
+    }
+
     /// `search`: what is known and what was said, by words and by meaning.
     /// `scope` is `all` (the default), `memory`, `chats`, or a category of
     /// memory. `bot`, `conv`, `since` and `until` narrow it down, and

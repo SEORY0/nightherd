@@ -181,6 +181,19 @@ fn search_and_summaries_from_the_command_line() {
     assert!(text(home, &["settings", "set", "embedder", "ollama", "bge-m3"]).contains("\nembedder: ollama bge-m3 at http://127.0.0.1:11434\n"));
     assert_eq!(json(home, &["settings", "set", "embedder", "ollama", "bge-m3", "https://example.com"])["code"], "invalid");
     assert!(text(home, &["settings", "set", "embedder", "none"]).contains("\nembedder: none (search goes by words)\n"));
+    // After -- a fact or a query may begin with dashes.
+    let dashed = json(home, &["know", "save", "project", "--", "--release is the flag of the launch script"]);
+    assert_eq!(dashed["fact"]["text"], "--release is the flag of the launch script", "{dashed}");
+    let found = json(home, &["search", "--scope", "memory", "--", "--release"]);
+    assert_eq!(found["results"][0]["fact"]["id"], dashed["fact"]["id"], "{found}");
+    let fixed = json(home, &["know", "correct", dashed["fact"]["id"].as_str().unwrap(), "--", "--fast is the flag of the launch script"]);
+    assert_eq!(fixed["fact"]["text"], "--fast is the flag of the launch script");
+    assert_eq!(json(home, &["know", "forget", dashed["fact"]["id"].as_str().unwrap()])["ok"], true);
+    // What there is to turn it on with: asked of this machine only, here where nothing listens.
+    let nobody = format!("http://{}", std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap());
+    let status = text(home, &["settings", "embedder", "--url", &nobody]);
+    assert!(status.starts_with("search by meaning: off (search goes by words)\n") && status.contains("does not answer") && status.contains("ollama pull bge-m3"), "{status}");
+    assert_eq!(json(home, &["settings", "embedder", "--url", "http://example.com"])["code"], "invalid");
     assert!(text(home, &["settings", "set", "summaries", "off"]).ends_with("summaries: off\n"));
     assert!(text(home, &["settings", "set", "summaries", "on"]).ends_with("summaries: on\n"));
 }

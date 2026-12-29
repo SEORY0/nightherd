@@ -29,7 +29,8 @@ What your assistants know
   know history <id>         the states a fact went through, the oldest first
   know accept <id>          let a fact count that waited for you (forget turns
                             it down)
-                            (text - reads standard input)
+                            (text - reads standard input; after -- a text
+                            may begin with dashes)
 
 Search
   search <query> [--scope all|memory|chats|<category>] [--bot <id>]
@@ -87,7 +88,7 @@ pub(super) fn run(context: &mut Context, action: &str, args: Vec<String>) -> Res
         "save" => {
             let values = ["bot", "subject", "kind", "replaces", "source"];
             let ([category, text], args) =
-                plain(context, args, ["category", "text"], &values, &[])?;
+                worded(context, args, ["category", "text"], &values, &[])?;
             let mut request = Request::new("know.save")
                 .with("category", category)
                 .with("text", or_stdin(text)?);
@@ -110,8 +111,8 @@ pub(super) fn run(context: &mut Context, action: &str, args: Vec<String>) -> Res
         }
         "correct" => {
             let values = ["subject", "kind", "category"];
-            let args = Args::parse(args, &values, &[])?;
-            args.no_rest()?;
+            let mut args = Args::parse(args, &values, &[])?;
+            args.positional.extend(args.rest.take().unwrap_or_default());
             context.json |= args.switch("json");
             let (id, text) = match args.positional.as_slice() {
                 [id] => (id.clone(), None),
@@ -158,10 +159,25 @@ pub(super) fn run(context: &mut Context, action: &str, args: Vec<String>) -> Res
     }
 }
 
+/// As `plain`, with what follows `--` as the last of the arguments: a fact or
+/// a query may begin with dashes, and a window cannot know that none does.
+fn worded<const N: usize>(
+    context: &mut Context,
+    args: Vec<String>,
+    names: [&str; N],
+    values: &[&str],
+    switches: &[&str],
+) -> Result<([String; N], Args)> {
+    let mut args = Args::parse(args, values, switches)?;
+    args.positional.extend(args.rest.take().unwrap_or_default());
+    context.json |= args.switch("json");
+    Ok((args.exactly(names)?, args))
+}
+
 /// `search`: one search over memory and earlier conversations.
 pub(super) fn search(context: &mut Context, args: Vec<String>) -> Result<()> {
     let values = ["scope", "bot", "conv", "since", "until", "limit"];
-    let ([query], args) = plain(context, args, ["query"], &values, &["literal"])?;
+    let ([query], args) = worded(context, args, ["query"], &values, &["literal"])?;
     let mut request = Request::new("search").with("query", query);
     for name in ["scope", "bot", "conv", "since", "until"] {
         request = request.with(name, args.value(name));

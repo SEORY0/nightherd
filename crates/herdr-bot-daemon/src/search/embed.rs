@@ -112,6 +112,86 @@ impl Config {
     }
 }
 
+/// Where an Ollama listens unless the person said otherwise.
+pub const OLLAMA_URL: &str = "http://127.0.0.1:11434";
+/// The model to get when there is none: it knows a hundred languages,
+/// Korean among them.
+pub const SUGGESTED_MODEL: &str = "bge-m3";
+/// How long a look at what is installed may take: somebody waits for it.
+pub const LOOK_WAIT: Duration = Duration::from_secs(2);
+
+/// What the names of embedding models have in them, as Ollama lists them.
+const EMBEDS: [&str; 8] = [
+    "embed",
+    "bge",
+    "e5",
+    "minilm",
+    "paraphrase",
+    "gte-",
+    "labse",
+    "sentence",
+];
+/// Those of them that were made for many languages and not for English alone.
+const MULTILINGUAL: [&str; 8] = [
+    "bge-m3",
+    "multilingual",
+    "snowflake-arctic-embed2",
+    "granite-embedding:278m",
+    "embeddinggemma",
+    "qwen3-embedding",
+    "jina-embeddings-v3",
+    "labse",
+];
+
+/// Whether a model's name says that it turns texts into vectors.
+pub fn embeds(name: &str) -> bool {
+    let name = name.to_lowercase();
+    EMBEDS.iter().any(|mark| name.contains(mark))
+}
+
+/// Whether a model's name is one of those known to understand many
+/// languages. A guess by the name: the person may set any model they like.
+pub fn multilingual(name: &str) -> bool {
+    let name = name.to_lowercase();
+    MULTILINGUAL.iter().any(|mark| name.contains(mark))
+}
+
+/// A model as the person names it: without the tag that Ollama adds by itself.
+pub fn plain(name: &str) -> &str {
+    name.strip_suffix(":latest").unwrap_or(name)
+}
+
+/// The models an Ollama at `url` has, by their names. An error with
+/// `InvalidInput` for an address that is not this machine's, and any other
+/// when nothing answers there.
+pub fn ollama_models(url: &str, wait: Duration) -> io::Result<Vec<String>> {
+    let base = local(url)?;
+    let failed = |e: reqwest::Error| io::Error::other(format!("nothing answers at {base}: {e}"));
+    // As for the vectors: never through a proxy, and never on to another place.
+    let http = reqwest::blocking::Client::builder()
+        .timeout(wait)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(failed)?;
+    let answer = http
+        .get(format!("{}/api/tags", url.trim_end_matches('/')))
+        .send()
+        .map_err(failed)?;
+    if !answer.status().is_success() {
+        let status = answer.status();
+        return Err(io::Error::other(format!("{base} answered {status}")));
+    }
+    let answer: Value = serde_json::from_str(&answer.text().map_err(failed)?)
+        .map_err(|e| io::Error::other(format!("what {base} answered is no list of models: {e}")))?;
+    let models = answer["models"].as_array().cloned().unwrap_or_default();
+    let names = models.iter().filter_map(|model| {
+        let name = model["name"].as_str().or(model["model"].as_str())?;
+        Some(name.to_owned())
+    });
+    Ok(names.collect())
+}
+
 /// The vectors out of what a model answered: `{"embeddings": [[...]]}`, or
 /// the lists themselves.
 fn vectors(answer: &Value, wanted: usize) -> io::Result<Vec<Vec<f32>>> {
@@ -505,6 +585,35 @@ mod tests {
         let read: Config =
             serde_json::from_value(json!({"kind": "command", "command": ["embed"]})).unwrap();
         assert_eq!(read.embedder().unwrap().model(), "command:embed");
+    }
+
+    #[test]
+    fn models_for_many_languages_are_told_by_their_names() {
+        for name in [
+            "bge-m3:latest",
+            "snowflake-arctic-embed2:568m",
+            "granite-embedding:278m",
+            "paraphrase-multilingual:latest",
+            "jeffh/intfloat-multilingual-e5-large:f16",
+        ] {
+            assert!(embeds(name) && multilingual(name), "{name}");
+        }
+        for name in [
+            "nomic-embed-text:latest",
+            "mxbai-embed-large",
+            "all-minilm:l6-v2",
+            "granite-embedding:30m",
+        ] {
+            assert!(embeds(name) && !multilingual(name), "{name}");
+        }
+        assert!(!embeds("llama3.2:latest") && !embeds("qwen3:8b"));
+        assert_eq!(
+            (plain("bge-m3:latest"), plain("bge-m3:567m")),
+            ("bge-m3", "bge-m3:567m")
+        );
+        // Only this machine is asked what it has.
+        let far = ollama_models("http://example.com:11434", LOOK_WAIT).unwrap_err();
+        assert_eq!(far.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

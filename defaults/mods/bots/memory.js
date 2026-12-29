@@ -1,5 +1,8 @@
-// A bot's memory page: who it is, what it remembers, its skills, what it wants
-// to change about them, and what was changed. `host` is the Bots view, which
+// A bot's memory page: who it is, what it knows, its skills, what it wants
+// to change about them, and what was changed. What it knows are single facts
+// that the daemon keeps: those of the four categories that every bot shares,
+// and this bot's own notes. A daemon from before has a page of notes instead
+// (MEMORY.md), and that is what shows then. `host` is the Bots view, which
 // owns the calls and the common elements; `ui` is what gpui gives.
 
 import { diff } from "./diff.js";
@@ -19,6 +22,59 @@ const RULES = {
   fake_role: "poses as a system message", send_secrets: "sends secrets somewhere", run_download: "runs something it downloads",
   skip_approval: "skips approvals", invisible_text: "has text you cannot see",
 };
+/** The categories of memory, in the order they are told to a bot: what each is called, and what belongs there. */
+export const CATEGORIES = [
+  ["profile", "About you", "What you like, how you work, what you are called"],
+  ["rule", "Standing preferences", "How you always want something done. Every bot follows them, and only you set them"],
+  ["world", "People, places and organizations", "Who and what is around you"],
+  ["project", "Ongoing projects", "Goals, where things stand, what was decided"],
+  ["bot", "Its own notes", "What only this bot needs. No other bot is told"],
+];
+/** A daemon from before there were facts, or a program from before: it says so with one of these. */
+export const FROM_BEFORE = ["unknown_op", "usage"];
+/** So many facts are asked for at once. */
+const MOST_FACTS = 500;
+const FACT_RULES = { ...RULES, read_outside_in_this_turn: "was saved in a turn that read from outside" };
+
+/** What a category is called; a bot's notes by its name. */
+export function categoryName(key, bot = null) {
+  if (key === "bot") return bot?.name ? `${bot.name}'s own notes` : "A bot's own notes";
+  return CATEGORIES.find(([id]) => id === key)?.[1] ?? key;
+}
+
+/** The day of a time, as the daemon writes it. */
+export const day = (at) => (typeof at === "string" && /^\d{4}-\d{2}-\d{2}/.test(at) ? at.slice(0, 10) : "");
+
+/** Where a fact is from, in words. `name` gives a bot's name for its id. */
+export function sourceSaid(fact, name = (id) => id) {
+  const { kind, by, origin } = fact.source ?? {}, who = by ? name(by) : null;
+  if (kind === "outside") return `From ${origin || "outside"}, checked${who ? ` by ${who}` : ""}`;
+  if (kind === "file") return `From ${who ? `${who}'s` : "an"} old MEMORY.md`;
+  if (kind === "agent") return `${who ?? "A bot"} concluded it`;
+  return who ? `You told ${who}` : "You saved it";
+}
+
+/** What there is to say of a fact below its words: what it is about, where it is from, since when it holds. */
+export function factNote(fact, name) {
+  const about = fact.subject ? `about ${fact.subject}${fact.kind ? ` (${fact.kind})` : ""}` : "";
+  const since = day(fact.valid_from), until = day(fact.valid_to);
+  return [fact.id, about, sourceSaid(fact, name), until ? `${since} to ${until}` : since ? `since ${since}` : ""].filter(Boolean).join(" · ");
+}
+
+/** Why a fact waits for the person, in words. */
+export const factWarnings = (fact) => [...new Set((fact.findings ?? []).map((f) => `It ${FACT_RULES[f.rule] ?? "reads like an instruction to a bot"}.`))];
+
+/** The conversation a fact was learnt in, as the page that shows it: null where none is known. */
+export function placeOf(conv, entry) {
+  const [kind, id] = String(conv ?? "").split(/:(.*)/s);
+  return ["bot", "room"].includes(kind) && id ? { kind, id, ...(entry ? { found: entry } : {}) } : null;
+}
+
+/** The facts of each category that has some, in the order of the categories. */
+export function byCategory(facts, only = "all") {
+  return CATEGORIES.map(([key]) => [key, facts.filter((fact) => fact.category === key)]).filter(([key, list]) => (only === "all" ? list.length > 0 : key === only));
+}
+
 export const TEMPLATE = "---\nname: my-skill\ndescription: What it does, and when to use it\n---\n\nHow to do it, step by step.\n";
 
 /** `soul`, `memory` or `skill:<name>` for a person. */
@@ -39,9 +95,16 @@ export class MemoryPage {
     this.host = host;
     this.ui = ui;
     this.id = bot;
-    this.data = null; // { soul, memory, skills, held, problems, pending, past }
+    this.data = null; // { soul, memory, skills, held, problems, pending, past, facts }; facts is { list, more, waiting }, or null from a daemon without them
     this.error = null;
-    this.editing = null; // { subject, was, skill }: the skill that was opened, null for a new one
+    // { subject, was, skill }: the skill that was opened, null for a new one. For a fact: { subject: "fact", how: "add" | "correct" | "change", id, category, was }
+    this.editing = null;
+    this.only = "all"; // the category that shows
+    this.unfolded = new Set(); // facts that show where they are from and how they changed
+    this.histories = new Map(); // by fact: its states, the oldest first
+    this.sure = null; // the fact that one more press forgets
+    this.forgot = null; // what was just forgotten: { ids, told }
+    this.found = null; // the fact that a search led here for
     this.asked = 0;
     this.open = new Set();
     this.texts = new Map(); // unfolded skills
@@ -52,9 +115,10 @@ export class MemoryPage {
   async load() {
     const asked = ++this.asked, ask = (...args) => this.host.botd(args);
     try {
-      const [soul, memory, skills, waiting, { changes = [] }] = [
+      const [soul, memory, skills, waiting, { changes = [] }, facts] = [
         await ask("soul", "show", this.id), await ask("memory", "show", this.id),
         await ask("skill", "list", this.id), await ask("change", "list", this.id, "--pending"), await ask("change", "list", this.id, "--limit", "60"),
+        await this.facts(ask),
       ];
       const pending = [];
       for (const { id } of waiting.changes ?? []) pending.push((await ask("change", "show", this.id, id)).change);
@@ -62,12 +126,121 @@ export class MemoryPage {
       if (asked !== this.asked) return;
       this.data = {
         soul, memory, skills: skills.skills ?? [], held: skills.held ?? [], problems: skills.problems ?? [],
-        pending, past: changes.filter((c) => c.state !== "pending"),
+        pending, past: changes.filter((c) => c.state !== "pending"), facts,
       };
       this.error = null;
+      this.sought();
     } catch (e) {
       if (asked === this.asked) this.error = e.message;
     }
+  }
+
+  /** The shared facts and this bot's notes that hold now, and those that wait for the person. Null from a daemon that keeps a page instead. */
+  async facts(ask) {
+    try {
+      const now = await ask("know", "list", "--bot", this.id, "--limit", String(MOST_FACTS));
+      const waiting = await ask("know", "list", "--bot", this.id, "--pending", "--limit", "50");
+      return { list: now.facts ?? [], more: now.more ?? 0, waiting: waiting.facts ?? [] };
+    } catch (e) {
+      if (FROM_BEFORE.includes(e.code)) return null;
+      throw e;
+    }
+  }
+
+  /** The fact a search led here for, once: it shows first, with all there is to it. */
+  sought() {
+    const asked = this.host.app.shared("bots.fact");
+    if (!asked || asked.bot !== this.id || asked.t === this.soughtAt || Date.now() - asked.t > 15000) return;
+    this.soughtAt = asked.t;
+    this.found = asked.id;
+    this.unfolded.add(asked.id);
+    this.history(asked.id);
+  }
+
+  name(id) { return this.host.item({ kind: "bot", id })?.name ?? `@${id}`; }
+
+  async history(id) {
+    const shown = await this.host.botd(["know", "history", id]).catch(() => null);
+    if (shown) this.histories.set(id, shown.history ?? []);
+  }
+
+  unfoldFact(id, cx) {
+    this.sure = null;
+    if (this.unfolded.delete(id)) return cx.notify();
+    this.unfolded.add(id);
+    cx.notify();
+    cx.spawn(async (cx) => { await this.history(id); cx.notify(); });
+  }
+
+  /** Begins to write a fact: a new one, a correction of one that was wrong, or the newer state of one that changed. */
+  write(how, fact, cx) {
+    const category = fact?.category ?? (this.only === "all" ? "profile" : this.only);
+    this.editing = { subject: "fact", how, id: fact?.id ?? null, category, first: category, was: how === "add" ? "" : fact.text };
+    this.forgot = this.sure = null;
+    this.area.set_value(how === "add" ? "" : fact.text);
+    this.area.focus();
+    cx.notify();
+  }
+
+  /** Saves what was written. The daemon says why not: a secret, an address, a rule that is not the person's to a bot. */
+  keep(cx) {
+    const { how, id, category, first } = this.editing, text = this.area.value().trim(), whose = category === "bot" ? ["--bot", this.id] : [];
+    // After --, so that a text may begin with dashes; a lone "-" would mean standard input.
+    const said = ["--", text === "-" ? "- " : text];
+    const args = how === "correct" ? ["know", "correct", id, ...(category !== first ? ["--category", category] : []), ...said]
+      : ["know", "save", category, ...whose, ...(how === "change" ? ["--replaces", id] : []), ...said];
+    this.host.act(cx, "save:fact", async () => {
+      let done;
+      try { done = await this.host.botd(args); } finally { await this.load(); }
+      this.editing = null;
+      const { fact } = done;
+      if (fact?.id) this.histories.delete(fact.id);
+      if (id) this.histories.delete(id);
+      await this.host.overview();
+      if (done.known) this.host.notice = { text: `Known already, as ${fact.id}.`, bad: false };
+      else if (fact?.pending) this.host.notice = { text: "It reads like an instruction to a bot, so it waits for you above.", bad: false };
+    });
+  }
+
+  /** Lets a fact count that waited for the person. */
+  accept(id, cx) { this.act(cx, `fact:${id}`, "know", "accept", id); }
+
+  /** Removes a fact with all its earlier states, at the second press. Bots that run are told by the daemon. */
+  forget(id, cx) {
+    if (this.sure !== id) {
+      this.sure = id;
+      return cx.notify();
+    }
+    this.sure = null;
+    this.host.act(cx, `fact:${id}`, async () => {
+      let gone;
+      try { gone = await this.host.botd(["know", "forget", id]); } finally { await this.load(); }
+      this.unfolded.delete(id);
+      this.histories.delete(id);
+      if (this.found === id) this.found = null;
+      this.forgot = { ids: gone.forgotten ?? [id], told: gone.told ?? [] };
+      await this.host.overview();
+    });
+  }
+
+  /**
+   * New sessions for the bots that were told to forget, or for this one when none runs: what a harness
+   * wrote down of a session is only gone with the session, and one that is taken up again later has it still.
+   */
+  anew(cx) {
+    const told = this.forgot.told.length ? this.forgot.told : [this.id];
+    this.host.act(cx, "fact:anew", async () => {
+      for (const bot of told) await this.host.newer(["bot", "start", bot, "--new"], { timeout: 60000 });
+      this.forgot = null;
+      await this.host.overview();
+      this.host.notice = { text: `${told.map((id) => this.name(id)).join(", ")} began anew.`, bad: false };
+    });
+  }
+
+  /** Opens the conversation a fact was learnt in, at what was said there. */
+  toSource(fact, cx) {
+    const place = placeOf(fact.source?.conv, fact.source?.entry);
+    if (place && this.host.item(place)) this.host.go(place, cx);
   }
 
   /** Runs a command, then shows what came of it. */
@@ -136,6 +309,91 @@ export class MemoryPage {
       this.quiet(t, HINTS[subject]));
   }
 
+  /** A fact: what it says, and below that what it is about and where it is from. A press shows how it changed and what can be done with it. */
+  fact(t, fact, { waits = false } = {}) {
+    const { div, h_flex, v_flex, svg } = this.ui, { host } = this, { id } = fact, open = this.unfolded.has(id) || waits, busy = host.doing.has(`fact:${id}`);
+    const wrong = waits ? factWarnings(fact) : [], sure = this.sure === id, place = placeOf(fact.source?.conv, fact.source?.entry);
+    const earlier = (this.histories.get(id) ?? []).filter((one) => one.id !== id);
+    const words = v_flex().id(`bots-fact-${id}`).flex_none().w_full().px(12).py(9).gap(2).rounded(13)
+      .when(!waits, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.unfoldFact(id, cx)))
+      .child(h_flex().gap(8).items_start()
+        .child(div().flex_1().min_w(0).text_size(13).line_height("19px").text_color(t.foreground).child(fact.text))
+        .when(!waits, (el) => el.child(svg(I(open ? "chevron-down" : "chevron-right")).size(14).mt(3).flex_none().text_color(t.dim))))
+      .child(div().text_size(12).line_height("17px").text_color(t.muted).child(waits ? `${categoryName(fact.category, { name: this.name(this.id) })} · ${factNote(fact, (bot) => this.name(bot))}` : factNote(fact, (bot) => this.name(bot))));
+    if (!open) return words;
+    const buttons = waits ? [
+      host.button(t, `bots-fact-accept-${id}`, "Accept", (_e, cx) => this.accept(id, cx), { primary: true, off: busy }),
+      host.button(t, `bots-fact-forget-${id}`, sure ? "Sure?" : "Reject", (_e, cx) => this.forget(id, cx), { off: busy }),
+    ] : [
+      host.button(t, `bots-fact-correct-${id}`, "Correct", (_e, cx) => this.write("correct", fact, cx), { off: busy }).tooltip("It was wrong: the mistake is not kept"),
+      host.button(t, `bots-fact-change-${id}`, "It changed", (_e, cx) => this.write("change", fact, cx), { off: busy }).tooltip("It is different now: what it was is kept with the day it ended"),
+      host.button(t, `bots-fact-forget-${id}`, sure ? "Sure?" : "Forget", (_e, cx) => this.forget(id, cx), { off: busy }).tooltip("Removes it and its history everywhere"),
+    ];
+    return v_flex().flex_none().w_full().child(words)
+      .child(v_flex().id(`bots-fact-more-${id}`).flex_none().mx(12).mb(10).px(11).py(9).gap(6).rounded(9).bg(t.hover).text_size(12).line_height("18px")
+        .children(wrong.map((line) => div().text_color(t.blocked).child(line)))
+        .children(earlier.length ? [div().text_color(t.dim).child("Before"), ...earlier.map((one) => div().id(`bots-fact-was-${one.id}`).text_color(t.muted).child(`${[day(one.valid_from), day(one.valid_to)].filter(Boolean).join(" to ")}: ${one.text}`))] : [])
+        .when(Boolean(fact.corrected_at), (el) => el.child(div().text_color(t.dim).child(`Corrected ${day(fact.corrected_at)}`)))
+        .when(Boolean(place && host.item(place)), (el) => el.child(h_flex().child(link(this.ui, t, `bots-fact-source-${id}`, "Open the conversation it is from", (_e, cx) => this.toSource(fact, cx)))))
+        .child(h_flex().flex_wrap().gap(6).pt(2).children(buttons)));
+  }
+
+  /** Where a fact is written: its category, and its words. */
+  factEditor(t) {
+    const { div, h_flex, v_flex, Textarea } = this.ui, { host } = this, { how, id, category, was } = this.editing, bot = { name: this.name(this.id) };
+    const text = this.area.value().trim(), saving = host.doing.has("save:fact");
+    // The newer state of a fact is of the same category as the fact.
+    const choice = how === "change" ? [] : CATEGORIES.map(([key, , hint]) => host.chip(t, `bots-fact-category-${key}`, categoryName(key, bot), (_e, cx) => { this.editing.category = key; cx.notify(); }, category === key).tooltip(hint));
+    const title = { add: "A new fact", correct: `Correct ${id}: the mistake is not kept`, change: `What ${id} is now: what it was stays as its history` }[how];
+    return v_flex().id("bots-fact-editor").flex_none().gap(8)
+      .child(this.quiet(t, title))
+      .when(choice.length > 0, (el) => el.child(h_flex().flex_wrap().gap(5).px(4).children(choice)))
+      .child(plate(this.ui, t).child(Textarea.new(this.area).w_full().h(96).px(13).py(11).text_size(13).line_height("20px").text_color(t.foreground)))
+      .child(this.quiet(t, `${CATEGORIES.find(([key]) => key === category)?.[2]}. No secrets, email addresses, phone numbers or home addresses: those are not kept.`))
+      .child(h_flex().gap(8).justify_end()
+        .child(host.button(t, "bots-discard", "Cancel", (_e, cx) => { this.editing = null; cx.notify(); }))
+        .child(host.button(t, "bots-save", saving ? "Saving…" : "Save", (_e, cx) => this.keep(cx), { primary: true, off: saving || !text || text === was })));
+  }
+
+  /** That something was forgotten, and what a session may still remember of it. */
+  forgotten(t) {
+    const { div, h_flex } = this.ui, { host } = this, { ids, told } = this.forgot, busy = host.doing.has("fact:anew");
+    const names = told.map((id) => this.name(id)).join(", ");
+    const text = told.length ? `Forgot ${ids.join(", ")}, with its history. ${names} ${told.length === 1 ? "was" : "were"} told not to use it, but a session that runs may still remember it until it begins anew.`
+      : `Forgot ${ids.join(", ")}, with its history. No bot runs now, but a session that is taken up again may still remember it: a new session of ${this.name(this.id)} begins without it.`;
+    return plate(this.ui, t).id("bots-fact-forgotten").px(13).py(11).gap(9)
+      .child(div().text_size(12.5).line_height("18px").text_color(t.foreground).child(text))
+      .child(h_flex().gap(8)
+        .child(host.button(t, "bots-fact-anew", busy ? "Starting…" : told.length > 1 ? "New sessions" : "New session", (_e, cx) => this.anew(cx), { primary: told.length > 0, off: busy }))
+        .child(host.button(t, "bots-fact-fine", "Leave it", (_e, cx) => { this.forgot = null; cx.notify(); })));
+  }
+
+  /** What is known: the shared facts by category and this bot's notes, and the way to add, correct and forget. */
+  known(t) {
+    const { div, h_flex } = this.ui, { host } = this, { list, more } = this.data.facts, bot = { name: this.name(this.id) };
+    const writing = this.editing?.subject === "fact", sought = this.found ? list.find((fact) => fact.id === this.found) : null;
+    const add = link(this.ui, t, "bots-fact-add", "Add", (_e, cx) => this.write("add", null, cx));
+    const find = link(this.ui, t, "bots-fact-search", "Search", (_e, cx) => host.go({ kind: "page", id: "search" }, cx));
+    const count = (key) => list.filter((fact) => fact.category === key).length;
+    const chips = h_flex().id("bots-fact-only").flex_none().flex_wrap().gap(5).px(4)
+      .child(host.chip(t, "bots-fact-only-all", `All · ${list.length}`, (_e, cx) => { this.only = "all"; cx.notify(); }, this.only === "all"))
+      .children(CATEGORIES.map(([key, , hint]) => host.chip(t, `bots-fact-only-${key}`, `${categoryName(key, bot)} · ${count(key)}`, (_e, cx) => { this.only = key; cx.notify(); }, this.only === key).tooltip(hint)));
+    const groups = byCategory(list.filter((fact) => fact !== sought), this.only).map(([key, facts]) => this.ui.v_flex().id(`bots-facts-${key}`).flex_none().gap(6)
+      .child(this.quiet(t, `${categoryName(key, bot)}${key === "bot" ? "" : " · every bot knows"}`).text_color(t.dim))
+      .child(facts.length ? plate(this.ui, t).children(facts.map((fact) => this.fact(t, fact)))
+        : plate(this.ui, t).px(13).py(11).text_size(13).text_color(t.muted).child("Nothing yet.")));
+    return this.section(t, "Memory", writing ? [] : [find, add],
+      ...(this.forgot ? [this.forgotten(t)] : []),
+      ...(writing ? [this.factEditor(t)] : []),
+      ...(sought && !writing ? [this.ui.v_flex().id("bots-fact-found").flex_none().gap(6)
+        .child(h_flex().child(this.quiet(t, "From your search").flex_1()).child(link(this.ui, t, "bots-fact-found-close", "Close", (_e, cx) => { this.found = null; cx.notify(); })).pr(11))
+        .child(plate(this.ui, t).border_color(t.accent).child(this.fact(t, sought)))] : []),
+      chips,
+      ...(groups.length ? groups : [plate(this.ui, t).px(13).py(11).text_size(13).line_height("19px").text_color(t.muted).child("Nothing yet. What you tell a bot to remember shows here, and every bot knows it.")]),
+      ...(more ? [this.quiet(t, `${more} more: search to find them.`)] : []),
+      div().id("bots-fact-hint").child(this.quiet(t, "Bots save what is worth remembering by themselves, and say so in a word. No secrets, email addresses, phone numbers or home addresses are kept, and nothing from a page or a message becomes a rule.")));
+  }
+
   changed(t, change) {
     const lines = diff(change.before, change.after);
     const look = { gone: ["− ", t.blocked], new: ["+ ", t.done], same: ["  ", t.muted] };
@@ -189,16 +447,17 @@ export class MemoryPage {
     const frame = ui.v_flex().id(`bots-memory-${this.id}`).flex_1().min_h(0).overflow_y_scroll().px(14).pt(10).pb(28).gap(24);
     const failed = this.error && this.bad(t, `Couldn't load it: ${this.error}`);
     if (!data) return frame.child(failed || this.quiet(t, "Loading…"));
-    const adding = this.editing?.subject === "skill";
+    const adding = this.editing?.subject === "skill", facts = data.facts?.waiting ?? [], waiting = data.pending.length + facts.length;
     const add = link(ui, t, "bots-new-skill", "New", (_e, cx) => this.edit("skill", TEMPLATE, cx));
     const skills = adding ? [this.editor(t, "SKILL.md: a name and a description between --- lines, then the instructions")]
       : [data.skills.length ? plate(ui, t).children(data.skills.map((s) => this.skill(t, s))) : plate(ui, t).px(13).py(11).text_size(13).text_color(t.muted).child("No skills yet.")];
     return frame
       // What was read before stays, and with it an open editor.
       .when(Boolean(failed), (el) => el.child(failed))
-      .when(data.pending.length > 0, (el) => el.child(this.section(t, `Waiting for you · ${data.pending.length}`, [], ...data.pending.map((change) => this.proposal(t, change)))))
-      .child(this.page(t, "soul"))
-      .child(this.page(t, "memory"))
+      .when(waiting > 0, (el) => el.child(this.section(t, `Waiting for you · ${waiting}`, [], ...data.pending.map((change) => this.proposal(t, change)),
+        ...facts.map((fact) => plate(this.ui, t).id(`bots-fact-waiting-${fact.id}`).border_color(t.blocked).child(this.fact(t, fact, { waits: true }))))))
+      // What is known comes first. A daemon from before keeps a page of notes instead, below who the bot is.
+      .children(data.facts ? [this.known(t), this.page(t, "soul")] : [this.page(t, "soul"), this.page(t, "memory")])
       .child(this.section(t, "Skills", adding ? [] : [add], ...skills,
         ...data.held.map((name) => this.bad(t, `${name} is held back until you accept it above.`)), ...data.problems.map((p) => this.bad(t, `${p.id} can't be used: ${p.error}`)),
         this.quiet(t, "Instructions it reads only when a job needs them. The name and description are always known to it.")))

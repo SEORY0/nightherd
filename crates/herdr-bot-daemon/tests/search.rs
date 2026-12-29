@@ -1378,3 +1378,155 @@ fn what_search_and_summaries_keep_is_swept_with_the_rest() {
     }
     assert!(replies::KEPT_FILES.contains(&"upkeep.json"));
 }
+
+/// An Ollama of the test's: answers every request with its list of models.
+fn fake_ollama(models: &[&str]) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let list: Vec<Value> = models.iter().map(|name| json!({ "name": name })).collect();
+    let body = json!({ "models": list }).to_string();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut asked = [0u8; 2048];
+            let _ = stream.read(&mut asked);
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(answer.as_bytes());
+        }
+    });
+    url
+}
+
+/// An address on this machine where nothing listens.
+fn nobody_there() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("http://{}", listener.local_addr().unwrap())
+}
+
+#[test]
+fn the_window_is_told_whether_search_goes_by_meaning_and_what_it_needs() {
+    let rig = Rig::new();
+    rig.bot("a", json!({}));
+    let a = rig.start("a");
+    rig.ok(
+        "know.save",
+        json!({"category": "profile", "text": "Drinks tea."}),
+    );
+
+    // Nothing is set and nothing is installed: off, with what to install.
+    let quiet = nobody_there();
+    let off = rig.ok("embedder.status", json!({ "url": quiet }));
+    assert_eq!((&off["on"], &off["ready"]), (&json!(false), &json!(false)));
+    assert_eq!(off["ollama"]["running"], false);
+    assert!(off["suggested"].is_null() && off["problem"].is_null());
+    let needs = off["needs"].as_str().unwrap();
+    assert!(
+        needs.contains("ollama pull bge-m3") && needs.contains("on this machine"),
+        "{needs}"
+    );
+    assert_eq!((&off["texts"], &off["vectors"]), (&json!(1), &json!(0)));
+
+    // An Ollama with models: the one for many languages is offered, not the English one.
+    let url = fake_ollama(&[
+        "llama3.2:latest",
+        "nomic-embed-text:latest",
+        "bge-m3:latest",
+    ]);
+    let found = rig.ok("embedder.status", json!({ "url": url }));
+    assert_eq!(found["on"], false);
+    assert_eq!(found["ollama"]["running"], true);
+    assert_eq!(
+        found["ollama"]["models"],
+        json!(["nomic-embed-text", "bge-m3"])
+    );
+    assert_eq!(found["ollama"]["multilingual"], json!(["bge-m3"]));
+    assert_eq!(
+        found["suggested"],
+        json!({"kind": "ollama", "model": "bge-m3", "url": url})
+    );
+    assert!(found["needs"].is_null());
+    // Only an English model: said so, with what to get.
+    let english = fake_ollama(&["nomic-embed-text:latest"]);
+    let found = rig.ok("embedder.status", json!({ "url": english }));
+    assert!(found["suggested"].is_null());
+    assert!(
+        found["needs"]
+            .as_str()
+            .unwrap()
+            .starts_with("Ollama runs here")
+    );
+
+    // Turned on with what was offered: on and ready, at the address of the settings.
+    rig.ok(
+        "settings.update",
+        json!({"embedder": {"kind": "ollama", "model": "bge-m3", "url": url}}),
+    );
+    let on = rig.ok("embedder.status", json!({}));
+    assert_eq!((&on["on"], &on["ready"]), (&json!(true), &json!(true)));
+    assert_eq!(on["embedder"]["model"], "bge-m3");
+    assert_eq!(on["ollama"]["url"], json!(url));
+    assert!(on["problem"].is_null());
+    // A model that is not there, and an Ollama that is gone: on, not ready, and why.
+    rig.ok(
+        "settings.update",
+        json!({"embedder": {"kind": "ollama", "model": "e5-big", "url": url}}),
+    );
+    let missing = rig.ok("embedder.status", json!({}));
+    assert_eq!(
+        (&missing["on"], &missing["ready"]),
+        (&json!(true), &json!(false))
+    );
+    assert!(
+        missing["problem"]
+            .as_str()
+            .unwrap()
+            .contains("ollama pull e5-big")
+    );
+    rig.ok(
+        "settings.update",
+        json!({"embedder": {"kind": "ollama", "model": "bge-m3", "url": quiet}}),
+    );
+    let gone = rig.ok("embedder.status", json!({}));
+    assert_eq!(gone["ready"], false);
+    assert!(
+        gone["problem"]
+            .as_str()
+            .unwrap()
+            .contains("No Ollama answers")
+    );
+    // The search itself still answers, by words.
+    let by_words = search(&rig, json!({"query": "tea"}));
+    assert_eq!(
+        (texts(&by_words).len(), &by_words["semantic"]),
+        (1, &json!(false))
+    );
+    // A program of the person's is not run to find out.
+    rig.ok(
+        "settings.update",
+        json!({"embedder": {"kind": "command", "command": ["my-embedder"]}}),
+    );
+    let own = rig.ok("embedder.status", json!({ "url": quiet }));
+    assert_eq!((&own["on"], &own["ready"]), (&json!(true), &Value::Null));
+    rig.ok("settings.update", json!({ "embedder": null }));
+    assert_eq!(
+        rig.ok("embedder.status", json!({ "url": quiet }))["on"],
+        false
+    );
+
+    // Only this machine is asked, and only by the person.
+    assert_eq!(
+        rig.ask(
+            "embedder.status",
+            json!({"url": "http://example.com:11434"})
+        ),
+        Err("invalid".into())
+    );
+    assert_eq!(
+        rig.ask("embedder.status", json!({"url": quiet, "caller": a})),
+        Err("not_allowed".into())
+    );
+}

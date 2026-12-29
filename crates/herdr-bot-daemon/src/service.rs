@@ -559,6 +559,7 @@ impl Service {
             "know.list" => self.know_list(params),
             "know.accept" => self.know_accept(params),
             "search" => self.search(params),
+            "embedder.status" => self.embedder_status(params),
             "summary.list" => self.summary_list(params),
             "skill.list" => self.skill_list(params),
             "skill.show" => self.skill_show(params),

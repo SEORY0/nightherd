@@ -6,6 +6,7 @@ import { WORDS } from "./about.js";
 import { away, briefly, worker } from "./coding.js";
 import { avatar, herd, lit, round } from "./look.js";
 import { oneLine } from "./routines.js";
+import { seek } from "./search.js";
 import { structured } from "./transcript.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -18,6 +19,8 @@ export function isRail(host) {
 }
 
 const search = (host, ui, t) => round(ui, t, "bots-search", I("search"), "Search or run", () => host.app.run("app.palette"));
+/** In a rail: the way to the search over memory and earlier conversations. */
+const find = (host, ui, t) => round(ui, t, "bots-find-open", I("archive"), "Search memory and chats", (_e, cx) => seek(host, "", cx), { on: host.onTop() && host.at().kind === "page" && host.at().id === "search" });
 const make = (host, ui, t) => round(ui, t, "bots-side-new", I("plus"), "New bot, room or messenger", (_e, cx) => host.go({ kind: "page", id: "new-bot" }, cx), { on: host.onTop() && String(host.at().id).startsWith("new-") });
 /** Out of the rail again, to the width that the sidebar had. */
 function widen({ app }) {
@@ -29,7 +32,7 @@ const setup = (host, ui, t, size) => round(ui, t, "bots-settings", I("settings")
 /** The first page, with how many things wait there for the person. */
 function first(host, ui, t, size) {
   const { div } = ui, waiting = host.needs().length, at = host.at();
-  return round(ui, t, "bots-first", "mods/bots/home.svg", waiting ? `Overview: ${waiting} ${waiting === 1 ? "thing needs" : "things need"} you` : "Overview", (_e, cx) => host.go({ kind: "page", id: "home" }, cx), { size, on: at.kind === "page" && ["home", "automations", "channels", "safety"].includes(at.id) })
+  return round(ui, t, "bots-first", "mods/bots/home.svg", waiting ? `Overview: ${waiting} ${waiting === 1 ? "thing needs" : "things need"} you` : "Overview", (_e, cx) => host.go({ kind: "page", id: "home" }, cx), { size, on: at.kind === "page" && ["home", "automations", "channels", "safety", "search"].includes(at.id) })
     .when(waiting > 0, (el) => el.child(div().absolute().top(1).right(1).size(8).rounded(4).bg(t.blocked)));
 }
 
@@ -51,6 +54,18 @@ export class SideList {
   constructor(host, ui) {
     this.host = host;
     this.ui = ui;
+    // One search over memory and earlier conversations. What it finds shows on the page.
+    this.query = ui.InputState.new({ placeholder: "Search memory and chats" });
+    this.query.on("change", (_e, cx) => cx.notify());
+    this.query.on("submit", (_e, cx) => seek(host, this.query.value(), cx));
+  }
+
+  /** The field over the list. Enter searches; empty, it opens the search with its filters. */
+  field(t) {
+    const { h_flex, svg, Input } = this.ui, { host } = this, on = host.onTop() && host.at().kind === "page" && host.at().id === "search";
+    return h_flex().id("bots-find-side").flex_none().mx(8).mb(8).h(32).pl(10).pr(4).gap(7).items_center().rounded(16).bg(on ? lit(t) : t.hover).tooltip("Search memory and earlier conversations")
+      .child(this.ui.div().id("bots-find-side-go").flex_none().cursor_pointer().on_click((_e, cx) => seek(host, this.query.value(), cx)).child(svg(I("search")).size(13).text_color(t.muted)))
+      .child(Input.new(this.query).flex_1().min_w(0).h(26).text_size(12.5).text_color(t.foreground));
   }
 
   view(t) {
@@ -61,13 +76,14 @@ export class SideList {
     if (rail) {
       const centred = (child) => h_flex().flex_none().justify_center().child(child);
       return v_flex().size_full().min_h(0).child(list.pt(4).gap(6)
-        .children([search(host, this.ui, t), make(host, this.ui, t), first(host, this.ui, t)].map(centred))
+        .children([search(host, this.ui, t), find(host, this.ui, t), make(host, this.ui, t), first(host, this.ui, t)].map(centred))
         .children([...(main ? [{ kind: "bot", one: main }] : []), ...rows].map((row) => centred(this.mark(t, row))))
         .child(centred(setup(host, this.ui, t)))
         .child(centred(round(this.ui, t, "bots-widen", I("chevron-right"), "Expand sidebar", () => widen(host), { bare: true }))));
     }
     const strip = host.strip(t, "bots-side-trouble");
     return v_flex().size_full().min_h(0).text_size(13)
+      .child(this.field(t))
       .child(list.children(main ? [this.hero(t, { kind: "bot", one: main })] : []).children(rows.map((row) => this.row(t, row))).children(main || rows.length ? [] : [this.none(t)]))
       .children(strip ? [strip.mx(10).mb(6)] : []);
   }
@@ -132,7 +148,7 @@ export class SideList {
   row(t, row) {
     const { div, h_flex, v_flex } = this.ui, { host } = this, { kind, one } = row;
     const on = this.on(row), fresh = this.fresh(row), [text, color] = this.line(t, row);
-    const review = (one.pending_changes ?? 0) + (one.proposed_routines ?? 0);
+    const review = (one.pending_changes ?? 0) + (one.pending_facts ?? 0) + (one.proposed_routines ?? 0);
     return h_flex().id(`bots-side-${kind}-${one.id}`).flex_none().h(50).px(8).gap(10).items_center().rounded(12).cursor_pointer()
       .when(on, (el) => el.bg(lit(t))).when(!on, (el) => el.hover((s) => s.bg(t.hover)))
       .on_click((_e, cx) => host.go({ kind, id: one.id }, cx))
