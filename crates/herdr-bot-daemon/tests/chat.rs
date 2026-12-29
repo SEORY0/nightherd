@@ -768,6 +768,32 @@ fn only_a_turn_that_broke_can_be_gone_on_with() {
 }
 
 #[test]
+fn a_turn_that_broke_is_not_gone_on_with_once_the_bot_is_at_another() {
+    let rig = fakes("claude");
+    session(&rig, "a", "claude");
+    session(&rig, "b", "claude");
+    send(&rig, "a", "<<crash>>");
+    until(&rig, "the end of the turn", || {
+        outcomes(&rig, "a").len() == 1
+    });
+    assert!(timeline(&rig, "bot:a")["continue"].is_object());
+
+    // Another bot writes to it, not the person: the turn that begins is a later one.
+    rig.ok(
+        "dm",
+        json!({"to": "a", "from": "b", "text": "<<slow>>", "deliver": true}),
+    );
+    until(&rig, "the next turn", || {
+        timeline(&rig, "bot:a")["live"]["turn"].is_string()
+    });
+    assert_eq!(timeline(&rig, "bot:a")["continue"], Value::Null);
+    assert_eq!(
+        rig.ask("turn.continue", json!({"bot": "a"})),
+        Err("not_found".into())
+    );
+}
+
+#[test]
 fn stopped_is_said_when_the_stop_is_over() {
     let rig = fakes("claude");
     session(&rig, "a", "claude");

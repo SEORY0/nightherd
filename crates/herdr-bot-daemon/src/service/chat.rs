@@ -223,7 +223,7 @@ impl Service {
         // First: what is read after it may be in the events once more, never missing from both.
         let (cursor, mut live) = self.events.snapshot(&conv);
         let all = self.timeline.entries(&conv)?;
-        let goes_on = continuable(&all).map(|turn| json!({ "turn": turn.id, "outcome": turn.body["outcome"] }));
+        let goes_on = continuable(&all, live["turn"].as_str()).map(|turn| json!({ "turn": turn.id, "outcome": turn.body["outcome"] }));
         let mut entries: Vec<Entry> = all.into_iter().filter(|entry| before.is_none_or(|before| entry.seq < before)).collect();
         let more = entries.len() > limit;
         entries.drain(..entries.len().saturating_sub(limit));
@@ -294,7 +294,7 @@ impl Service {
         let bot = params.text("bot")?;
         registry::load(&self.home, &bot)?;
         let entries = self.timeline.entries(&bot_conv(&bot))?;
-        let Some(turn) = continuable(&entries) else {
+        let Some(turn) = continuable(&entries, self.active_turn(&bot).as_deref()) else {
             let error = format!("{bot} has no turn to go on with: only one that failed or was cut off can be continued, and only until something else is said");
             return Err(ServiceError::new("not_found", error));
         };
@@ -348,14 +348,22 @@ impl Service {
 }
 
 /// The turn that the person can ask to go on with: the last one, if it failed
-/// or was cut off, was not continued yet, and nothing was said since.
-fn continuable(entries: &[Entry]) -> Option<&Entry> {
+/// or was cut off, was not continued yet, and nothing was said since: not by
+/// the person, and not by the bot in a turn after it, which `under_way` may
+/// be without an entry yet.
+fn continuable<'a>(entries: &'a [Entry], under_way: Option<&str>) -> Option<&'a Entry> {
     let is_turn = |entry: &Entry| entry.kind == Kind::System && entry.body["type"] == "turn";
     let place = entries.iter().rposition(is_turn)?;
     let turn = &entries[place];
     let ending = turn.body["outcome"].as_str()?;
     let all = [Ending::Completed, Ending::InterruptedByUser, Ending::Redirected, Ending::Failed, Ending::Disconnected];
     let goes_on = all.iter().any(|known| known.word() == ending && known.continues());
-    let moved_on = entries[place + 1..].iter().any(|entry| entry.author == USER);
+    let later = |entry: &Entry| {
+        // A message to the bot only waits for a turn. An answer that names no turn is not this one's.
+        let waits = entry.body.get("delivery").is_some();
+        let answer = entry.kind == Kind::Text && entry.author != "system" && entry.body.get("to").is_none();
+        entry.author == USER || (entry.turn != turn.turn && !waits && (entry.turn.is_some() || answer))
+    };
+    let moved_on = entries[place + 1..].iter().any(later) || under_way.is_some_and(|now| turn.turn.as_deref() != Some(now));
     (goes_on && turn.body["continued"] != true && !moved_on).then_some(turn)
 }

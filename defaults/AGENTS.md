@@ -1278,7 +1278,7 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   it, each tool is a line that opens to what it was given and what it returned, and what it asks to be allowed
   is a card with Allow, Deny and Details. A message to a bot at work goes out at once and says below it how it
   changed the work; Stop says "Stopping…" until the daemon confirms that all has stopped, or lists what has not;
-  a turn that failed or was cut off has Continue. Up to where each conversation was read is the daemon's, the
+  a turn that failed or was cut off has Continue, until the person writes or the bot is at a later turn. Up to where each conversation was read is the daemon's, the
   same in every window.
   A bot is drawn as a shape in a color whose eyes show what it is at. Clicking the picture beside its chat changes
   both, as does `bot update <bot> --shape star --color red` (the shapes are in the mod's `shapes/`).

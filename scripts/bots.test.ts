@@ -2367,6 +2367,14 @@ test("a timeline takes in what happens: texts as they are written, tools, and ho
   expect(shown(line, "ada").at(-1).ended).toEqual({ outcome: "failed", error: "no credit", continued: false, goesOn: true });
   apply(line, event(18, added(toBot(11, "Never mind"))));
   expect(line.goesOn).toBeNull();
+  // Nor once the bot is at a later turn, without the person having written: one that began, or an answer of it.
+  const broke = () => opened(leaf([toBot(1, "Build it"), { ...endOf(2, "failed"), turn: "m-1" }], { cursor: "r-3", continue: { turn: "e-2", outcome: "failed" } }));
+  const [began, answered, waits, late] = [broke(), broke(), broke(), broke()];
+  apply(began, event(4, { type: "turn_started", turn: "m-7" }));
+  apply(answered, event(4, added({ ...wrote(3, "From a routine", "first:0"), turn: "m-7" })));
+  apply(waits, event(4, added({ ...toBot(3, "From another bot", { delivery: "queued", from: "bob" }), author: "bot:bob" })));
+  apply(late, event(4, added({ ...wrote(3, "Still of it", "first:1"), turn: "m-1" })));
+  expect([began, answered, waits, late].map((one) => one.goesOn?.turn ?? null)).toEqual([null, null, "e-2", "e-2"]);
   for (const [type, stopping] of [["stopping", true], ["stopped", false]] as const) {
     apply(line, event(type === "stopping" ? 19 : 20, { type, report: {} }));
     expect(line.live.stopping).toBe(stopping);

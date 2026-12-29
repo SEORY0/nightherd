@@ -297,6 +297,8 @@ pub struct Service {
     options: ServiceOptions,
     /// Bots a delivery is under way for.
     flushing: Slots,
+    /// Bots whose message goes to them now, not at the next look.
+    hurried: Mutex<HashSet<String>>,
     /// Held from looking for a bot's terminal to starting one, so two callers never start two.
     launching: Mutex<()>,
     /// Subagents a step is under way for.
@@ -369,6 +371,7 @@ impl Service {
             core,
             options,
             flushing: Slots::default(),
+            hurried: Mutex::default(),
             launching: Mutex::default(),
             tending: Slots::default(),
             since: Mutex::default(),
@@ -1256,6 +1259,11 @@ impl Service {
                 message = now.clone();
             }
         }
+        // What the person writes to a bot without a terminal does not wait for the next look.
+        // Whoever sent it is not kept waiting while a session opens: the daemon delivers it.
+        if in_session && kind == Kind::Message && message.state == State::Queued {
+            self.hurried.lock().unwrap().insert(bot);
+        }
         Ok(json!({ "message": message, "duplicate": duplicate, "delivery": delivery }))
     }
 
@@ -1912,20 +1920,14 @@ impl Service {
                 if self.flushing.taken(&bot) {
                     continue;
                 }
-                let service = Arc::clone(self);
-                thread::spawn(move || match service.flush_bot(&bot, false) {
-                    // A missing or broken bot.json shows in `bot.list`, not here every tick.
-                    Err(e) if !["not_found", "bad_data"].contains(&e.code) => {
-                        eprintln!("nightherd-botd: cannot deliver to {bot}: {}", e.message);
-                    }
-                    _ => {}
-                });
+                self.deliver_apart(bot);
             }
             let next = Instant::now() + self.options.flush_interval;
             while Instant::now() < next && !stop.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(50).min(self.options.flush_interval));
                 // Answers and questions of the sessions do not wait for the next look.
                 self.pump();
+                self.deliver_hurried();
             }
         }
         self.hang_up_all();
@@ -1933,6 +1935,34 @@ impl Service {
         if let Some(hold) = &self.options.awake {
             let _ = hold(false);
         }
+    }
+}
+
+impl Service {
+    /// Delivers to the bots that were just written to. One whose delivery is
+    /// under way is tried again when that is over, in the order of its queue.
+    fn deliver_hurried(self: &Arc<Self>) {
+        let ready: Vec<String> = {
+            let mut hurried = self.hurried.lock().unwrap();
+            let ready: Vec<String> = hurried.iter().filter(|bot| !self.flushing.taken(bot)).cloned().collect();
+            hurried.retain(|bot| !ready.contains(bot));
+            ready
+        };
+        for bot in ready {
+            self.deliver_apart(bot);
+        }
+    }
+
+    /// One delivery, which the daemon's look does not wait for.
+    fn deliver_apart(self: &Arc<Self>, bot: String) {
+        let service = Arc::clone(self);
+        thread::spawn(move || match service.flush_bot(&bot, false) {
+            // A missing or broken bot.json shows in `bot.list`, not here every tick.
+            Err(e) if !["not_found", "bad_data"].contains(&e.code) => {
+                eprintln!("nightherd-botd: cannot deliver to {bot}: {}", e.message);
+            }
+            _ => {}
+        });
     }
 }
 

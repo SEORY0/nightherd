@@ -16,12 +16,18 @@ export function said(conv, entry) {
   return theirs && ["text", "choice", "approval"].includes(entry.kind);
 }
 
-/** Which turn can be gone on with after this entry: one that failed or was cut off, until something else is said. */
+/** Which turn can be gone on with after this entry: one that failed or was cut off, until something else is said, by the person or by the bot in a later turn. */
 function goesOn(line, entry) {
   if (entry.kind === "system" && entry.body?.type === "turn") {
     const { outcome, continued } = entry.body;
     line.goesOn = ["failed", "disconnected"].includes(outcome) && !continued ? { turn: entry.id, outcome } : null;
   } else if (entry.author === "user") line.goesOn = null;
+  else if (line.goesOn) {
+    // A message to the bot only waits for a turn. An answer that names no turn is not this one's.
+    const of = line.ids.get(line.goesOn.turn)?.turn ?? null, turn = entry.turn ?? null, waits = entry.body?.delivery !== undefined;
+    const answer = entry.kind === "text" && entry.author !== "system" && entry.body?.to === undefined;
+    if (turn !== of && !waits && (turn !== null || answer)) line.goesOn = null;
+  }
 }
 
 function put(line, entry) {
@@ -94,6 +100,8 @@ export function apply(line, event) {
     }
     case "turn_started":
       Object.assign(live, { turn: event.turn, started_at: event.at, parts: [] });
+      // The bot is at something else: the turn that broke is not gone on with.
+      if (line.goesOn && line.ids.get(line.goesOn.turn)?.turn !== event.turn) line.goesOn = null;
       return true;
     case "turn_ended":
       Object.assign(live, { turn: null, started_at: null, parts: [] });
