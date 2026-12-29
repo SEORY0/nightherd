@@ -967,6 +967,44 @@ fn a_session_is_told_of_edits_and_reactions_in_the_context_of_its_turn() {
 }
 
 #[test]
+fn a_bot_begins_anew_without_what_the_person_deleted() {
+    let fakes = Fakes::new("claude");
+    fakes.service().served();
+    fakes.ok("bot.create", json!({"id": "a"}));
+    fakes.turn("a", "Meet at nine");
+    let sent = fakes.turn("a", "The door code is tulip");
+    let mine = format!("m-{}", sent["message"]["message_id"].as_str().unwrap());
+    let saved = || -> Value {
+        let path = fakes.home().root().join(".state/sessions/a.json");
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    assert!(saved()["handle"].is_string());
+    fakes.ok("message.delete", json!({"conv": "bot:a", "entry": mine}));
+
+    // A bot does not make itself or another one forget.
+    let endpoint = fakes.endpoint();
+    let by_bot = at(&endpoint, "bot.start", json!({"id": "a", "anew": true}));
+    assert!(!by_bot.ok, "{by_bot:?}");
+    assert!(saved()["handle"].is_string());
+
+    // Restarted, it goes on with its conversation. Anew, it does not.
+    fakes.ok("bot.start", json!({"id": "a", "restart": true}));
+    assert!(saved()["handle"].is_string());
+    let started = fakes.ok("bot.start", json!({"id": "a", "anew": true}));
+    assert_eq!(started["started"], true);
+    assert!(saved()["handle"].is_null());
+
+    // The new one is told what the chat has: not what was deleted.
+    fakes.turn("a", "So when?");
+    let told = fakes.told().pop().unwrap();
+    assert!(
+        told.contains("This session is new") && told.contains("Meet at nine"),
+        "{told}"
+    );
+    assert!(!told.contains("tulip"), "{told}");
+}
+
+#[test]
 fn a_room_follows_edits_and_deletions_and_shows_what_its_turn_shows() {
     let rig = Rig::new();
     let start = cursor(&rig);

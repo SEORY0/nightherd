@@ -1053,10 +1053,16 @@ impl Service {
     /// its session. `restart` ends a running one first, e.g. for its new
     /// settings: a session then goes on with the same conversation.
     fn bot_start(&self, params: Params) -> Reply {
-        params.only(&["id", "restart"])?;
+        params.only(&["id", "restart", "anew", "caller"])?;
         let id = params.text("id")?;
         let config = registry::load(&self.home, &id)?;
-        let restart = params.flag("restart")?;
+        // Anew: the one that runs is ended, and the next one does not go on with its conversation.
+        // It begins with what the chat still has, so without what the person deleted. Only the person says so.
+        let anew = params.flag("anew")?;
+        if anew {
+            self.person_only(&params)?;
+        }
+        let restart = params.flag("restart")? || anew;
         let in_session = config.driver.is_some_and(Driver::structured);
         if restart {
             let _launching = self.launching.lock().unwrap();
@@ -1080,10 +1086,16 @@ impl Service {
             if restart {
                 self.close_session(&id, true);
             }
+            if anew {
+                self.session_anew(&id);
+            }
             let (_, started) = self.ensure_session(&config, driver)?;
             return Ok(
                 json!({ "id": id, "driver": driver, "terminal": null, "session": self.session_json(&config), "started": started }),
             );
+        }
+        if anew {
+            self.forget_conversation(&id);
         }
         let (terminal, started) = self.ensure_terminal(&config)?;
         Ok(

@@ -95,6 +95,9 @@ Bots
   bot context <id>          what it is told of its part, persona, memory and skills
   bot start <id>            open its session or start its terminal if it has none
       [--restart]           end the running one first
+      [--new]               end the running one, and begin a new conversation in
+                            place of going on with the last: it is told what the
+                            chat has, so nothing of what you deleted. Only you
   bot stop <id>             stop all of its work, for good: its turn, its subagents,
                             the runs of its routines, what waits for it, and what
                             it handed to other bots. Says what it could not confirm
@@ -747,10 +750,15 @@ fn bot_status(context: &mut Context, args: Vec<String>) -> Result<()> {
 }
 
 fn bot_start(context: &mut Context, args: Vec<String>) -> Result<()> {
-    let ([id], args) = plain(context, args, ["id"], &[], &["restart"])?;
+    let ([id], args) = plain(context, args, ["id"], &[], &["restart", "new"])?;
     let request = Request::new("bot.start")
         .with("id", id)
         .with("restart", args.switch("restart"));
+    // Only the person has a bot begin anew, so who asks is said.
+    let request = match args.switch("new") {
+        true => by_caller(request.with("anew", true)),
+        false => request,
+    };
     context.show(&request, |body| {
         let how = if body["started"] == true {
             "started"

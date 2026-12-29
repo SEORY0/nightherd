@@ -656,6 +656,15 @@ impl Service {
         true
     }
 
+    /// The next session of the bot does not go on with the conversation of
+    /// the last one: it begins a new one, and is told what the chat has.
+    pub(super) fn session_anew(&self, bot: &str) {
+        if let Some(mut saved) = self.saved(bot).filter(|saved| saved.handle.is_some()) {
+            saved.handle = None;
+            self.write_saved(bot, &saved);
+        }
+    }
+
     /// After the bot is deleted.
     pub(super) fn forget_session(&self, bot: &str) {
         self.close_session(bot, false);

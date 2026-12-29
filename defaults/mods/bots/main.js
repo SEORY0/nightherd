@@ -18,7 +18,7 @@
 
 import { View, div, svg, image, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, TextView, ScrollHandle, Popup } from "gpui-base";
-import { exec, hc, home, terminals, agents, panes, spaces, focused, run, theme, props, settings, window, checking, openOverlay, closeOverlay, shared, setShared, notify, layout, knownAgents, pickFolder, nextCommand, writeTextFile } from "herdr";
+import { exec, hc, home, terminals, agents, panes, spaces, focused, run, theme, props, settings, window, checking, openOverlay, closeOverlay, shared, setShared, notify, layout, knownAgents, pickFolder, pickFiles, appHome, nextCommand, writeTextFile } from "herdr";
 import { AUTONOMY, AboutPage, PanelTabs, RoomPage, SetupPage, WORDS, needsFolder, usual, ways } from "./about.js";
 import { AutomationsPage } from "./automations.js";
 import { ChannelsPage, lineColor, lineWord } from "./channels.js";
@@ -26,6 +26,7 @@ import { chooser } from "./characters.js";
 import { Chat } from "./chat.js";
 import { client, places } from "./client.js";
 import { away, mainBot } from "./coding.js";
+import { MOST_FILES, copyOf, fileName, gathered, opener, pictured, stored } from "./composer.js";
 import { Head } from "./head.js";
 import { HomePage, needs } from "./home.js";
 import { LibraryPage, beginWith, chosen, insert, naming, repertoire } from "./library.js";
@@ -36,7 +37,7 @@ import { SafetyPage, handOver, has, heldFor, nameFor, named } from "./safety.js"
 import { SideFoot, SideList, SideTop } from "./side.js";
 import { everyone, lookout } from "./store.js";
 import { SubagentsPage, taskColor, TASK_WORDS } from "./subagents.js";
-import { apply, earlier, opened, shown } from "./timeline.js";
+import { apply, earlier, inRoom, opened, shown } from "./timeline.js";
 import { complete, items, runsApart, segments, sessionWord, squeeze, stopSaid, structured, unread } from "./transcript.js";
 import { Crew, WorkHead, WorkOver } from "./work.js";
 
@@ -70,6 +71,8 @@ const STOPS = 120000;
 const SENDS = 190000;
 /** So many entries of a timeline the daemon gives at once. */
 const MOST = 1000;
+/** What changes a room's chat as it happens: something said or shown, and what was changed about it since. */
+const ROOM_NEWS = ["entry", "edited", "deleted", "reaction_added", "reaction_removed", "card_updated"];
 /** The programs a bot ran on before the daemon had a list of them. */
 const FIRST = [{ id: "claude", name: "Claude Code" }, { id: "codex", name: "Codex" }];
 
@@ -112,6 +115,11 @@ export default class Bots extends View {
     this.edits = new Map(); // drafts under the person's hands: where each is written
     this.unsent = new Set(); // drafts that nothing here can send
     this.caught = new Map(); // by chat: the message that was held back for a secret in it
+    this.attached = new Map(); // by chat: the files that go with the message being written, as the daemon keeps them
+    this.pictures = new Map(); // by blob: where the window's copy of an image is, in the app's folder; false where there is none
+    this.editing = null; // the message of the person's own that is being changed: { key, entry, was, state, held }
+    this.deleting = null; // the message that one more press deletes
+    this.forgets = new Map(); // by chat: what the person changed or took back after a bot had read it: { what, bots }
     this.heldName = InputState.new({ placeholder: "github.token" });
     this.heldName.on("change", (_e, cx) => cx.notify());
     this.heldName.on("submit", (_e, cx) => this.stash(cx));
@@ -481,7 +489,12 @@ export default class Bots extends View {
         log = { items: items(entries), more: entries.length >= this.limit };
       } else {
         const { messages = [], room } = await this.botd(["room", "history", at.id, "--limit", limit]);
-        log = { items: messages, room, more: messages.length >= this.limit };
+        // The room's timeline has who reacted, and what a bot showed there in its turn. A daemon from before has none.
+        const more = this.timely() ? await this.botd(["timeline", key, "--limit", String(Math.min(this.limit, MOST))]).catch((e) => {
+          if (["unknown_op", "usage"].includes(e.code)) this.store.follow.state = "old";
+          return null;
+        }) : null;
+        log = { items: inRoom(messages, more?.entries ?? null), room, more: messages.length >= this.limit };
       }
     } catch (e) {
       error = e.message;
@@ -509,6 +522,7 @@ export default class Bots extends View {
     const shows = this.drawn || this.arriving;
     this.arriving = false;
     if (!this.page && !(this.part && !this.onTop())) await this.markSeen(shows);
+    await this.depict();
   }
 
   // The open chat as it happens
@@ -552,7 +566,7 @@ export default class Bots extends View {
       return void again();
     }
     // A room is read as before, as soon as something is said in it.
-    if (at.kind === "room") return void (events.some((one) => one.conv === key && one.type === "entry") && again());
+    if (at.kind === "room") return void (events.some((one) => one.conv === key && ROOM_NEWS.includes(one.type)) && again());
     if (this.held) return void this.held.push(...events);
     const line = this.line;
     if (!line || line.conv !== key) return;
@@ -570,6 +584,8 @@ export default class Bots extends View {
     follow(this.scroll, this.log.items.length + this.leaving().length);
     if (this.drawn) cx.spawn(() => this.markSeen());
     cx.notify();
+    // An image that just came is shown once the window has its copy.
+    cx.spawn(async (cx) => { if (await this.depict()) cx.notify(); });
   }
 
   /** What the events say the open chat's bot is at right now; null for another bot, and while none come. */
@@ -828,6 +844,7 @@ export default class Bots extends View {
     this.peeking = false;
     toEnd(this.scroll);
     this.notice = null;
+    this.editing = this.deleting = null;
     this.limit = PAGE;
     this.composer.set_value(at ? this.drafts.get(keyOf(at)) ?? "" : "");
     this.page = at ? null : this.pages?.home ?? null;
@@ -856,21 +873,23 @@ export default class Bots extends View {
 
   /** Sends what is written. `keep`: also with a secret in it, which the person saw and means. */
   send(cx, { keep = false } = {}) {
-    const at = this.selected, text = this.composer.value().trim();
-    if (!at || !text) return;
+    const at = this.selected, text = this.composer.value().trim(), files = at ? this.attached.get(keyOf(at)) ?? [] : [];
+    // Files can stand for the text.
+    if (!at || (!text && !files.length)) return;
     this.composer.set_value("");
     this.drafts.delete(keyOf(at));
     this.caught.delete(keyOf(at));
-    this.post(at, text, cx, keep);
+    this.attached.delete(keyOf(at));
+    this.post(at, text, cx, keep, files);
     this.latest();
   }
 
   /** Says something in a chat. It is there at once, and goes out after what was said before it. */
-  post(at, text, cx, keep = false) {
-    const key = keyOf(at), out = this.outbox.get(key) ?? [], lost = this.lost.get(key);
-    // The same text again after a lost answer is the same message.
-    const id = lost?.text === text ? lost.id : `app-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
-    out.push({ id, text, at: new Date().toISOString(), told: false, keep });
+  post(at, text, cx, keep = false, files = []) {
+    const key = keyOf(at), out = this.outbox.get(key) ?? [], lost = this.lost.get(key), named = (list) => (list ?? []).map((file) => file.id).join(" ");
+    // The same text with the same files again after a lost answer is the same message.
+    const id = lost?.text === text && named(lost.files) === named(files) ? lost.id : `app-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+    out.push({ id, text, at: new Date().toISOString(), told: false, keep, files });
     this.outbox.set(key, out);
     this.lost.delete(key);
     cx.notify();
@@ -878,8 +897,9 @@ export default class Bots extends View {
     this.act(cx, `send:${key}`, async (cx) => {
       for (let one; (one = this.outbox.get(key).find((each) => !each.told));) {
         try {
-          // A lone "-" would mean standard input.
-          const answer = await this.botd([...(at.kind === "bot" ? ["send"] : ["room", "send"]), at.id, "--client-id", one.id, ...(one.keep ? ["--keep-secret"] : []), "--", one.text === "-" ? "- " : one.text],
+          // The files go as the blobs they are kept as, and without a text they are the message. A lone "-" would mean standard input.
+          const attach = (one.files ?? []).flatMap((file) => ["--attach", file.id]), words = one.text || !attach.length ? ["--", one.text === "-" ? "- " : one.text] : [];
+          const answer = await this.botd([...(at.kind === "bot" ? ["send"] : ["room", "send"]), at.id, "--client-id", one.id, ...(one.keep ? ["--keep-secret"] : []), ...attach, ...words],
             { timeout: at.kind === "bot" ? SENDS : undefined });
           // It was a word to stop: the bot never got it, and the daemon stopped all that the bot was at.
           if (answer.stopped) {
@@ -907,6 +927,186 @@ export default class Bots extends View {
   }
 
   shows(key) { return Boolean(this.selected) && keyOf(this.selected) === key; }
+
+  // Files, reactions, and messages that change
+
+  /** A command that only a daemon with rich chats knows: one from before says so in the person's words. */
+  async newer(args, options) {
+    try {
+      return await this.botd(args, options);
+    } catch (e) {
+      if (["unknown_op", "usage"].includes(e.code)) throw new Error("The nightherd-botd that runs is from before this. Start it again to update it.");
+      throw e;
+    }
+  }
+
+  /** Adds files to the message being written in the open chat. The daemon keeps each as it is now, and says what it is. */
+  attach(paths, cx) {
+    const at = this.selected;
+    if (!at || at.kind === "channels" || this.page || this.form || !paths?.length) return;
+    const key = keyOf(at);
+    this.act(cx, "attach", async (cx) => {
+      const problems = [];
+      for (const path of paths) {
+        const had = this.attached.get(key) ?? [];
+        if (had.length >= MOST_FILES) {
+          problems.push(`A message takes ${MOST_FILES} files: the rest was left out.`);
+          break;
+        }
+        try {
+          const { blob } = await this.newer(["blob", "add", path]);
+          this.attached.set(key, gathered(had, [blob]).list);
+        } catch (e) {
+          problems.push(`${fileName(path)}: ${e.message}`);
+        }
+        cx.notify();
+      }
+      await this.depict();
+      if (problems.length) throw new Error(problems.join(" "));
+    });
+  }
+
+  /** Asks the system for the files to attach. */
+  pickAttach(cx) {
+    cx.spawn(async (cx) => {
+      const paths = await pickFiles({ prompt: "Attach", multiple: true }).catch(() => null);
+      if (paths?.length) this.attach(paths, cx);
+    });
+  }
+
+  /** Takes a file off the message being written. What the daemon kept of it stays there. */
+  detach(key, id, cx) {
+    const left = (this.attached.get(key) ?? []).filter((file) => file.id !== id);
+    if (left.length) this.attached.set(key, left);
+    else this.attached.delete(key);
+    cx.notify();
+  }
+
+  /**
+   * Has the daemon put a copy of each image that shows into the app's folder, the only place a window loads images from.
+   * True when there was one to ask for. An image that it makes no copy of is shown as any other file.
+   */
+  async depict() {
+    const key = this.selected && keyOf(this.selected), shown = [...(this.log?.items ?? []).flatMap((one) => one.files ?? one.attachments ?? []), ...(key ? this.attached.get(key) ?? [] : [])];
+    const need = [...new Map(shown.filter((file) => pictured(file) && !this.pictures.has(file.id)).map((file) => [file.id, file])).values()];
+    if (!need.length) return false;
+    for (const file of need) this.pictures.set(file.id, null);
+    const home = appHome();
+    for (let i = 0; i < need.length; i += 4) {
+      await Promise.all(need.slice(i, i + 4).map(async (file) => {
+        this.pictures.set(file.id, await this.botd(["blob", "view", file.id, "--app-home", home]).then(({ path }) => copyOf(path) ?? false, () => false));
+      }));
+    }
+    return true;
+  }
+
+  /**
+   * Brings a file of a chat before the person, with the system's own opener. Where it is kept is asked of the daemon and
+   * checked to be its store: never a path that a message or a bot gave.
+   */
+  openFile(file, cx) {
+    this.act(cx, `open:${file.id}`, async () => {
+      const { blob } = await this.newer(["blob", "get", file.id]);
+      if (!stored(blob?.path, file.id)) throw new Error(`${file.name || "The file"} is not where the daemon keeps files, and is not opened.`);
+      const [command, args] = opener(window()?.platform, blob.path, blob);
+      try {
+        await exec(command, args, { timeout: 20000 });
+      } catch (e) {
+        // A viewer that stays open is no failure.
+        if (!/tim(e|ed) ?out/i.test(String(e?.message ?? e))) throw new Error(`Couldn't show ${file.name || "the file"}: ${e?.message ?? e}`);
+      }
+    });
+  }
+
+  /** Puts the person's emoji on a message of the open chat, or takes it off where it is. */
+  react(one, emoji, cx) {
+    const at = this.selected, conv = keyOf(at), has = (one.reactions ?? []).some((each) => each.emoji === emoji && each.by?.includes("user"));
+    this.act(cx, `react:${one.entry}`, async () => {
+      const answer = await this.newer(["react", conv, one.entry, emoji, ...(has ? ["--remove"] : [])]);
+      if (!this.shows(conv)) return;
+      // As the daemon has it now. The event that follows says the same.
+      const entry = this.line?.conv === conv ? this.line.ids.get(one.entry) : null;
+      if (!entry) return void await this.converse();
+      entry.body = { ...entry.body, reactions: answer.reactions ?? [] };
+      this.log = { items: shown(this.line, at.id), more: this.line.more };
+    });
+  }
+
+  /** Opens a message of the person's own to be changed, where it stands. */
+  beginEdit(one, cx) {
+    const state = TextareaState.new({});
+    state.set_auto_grow(1, 12);
+    state.set_value(one.text);
+    state.on("change", (_e, cx) => { if (this.editing) this.editing.held = null; cx.notify(); });
+    this.editing = { key: keyOf(this.selected), entry: one.entry, was: one.text, state, held: null };
+    state.set_selected_range({ start: one.text.length, end: one.text.length });
+    state.focus();
+    cx.notify();
+  }
+
+  cancelEdit(cx) {
+    this.editing = null;
+    cx.notify();
+  }
+
+  /** Saves the changed message. One with a secret in it is held back as one that is sent; `keep` saves it as it is. */
+  saveEdit(cx, keep = false) {
+    const edit = this.editing, text = edit?.state.value().trim() ?? "";
+    if (!edit || text === edit.was) return;
+    this.act(cx, "edit", async () => {
+      let answer;
+      try {
+        // Words of the person's own may begin with a dash, and a lone "-" would mean standard input.
+        answer = await this.newer(["message", "edit", edit.key, edit.entry, ...(keep ? ["--keep-secret"] : []), "--", text === "-" ? "- " : text]);
+      } catch (e) {
+        if (e.code !== "secret_found") throw e;
+        return void (edit.held = heldFor(e.message));
+      }
+      if (this.editing === edit) this.editing = null;
+      this.changed(edit.key, "edited", answer.told);
+      if (this.shows(edit.key)) await this.converse();
+    });
+  }
+
+  /** Deletes a message of the person's own, at the second press: it is gone from all that is kept. */
+  remove(one, cx) {
+    if (this.deleting !== one.entry) {
+      this.deleting = one.entry;
+      cx.notify();
+      return void cx.timer.after(4000, (cx) => { if (this.deleting === one.entry) { this.deleting = null; cx.notify(); } });
+    }
+    this.deleting = null;
+    const key = keyOf(this.selected);
+    this.act(cx, `delete:${one.entry}`, async () => {
+      const answer = await this.newer(["message", "delete", key, one.entry]);
+      this.changed(key, "deleted", answer.told);
+      if (this.shows(key)) await this.converse();
+    });
+  }
+
+  /** The bots that had read what was changed or taken back: the person is told what that means, and offered a new session. */
+  changed(key, what, told) {
+    const bots = (told ?? []).filter((id) => typeof id === "string");
+    if (bots.length) this.forgets.set(key, { what, bots: [...new Set([...(this.forgets.get(key)?.bots ?? []), ...bots])] });
+  }
+
+  /** The sessions stay as they are. */
+  settled(cx) {
+    if (this.selected) this.forgets.delete(keyOf(this.selected));
+    cx.notify();
+  }
+
+  /** Ends the sessions that remember what the person changed, and begins new ones: those are told what the chat has now. */
+  anew(cx) {
+    const key = this.selected && keyOf(this.selected), note = this.forgets.get(key);
+    if (!note) return;
+    this.act(cx, "anew", async (cx) => {
+      for (const bot of note.bots) await this.newer(["bot", "start", bot, "--new"], { timeout: 60000 });
+      this.forgets.delete(key);
+      await this.overview();
+      this.say(`${note.bots.map((id) => this.item({ kind: "bot", id })?.name ?? id).join(", ")} began anew, with what this chat has now.`, cx);
+    });
+  }
 
   // A secret in a message
 
@@ -1036,6 +1236,9 @@ export default class Bots extends View {
     const text = [...left.map((one) => one.text), since].filter((each) => each.trim()).join("\n\n");
     this.outbox.set(key, out.filter((one) => one.told));
     this.lost.set(key, left[0]);
+    // Its files are attached again, before what was attached since.
+    const files = gathered(left.flatMap((one) => one.files ?? []), this.attached.get(key) ?? []).list;
+    if (files.length) this.attached.set(key, files);
     this.drafts.set(key, text);
     if (!this.shows(key)) return;
     this.composer.set_value(text);

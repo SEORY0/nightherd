@@ -5,14 +5,16 @@
 
 import { autonomies, setFolder } from "./about.js";
 import { outgoing } from "./channels.js";
+import { cardSaid, richCard } from "./cards.js";
 import { Choices } from "./choices.js";
 import { agentOf, away, logo, worker } from "./coding.js";
+import { filesOf, pending } from "./composer.js";
 import { slash } from "./library.js";
 import { WIDE, avatar, card, chevron, desk, dropdown, edge, flip, lit, round, tilde } from "./look.js";
 import { oneLine } from "./routines.js";
 import { actionOf, draftCard, draftOf, draftWaits, heldCard, reviewSaid, ruleMenu } from "./safety.js";
 import { TASK_WORDS, taskColor } from "./subagents.js";
-import { endSaid, gist, head, pretty, progressSaid, steeredSaid, toolSays, toolsSay } from "./timeline.js";
+import { endSaid, gist, head, pretty, progressSaid, reactors, steeredSaid, toolSays, toolsSay } from "./timeline.js";
 import { clock, hints, moment, noticeOf, notices, runs, structured, typing } from "./transcript.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -28,6 +30,8 @@ const JOBS = 3;
 const TOOLS = 3;
 /** So many lines of what a bot asks to be allowed show on its card; the rest is in its details. */
 const ACTION = 8;
+/** What a message is reacted to with from here. Any other emoji is put on from the command line, or by a bot. */
+export const EMOJI = ["👍", "👎", "❤️", "🎉", "😄", "👀", "🙏", "✅"];
 
 export class Chat {
   constructor(host, ui) {
@@ -57,11 +61,18 @@ export class Chat {
     // What only a timeline has: the tools it used, what it asked to be allowed, and how a turn ended.
     if (m.tools || m.approval || m.ended || m.draft) return m;
     // Of what the bot wrote only an answer has a state of its own: that its turn failed.
-    const { host } = this, one = { id: m.id, at: m.at, text: m.text, steps: m.steps, state: m.outgoing && !(m.kind === "reply" && m.state === "failed") ? null : m.state, error: m.error };
+    const { host } = this, one = {
+      id: m.id, at: m.at, text: m.text ?? "", steps: m.steps, state: m.outgoing && !(m.kind === "reply" && m.state === "failed") ? null : m.state, error: m.error,
+      // What a timeline's entry carries: its files, the reactions to it, and what names it to react to, to edit and to delete.
+      entry: m.entry ?? null, files: m.files ?? [], reactions: m.reactions ?? [], reacts: Boolean(m.reacts), own: Boolean(m.own), edited: Boolean(m.edited), rich: m.rich,
+    };
+    // The person took it back: that there was one stays, and nothing of what it said.
+    if (m.deleted) return { ...one, quiet: `${m.from === "user" ? "You" : this.name(m.from)} deleted a message` };
     // The bot handed in no answer, so this is what its terminal showed: it may hold more than the answer, or less.
     if (m.screen) one.notes = ["Read off its terminal's screen: it handed in no answer"];
     if (m.partial) one.notes = [...(one.notes ?? []), "Not finished: its turn ended while it wrote this"];
     if (m.steered) one.notes = [steeredSaid(m.steered)].filter(Boolean);
+    if (m.edited) one.notes = [...(one.notes ?? []), "Edited"];
     // The person asked it to go on: the words are the daemon's.
     if (m.continues) return { ...one, quiet: `You asked it to go on${m.state && m.state !== "delivered" ? ` · ${(STATES[m.state] ?? m.state).toLowerCase()}` : ""}` };
     // What the daemon asks by itself is no part of the conversation.
@@ -89,7 +100,10 @@ export class Chat {
     const late = targets.filter((x) => !["blocked", "delivered"].includes(x.state));
     const about = [m.hop > 0 ? `Passed on ${m.hop} ${m.hop === 1 ? "time" : "times"}` : "", m.to_default_host ? "To the host, for it mentions nobody" : "", ...targets.filter((x) => x.state !== "blocked").map(says)];
     return {
-      id: m.message_id, at: m.created_at, text: m.text, who: m.via ? `${m.via.messenger}:${m.via.from}` : m.from, mine: m.from === "user" && !m.via,
+      id: m.message_id, at: m.created_at, text: m.text ?? "", who: m.via ? `${m.via.messenger}:${m.via.from}` : m.from, mine: m.from === "user" && !m.via,
+      // With the room's timeline: who reacted, and what a bot showed there in its turn. Only the person's own are changed and taken back.
+      entry: m.entry ?? null, files: m.deleted ? [] : m.attachments ?? [], reactions: m.reactions ?? [], reacts: Boolean(m.entry) && !m.deleted, own: Boolean(m.entry) && m.from === "user" && !m.via && !m.deleted, rich: m.card,
+      notes: m.edited && !m.deleted ? ["Edited"] : [], quiet: m.deleted ? `${m.from === "user" && !m.via ? "You" : this.name(m.from)} deleted a message` : null,
       // Somebody outside wrote it, and not the person whose room it is.
       label: m.via ? `${m.via.from} from outside, in ${m.via.link} on ${m.via.messenger}` : null,
       late: late.map(says), bad: late.some((x) => x.state === "failed" || x.state === "lost"), warns: notices(m, room), about: about.filter(Boolean),
@@ -102,13 +116,23 @@ export class Chat {
   actions(t, one) {
     const { div, h_flex } = this.ui, { host } = this, has = Boolean(one.steps?.length || one.about?.length), steps = `steps-${one.id}`;
     const small = (id, icon, label, onClick, on = false) => round(this.ui, t, `${id}-${one.id}`, icon, label, onClick, { size: 26, glyph: 14, bare: true, on });
+    const words = one.text || (one.rich ? cardSaid(one.rich) : ""), sure = Boolean(one.entry) && host.deleting === one.entry, menu = `bots-react-${one.id}`;
+    // An emoji of the person's own on it is taken off by the same choice.
+    const mine = (emoji) => (one.reactions ?? []).some((each) => each.emoji === emoji && each.by?.includes("user"));
+    const react = () => dropdown(this.ui, t, host.menus, menu, small("bots-react", "mods/bots/react.svg", "React", (_e, cx) => flip(host.menus, menu, cx), host.menus.open === menu),
+      EMOJI.map((emoji) => ({ key: emoji, label: emoji, on: mine(emoji), pick: (cx) => host.react(one, emoji, cx) })), { width: 96 });
     return h_flex().flex_none().gap(2).items_center()
-      .child(small("bots-copy", this.copied === one.id ? I("check") : "mods/bots/copy.svg", this.copied === one.id ? "Copied" : "Copy", (_e, cx) => {
-        cx.write_to_clipboard(one.text);
+      .children(one.reacts && one.entry ? [react()] : [])
+      .children(one.own && one.entry ? [
+        small("bots-edit", I("square-pen"), "Edit", (_e, cx) => host.beginEdit(one, cx)),
+        small("bots-delete", sure ? I("check") : "mods/bots/trash.svg", sure ? "Delete it for good" : "Delete", (_e, cx) => host.remove(one, cx), sure),
+      ] : [])
+      .when(Boolean(words), (el) => el.child(small("bots-copy", this.copied === one.id ? I("check") : "mods/bots/copy.svg", this.copied === one.id ? "Copied" : "Copy", (_e, cx) => {
+        cx.write_to_clipboard(words);
         this.copied = one.id;
         cx.notify();
         cx.timer.after(1500, (cx) => { if (this.copied === one.id) { this.copied = null; cx.notify(); } });
-      }))
+      })))
       .when(has, (el) => el.child(small("bots-steps", I("clock"), "How it got there", (_e, cx) => host.toggle(steps, cx), host.open.has(steps))))
       .child(div().flex_none().px(4).text_size(11.5).text_color(t.dim).child(clock(one.at)));
   }
@@ -129,9 +153,41 @@ export class Chat {
   bubble(t, one, { up, down, most }) {
     const { host } = this, { mine } = one, joined = 6, whole = 20;
     const [before, after] = [up ? joined : whole, down ? joined : whole];
-    return this.ui.v_flex().min_w(0).max_w(most).px(14).py(9).gap(7).rounded(whole).bg(mine ? lit(t) : card(t)).border_1().border_color(mine ? lit(t) : edge(t))
+    // Files alone lie closer to the edge of their bubble than words do.
+    const files = one.files ?? [], bare = files.length > 0 && !one.text.trim();
+    return this.ui.v_flex().min_w(0).max_w(most).px(bare ? 7 : 14).py(bare ? 7 : 9).gap(7).rounded(whole).bg(mine ? lit(t) : card(t)).border_1().border_color(mine ? lit(t) : edge(t))
       .when(Boolean(mine), (el) => el.rounded_tr(before).rounded_br(after)).when(!mine, (el) => el.rounded_tl(before).rounded_bl(after))
+      .children(files.length ? [filesOf(host, this.ui, t, one.id, files, most - (bare ? 16 : 30))] : [])
       .children(host.body(t, one.id, one.text));
+  }
+
+  /** Who reacted to a message with what, below it. A press puts the person's own on it, or takes it off again. */
+  reactions(t, one) {
+    const { div, h_flex } = this.ui, { host } = this, all = (one.reactions ?? []).filter((each) => each?.emoji && each.by?.length);
+    if (!all.length) return [];
+    return [h_flex().id(`bots-reactions-${one.id}`).px(6).pt(4).gap(4).flex_wrap().children(all.map((each, i) => {
+      const mine = each.by.includes("user");
+      return h_flex().id(`bots-reaction-${one.id}-${i}`).flex_none().h(24).px(8).gap(5).items_center().rounded(12).bg(mine ? lit(t) : card(t)).border_1().border_color(mine ? t.input : edge(t))
+        .tooltip(`${reactors(each.by, (id) => this.name(id))} reacted with ${each.emoji}`)
+        .when(Boolean(one.reacts && one.entry), (el) => el.cursor_pointer().hover((s) => s.bg(lit(t))).on_click((_e, cx) => host.react(one, each.emoji, cx)))
+        .child(div().text_size(13).child(each.emoji)).child(div().text_size(11.5).text_color(t.muted).child(String(each.by.length)));
+    }))];
+  }
+
+  /** A message of the person's own while they change it: where it is written, and what becomes of it. One with a secret in it is held back as one that is sent. */
+  editor(t, one, most) {
+    const { div, h_flex, v_flex, Textarea } = this.ui, { host } = this, { state, held } = host.editing, busy = host.doing.has("edit"), text = state.value().trim();
+    const off = busy || (!text && !one.files?.length) || text === host.editing.was;
+    return v_flex().id(`bots-editing-${one.id}`).w(most).rounded(16).bg(card(t)).border_1().border_color(held ? t.blocked : t.input)
+      // Its files stay as they are: only the words are changed.
+      .children(one.files?.length ? [this.ui.div().px(9).pt(9).child(filesOf(host, this.ui, t, one.id, one.files, most - 20))] : [])
+      .child(Textarea.new(state).w_full().px(12).py(9).text_size(14).line_height("20px").text_color(t.foreground))
+      .when(Boolean(held), (el) => el.child(div().id("bots-editing-held").px(13).pb(4).text_size(12).line_height("17px").text_color(t.blocked)
+        .child(`Not saved: this looks like it has a secret in it${held.length ? ` (${held.join(", ")})` : ""}. Take it out, or save it as it is.`)))
+      .child(h_flex().px(9).pb(9).gap(6).items_center().justify_end()
+        .child(host.button(t, "bots-edit-cancel", "Cancel", (_e, cx) => host.cancelEdit(cx), { off: busy }))
+        .children(held ? [host.button(t, "bots-edit-anyway", "Save anyway", (_e, cx) => host.saveEdit(cx, true), { off })] : [])
+        .child(host.button(t, "bots-edit-save", busy ? "Saving…" : "Save", (_e, cx) => host.saveEdit(cx), { primary: true, off })));
   }
 
   /** One tool that the bot used: its name, what it was called with, how it went and how long it took. Opened: all it was given, and the start of what it returned. */
@@ -215,7 +271,7 @@ export class Chat {
         .child(h_flex().flex_1().min_w(0).gap(7).items_center().child(div().min_w(0).truncate().text_size(13).font_medium().text_color(t.foreground).child(title))
           .when(Boolean(note), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(note))))
         .when(long, (el) => el.child(svg(I(open ? "chevron-down" : "chevron-right")).size(13).flex_none().text_color(t.dim))))
-      .child(open ? v_flex().px(13).pb(12).gap(7).children(host.body(t, one.id, one.text))
+      .child(open ? v_flex().px(13).pb(12).gap(7).children(one.files?.length ? [filesOf(host, this.ui, t, one.id, one.files, most - 28)] : []).children(host.body(t, one.id, one.text))
         : div().px(13).pt(5).pb(12).text_size(12.5).line_height("18px").text_color(t.muted).child(`${oneLine(one.text).slice(0, 190).trimEnd()}…`));
   }
 
@@ -224,11 +280,12 @@ export class Chat {
     if (one.quiet) return h_flex().id(`bots-msg-${one.id}`).w(width).justify_center().text_size(11.5).text_color(t.dim).child(`${one.quiet} · ${clock(one.at)}`);
     if (one.ended) return this.ended(t, one, width);
     const mine = Boolean(one.mine), most = Math.round((width - (faces ? 36 : 0)) * (width < 420 ? 0.86 : 0.78)), bot = host.bots.find((other) => other.id === one.who);
+    const editing = Boolean(one.entry) && host.editing?.entry === one.entry && host.editing.key === `${host.selected.kind}:${host.selected.id}`;
     const said = v_flex().flex_initial().min_w(0).when(mine, (el) => el.items_end()).when(!mine, (el) => el.items_start())
       .when(Boolean(faces && !mine && !up), (el) => el.child(div().px(12).pb(3).max_w(most).truncate().text_size(11.5).text_color(t.muted).child(one.label ?? bot?.name ?? `@${one.who}`)))
-      .child(one.tools ? this.tools(t, one, most) : one.approval ? this.allowing(t, one, most) : one.draft ? draftCard(host, this.ui, t, draftOf(one.draft, host.selected.id), { width: most }) : one.choice ? this.choices.card(t, one, most) : one.card ? this.aside(t, one, most) : this.bubble(t, one, { up, down, most })).children(this.foot(t, one));
+      .child(editing ? this.editor(t, one, most) : one.rich ? richCard(host, this.ui, t, one.id, one.rich, most, bot ?? host.item(host.selected)) : one.tools ? this.tools(t, one, most) : one.approval ? this.allowing(t, one, most) : one.draft ? draftCard(host, this.ui, t, draftOf(one.draft, host.selected.id), { width: most }) : one.choice ? this.choices.card(t, one, most) : one.card ? this.aside(t, one, most) : this.bubble(t, one, { up, down, most })).children(this.reactions(t, one)).children(this.foot(t, one));
     // Nothing to copy from what is no text.
-    const beside = !one.tools && !one.approval && !one.draft && (this.over === one.id || host.open.has(`steps-${one.id}`)) ? [this.actions(t, one)] : [];
+    const beside = !one.tools && !one.approval && !one.draft && !editing && (this.over === one.id || host.open.has(`steps-${one.id}`) || host.menus.open === `bots-react-${one.id}` || (Boolean(one.entry) && host.deleting === one.entry)) ? [this.actions(t, one)] : [];
     const face = faces && !mine ? [div().flex_none().w(28).child(down ? div() : bot ? avatar(this.ui, t, bot, "idle", 28, t.background) : h_flex().size(28).rounded(14).bg(card(t)).items_center().justify_center().child(this.ui.svg("mods/bots/chat.svg").size(14).text_color(t.muted)))] : [];
     return h_flex().id(`bots-msg-${one.id}`).w(width).gap(8).when(mine, (el) => el.justify_end())
       .when(face.length > 0, (el) => el.items_end()).when(!face.length, (el) => el.items_center())
@@ -317,18 +374,40 @@ export class Chat {
     return [v_flex().id("bots-jobs").flex_none().w_full().max_h(JOBS * 46 + 2).overflow_y_scroll().rounded(20).bg(card(t)).border_1().border_color(edge(t)).shadow_md().children(jobs.map(row))];
   }
 
+  /** The way to pick files for the message being written. Files can be dropped on the chat as well. */
+  attaching() {
+    const { host } = this;
+    return host.timely() ? [{ key: "attach", label: "Attach files…", note: "Or drop them on the chat", icon: I("files"), pick: (cx) => host.pickAttach(cx) }] : [];
+  }
+
+  /**
+   * The bot had read what the person changed or took back. The chat has it as it is now and the bot is told so with its next turn,
+   * but what its program already holds of the conversation is not ours to take out: only a new session begins without it.
+   */
+  remembers(t, note) {
+    const { host } = this, names = note.bots.map((id) => this.name(id)).join(", "), busy = host.doing.has("anew"), many = note.bots.length > 1;
+    const first = host.bots.find((bot) => bot.id === note.bots[0]);
+    return this.asks(t, "bots-remembers", {
+      mark: first ? avatar(this.ui, t, first, "idle", 30, card(t)) : this.ui.div(), title: `${names} had already read it`,
+      text: `${note.what === "deleted" ? "It is gone from this chat" : "This chat shows the new text"}, and ${many ? "they are" : "it is"} told so at ${many ? "their" : "its"} next turn. ${many ? "Their sessions still remember" : "Its session still remembers"} what you wrote before. A new session starts without it, and ends what ${many ? "they are" : "it is"} at now.`,
+      buttons: [host.button(t, "bots-remembers-keep", "Keep the session", (_e, cx) => host.settled(cx), { off: busy }),
+        host.button(t, "bots-remembers-new", busy ? "Starting…" : many ? "Start new sessions" : "Start a new session", (_e, cx) => host.anew(cx), { primary: true, off: busy })],
+    });
+  }
+
   /** What can go with a message, or be done instead of one. */
   plus(t, item, room) {
     const { host, ui } = this, { menus } = host, id = "bots-plus";
     const open = round(ui, t, id, I("plus"), "More", (_e, cx) => flip(menus, id, cx), { size: 28, glyph: 15, bare: true, on: menus.open === id });
     if (room) {
       const names = [...room.members, "everyone"];
-      return dropdown(ui, t, menus, id, open, [{ heading: "Mention" }, ...names.map((name) => ({
+      return dropdown(ui, t, menus, id, open, [...this.attaching(), { heading: "Mention" }, ...names.map((name) => ({
         key: name, label: name === "everyone" ? "Everyone" : this.name(name), note: `@${name}`, ...(name === "everyone" ? { icon: I("layers") } : { mark: avatar(ui, t, host.bots.find((bot) => bot.id === name) ?? { id: name }, "idle", 22, t.popover) }), pick: (cx) => host.mention(name, cx),
       }))], { width: 240 });
     }
     const far = autonomies(host, item), user = host.app.home();
     return dropdown(ui, t, menus, id, open, [
+      ...this.attaching(),
       ...(host.library.length ? [{ key: "skill", label: "Begin with a skill", note: "Or type / and its name", icon: I("layers"), pick: (cx) => host.offerSkills(cx) }] : []),
       { key: "job", label: "Hand over a job", note: "To an agent in a terminal of its own", icon: I("terminal"), pick: (cx) => host.see(item.id, "jobs", cx) },
       { key: "routine", label: "New routine", note: "What it does by itself, again and again", icon: I("clock"), pick: (cx) => host.go({ kind: "page", id: "automations", make: item.id }, cx) },
@@ -340,12 +419,13 @@ export class Chat {
   composer(t, item, room) {
     const { h_flex } = this.ui, { host } = this, { composer } = host, text = composer.value(), cursor = composer.selected_range().start;
     const offered = room && typing(text, cursor) ? hints([...room.members, "everyone", "user"], text, cursor) : [];
-    const busy = !room && host.status(item.id) === "working";
+    const busy = !room && host.status(item.id) === "working", key = `${host.selected.kind}:${host.selected.id}`, files = host.attached.get(key) ?? [];
     return [
+      ...pending(host, this.ui, t, key),
       ...(offered.length ? [h_flex().w_full().flex_wrap().gap(6).children(offered.map((name) => host.chip(t, `bots-hint-${name}`, `@${name}`, (_e, cx) => host.mention(name, cx))))] : []),
       ...(room ? [] : slash(host, this.ui, t, item)),
       desk(this.ui, t, {
-        id: "bots-send", state: composer, before: this.plus(t, item, room), words: !room && this.choices.any(host.log?.items ?? []) ? "Or answer in your own words" : `Write to ${item.name}`, off: !text.trim(), label: "Send", onSend: (_e, cx) => host.send(cx),
+        id: "bots-send", state: composer, before: this.plus(t, item, room), words: !room && this.choices.any(host.log?.items ?? []) ? "Or answer in your own words" : `Write to ${item.name}`, off: !text.trim() && !files.length, label: "Send", onSend: (_e, cx) => host.send(cx),
         stop: busy && !host.stopping(item.id) ? (_e, cx) => host.stop(item, null, cx) : null,
       }),
     ];
@@ -361,7 +441,7 @@ export class Chat {
     const { div, h_flex, v_flex } = this.ui, { host } = this, { selected: at, log } = host, isRoom = at.kind === "room", item = host.item(at);
     if (!item) return host.nothing(t, host.daemon.state === "loading" ? "Looking…" : `There is no ${at.kind} ${at.id}.`);
     const room = isRoom ? log?.room ?? item : null, width = this.room(), full = width + 2 * SIDE;
-    const leaving = host.leaving().map(({ id, at, text }) => ({ id, at, text, who: "user", mine: true, state: "sending" }));
+    const leaving = host.leaving().map(({ id, at, text, files }) => ({ id, at, text, files: files ?? [], who: "user", mine: true, state: "sending" }));
     const said = [...(log?.items ?? []).map((m) => (isRoom ? this.ofRoom(m, room) : this.ofBot(m))), ...leaving], groups = runs(said);
     const hint = host.logError ? null : !log ? "Loading…" : said.length ? null : isRoom ? "Mention somebody to ask them something, or @everyone." : "";
     const older = h_flex().w(width).justify_center().pb(12).child(host.chip(t, "bots-older", "Show older", (_e, cx) => host.older(cx)));
@@ -381,7 +461,9 @@ export class Chat {
         .when(Boolean(label), (el) => el.child(h_flex().w(width).justify_center().pt(i ? 12 : 0).pb(14).text_size(12).text_color(t.muted).child(moment(one.at))))
         .child(this.message(t, one, { up, down, width, faces: isRoom }));
     });
-    return v_flex().size_full().min_h(0)
+    const forgets = host.forgets.get(`${at.kind}:${at.id}`);
+    // Files that are dropped anywhere on the chat go with the message being written.
+    return v_flex().id("bots-chat").size_full().min_h(0).on_drop((e, cx) => host.attach(e.paths, cx))
       .child(div().relative().flex_1().min_h(0).w_full()
         .child(v_flex().id(`bots-log-${at.kind}:${at.id}`).size_full().min_h(0).overflow_y_scroll().track_scroll(host.scroll.handle).items_center()
           .on_scroll_wheel((_e, cx) => this.look(cx))
@@ -396,6 +478,7 @@ export class Chat {
         .children(isRoom ? [] : host.peeked(t))
         .when(waiting.length > 0, (el) => el.child(v_flex().id("bots-outgoing").flex_none().max_h(280).overflow_y_scroll().gap(8).children(waiting.map((out) => outgoing(host, this.ui, t, out)))))
         .when(drafts.length > 0, (el) => el.child(v_flex().id("bots-drafts").flex_none().max_h(340).overflow_y_scroll().gap(8).children(drafts.map((one) => draftCard(host, this.ui, t, draftOf(one), { where: "desk" })))))
+        .when(Boolean(forgets), (el) => el.child(this.remembers(t, forgets)))
         .when(Boolean(held), (el) => el.child(heldCard(host, this.ui, t, held, isRoom ? "every bot it reaches" : item.name)))
         .children(allows)
         .when(word === "error", (el) => el.child(this.failed(t, item)))

@@ -163,7 +163,7 @@ export function items(entries) {
     let item = all.get(id), step = event;
     if (!item) {
       // The message itself is on an older page.
-      if (!message.text) continue;
+      if (!message.text && !message.attachments?.length) continue;
       if (choice) {
         step = outgoing ? "asked" : "picked";
         item = outgoing ? null : all.get(`out-${message.client_id}`);
@@ -171,7 +171,7 @@ export function items(entries) {
         else item = asked(message, outgoing, at);
       } else {
         const room = fromRoom(message), task = outgoing ? null : fromTask(message) ?? fromAnswer(message) ?? fromRoutine(message) ?? fromChannel(message);
-        item = { id, key: message.client_id ?? null, kind: message.kind, from: message.from, to: message.bot, room: room?.room ?? null, title: task?.title, text: room?.text ?? task?.text ?? message.text, coding: Boolean(task?.coding), cloud: task?.cloud, at, outgoing, steps: [] };
+        item = { id, key: message.client_id ?? null, kind: message.kind, from: message.from, to: message.bot, room: room?.room ?? null, title: task?.title, text: room?.text ?? task?.text ?? message.text ?? "", files: message.attachments ?? [], coding: Boolean(task?.coding), cloud: task?.cloud, at, outgoing, steps: [] };
         // An answer that the bot did not hand in: the daemon read it off its terminal.
         if (message.screen) item.screen = true;
         // As the daemon has it: whatever the person writes next is the answer to what was asked before.
@@ -179,6 +179,8 @@ export function items(entries) {
       }
       all.set(id, item);
     }
+    // The person changed it since: its text is the one of now.
+    if (message.edited && message.kind === "message" && message.text) Object.assign(item, { edited: true, text: message.text });
     item.state = message.state;
     item.error = message.last_error ?? null;
     item.steps.push({ event: step, at, error: message.last_error ?? null });

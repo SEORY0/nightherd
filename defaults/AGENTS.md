@@ -1325,6 +1325,12 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   it is of a 👎. A deleted message's text is gone from everything Nightherd keeps. These three are the person's:
   a bot is refused them. In `timeline --json` a card is an entry of kind `card` (`body.card`), reactions are
   `body.reactions`, and an edited or deleted message has `body.edited` or `body.deleted`.
+  In the window the person attaches files from the menu beside the place to write or drops them on a chat, and
+  sends them with or without words. A chat shows images as they are and other files as a line (a press shows the
+  kept file with the system's own opener), a bot's cards, and the reactions below each message; beside a message,
+  React, and on the person's own also Edit and Delete. A bot's session still remembers a message it had read
+  before it was edited or deleted: the window says so and offers a new session, which is
+  `nightherd-botd bot start <id> --new` (the person's alone; `--restart` goes on with the same conversation).
   A bot's chat in the window is that timeline, followed as it happens: what the bot writes shows while it writes
   it, each tool is a line that opens to what it was given and what it returned, and what it asks to be allowed
   is a card with Allow, Deny and Details. A message to a bot at work goes out at once and says below it how it

@@ -13,7 +13,7 @@ function placeOf(cursor) {
 /** Whether an entry is something said to the person, which they may not have seen yet. As the daemon counts it. */
 export function said(conv, entry) {
   const theirs = conv.startsWith("room:") ? entry.author !== "user" : entry.author === conv && entry.body?.to === undefined;
-  return theirs && ["text", "choice", "approval", "draft"].includes(entry.kind);
+  return theirs && ["text", "attachment", "card", "choice", "approval", "draft"].includes(entry.kind);
 }
 
 /** Which turn can be gone on with after this entry: one that failed or was cut off, until something else is said, by the person or by the bot in a later turn. */
@@ -84,6 +84,20 @@ export function apply(line, event) {
       if (event.body?.continued && line.goesOn?.turn === entry.id) line.goesOn = null;
       return true;
     }
+    // What changes an entry that is there: the person edited or deleted a message, somebody reacted, a bot changed its card.
+    case "edited":
+    case "deleted":
+    case "reaction_added":
+    case "reaction_removed":
+    case "card_updated": {
+      const entry = line.ids.get(event.id);
+      if (!entry) return false;
+      entry.body = { ...entry.body, ...event.body };
+      // What was deleted says nothing any more.
+      if (entry.body.deleted) for (const name of GONE) delete entry.body[name];
+      entry.updated_at = event.at;
+      return true;
+    }
     case "delta": {
       // What is an entry by now was written to its end.
       if (line.entries.some((one) => one.turn === event.turn && one.body?.part === event.part)) return false;
@@ -120,6 +134,26 @@ export function apply(line, event) {
   }
 }
 
+/** What a deleted entry no longer has. */
+const GONE = ["text", "attachments", "card"];
+/** The daemon's tools whose doing is in the chat itself: a line for one that went well would say it twice. */
+const SHOWN = ["say", "attach", "card", "react"];
+
+/** Whether a tool's line is left out: one of those above, of the daemon's and not a harness's own of that name, unless it failed. */
+export const quiet = (body) => body?.status !== "failed" && (body?.via === "daemon" || /^mcp__(night)?herdr__/.test(body?.name ?? "")) && SHOWN.includes(toolName(body.name));
+
+/**
+ * What an entry carries beside its words: its files, who reacted with what, and whether the person changed it.
+ * `entry` is what a reaction, an edit or a deletion names. Only what somebody said or showed takes a reaction.
+ */
+export function carried(entry) {
+  const body = entry.body ?? {}, deleted = Boolean(body.deleted);
+  return {
+    entry: entry.id, files: deleted ? [] : body.attachments ?? [], reactions: deleted ? [] : body.reactions ?? [], edited: Boolean(body.edited) && !deleted, deleted,
+    reacts: !deleted && ["text", "attachment", "card"].includes(entry.kind),
+  };
+}
+
 /** A tool by its own name: one that comes over MCP is `mcp__<server>__<name>` to its harness. */
 export const toolName = (name) => String(name || "A tool").replace(/^mcp__.+?__(?=.)/, "");
 
@@ -129,7 +163,10 @@ function told(entry, bot, base) {
   // A room's message has only what was said there. The others are read out of what the bot was told.
   const message = { kind, text: body.text ?? "" }, inner = body.room ? null : fromTask(message) ?? fromAnswer(message) ?? fromRoutine(message) ?? fromChannel(message);
   return {
-    ...base, kind, from, to: bot, room: body.room ?? null, title: inner?.title, text: inner?.text ?? body.text ?? "", coding: Boolean(inner?.coding), cloud: inner?.cloud, outgoing: false,
+    ...base, ...carried(entry),
+    // The person changes and takes back only what they wrote themselves, to this bot.
+    own: entry.author === "user" && kind === "message" && !body.deleted,
+    kind, from, to: bot, room: body.room ?? null, title: inner?.title, text: inner?.text ?? body.text ?? "", coding: Boolean(inner?.coding), cloud: inner?.cloud, outgoing: false,
     state: body.delivery ?? null, error: body.error ?? null, steered: body.steered ?? null, continues: Boolean(body.continues),
   };
 }
@@ -138,6 +175,7 @@ function told(entry, bot, base) {
 function itemOf(line, entry, bot) {
   const { id, at, kind } = entry, body = entry.body ?? {};
   const base = { id, key: body.client_id ?? null, at, room: null, coding: false, steps: [], state: null, error: null };
+  if (kind === "tool" && quiet(body)) return null;
   if (kind === "tool") return { ...base, tool: { id, at, name: toolName(body.name), status: body.status ?? "running", input: body.input, output: body.output, ms: body.duration_ms, cut: { input: Boolean(body.input_clipped), output: Boolean(body.output_clipped) }, daemon: body.via === "daemon" } };
   // `raw` is the tool as its harness names it, which a rule is made of; `review` says why the daemon passed it on to the person.
   if (kind === "approval") return { ...base, approval: { id, tool: body.tool ? toolName(body.tool) : "a tool", raw: body.tool ?? "", args: body.args, reason: body.reason ?? "", review: body.review ?? null, state: body.state ?? "pending", because: body.denied_because ?? "", cut: Boolean(body.args_clipped) } };
@@ -160,11 +198,14 @@ function itemOf(line, entry, bot) {
     if (body.type === "notice") return { ...base, kind: "notice", from: bot, to: "user", text: body.text ?? "", outgoing: true };
     return { ...told(entry, bot, base), from: "herdr" };
   }
+  // A file the bot put into the chat, with a line below it, and a card: both are the bot's own, as what it says.
+  if (kind === "attachment") return { ...base, ...carried(entry), kind: "reply", from: bot, to: "user", text: body.text ?? "", outgoing: true };
+  if (kind === "card") return { ...base, ...carried(entry), kind: "reply", from: bot, to: "user", text: "", outgoing: true, rich: body.card ?? {} };
   if (kind !== "text") return null;
   if ("delivery" in body) return told(entry, bot, base);
   if (body.to) return { ...base, kind: body.source ?? "dm", from: bot, to: body.to, text: body.text ?? "", outgoing: true };
   // What the bot said to the person: a text of its session, or an answer that came another way.
-  return { ...base, kind: "reply", from: bot, to: "user", text: body.text ?? "", outgoing: true, state: body.failed ? "failed" : null, screen: Boolean(body.screen), partial: Boolean(body.partial), via: body.via ?? null };
+  return { ...base, ...carried(entry), kind: "reply", from: bot, to: "user", text: body.text ?? "", outgoing: true, state: body.failed ? "failed" : null, screen: Boolean(body.screen), partial: Boolean(body.partial), via: body.via ?? null };
 }
 
 /** The conversation as the chat draws it, oldest first: tools that follow each other are one item, and what is being written comes last. */
@@ -182,6 +223,34 @@ export function shown(line, bot) {
     if (text.trim()) list.push({ id: `w-${line.live.turn}-${part}`, key: null, at, room: null, coding: false, steps: [], kind: "reply", from: bot, to: "user", text, outgoing: true, state: null, error: null, writing: true });
   }
   return list;
+}
+
+/**
+ * A room's messages with what only its timeline has: who reacted to each, and what a bot showed there in its turn
+ * (a file, a card, a word in between), which is no message of the room. Without a timeline they are as they were.
+ */
+export function inRoom(messages, entries) {
+  if (!entries) return messages;
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  const list = messages.map((message) => {
+    const entry = byId.get(`m-${message.message_id}`);
+    return entry ? { ...message, entry: entry.id, reactions: entry.body?.reactions ?? [] } : message;
+  });
+  // Nothing from before the page of messages that is shown.
+  const from = Date.parse(messages[0]?.created_at ?? ""), page = messages.length ? from : -Infinity;
+  const shown = entries.filter((entry) => !entry.id.startsWith("m-") && ["text", "attachment", "card"].includes(entry.kind) && entry.author?.startsWith("bot:") && !(Date.parse(entry.at) < page))
+    .map((entry) => ({
+      message_id: entry.id, entry: entry.id, created_at: entry.at, from: entry.author.slice(4), text: entry.body?.text ?? "", attachments: entry.body?.attachments ?? [],
+      card: entry.kind === "card" ? entry.body?.card ?? {} : undefined, reactions: entry.body?.reactions ?? [], targets: [], hop: 0, shown: true,
+    }));
+  const time = (one) => Date.parse(one.created_at) || 0;
+  return [...list, ...shown].map((one, i) => ({ one, i })).sort((a, b) => time(a.one) - time(b.one) || a.i - b.i).map(({ one }) => one);
+}
+
+/** Who reacted with an emoji, in words: the person first. */
+export function reactors(by, name) {
+  const who = (by ?? []).map((one) => (one === "user" ? "You" : name(String(one).replace(/^bot:/, ""))));
+  return who.sort((a, b) => Number(b === "You") - Number(a === "You")).join(", ");
 }
 
 /** How long something took, in few letters. */
