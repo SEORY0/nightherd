@@ -2723,7 +2723,7 @@ test("what was seen is kept by the daemon for every window, and what the windows
 
 // Phase 18: balanced autonomy, the safety review and its rules, drafts, the vault and the record.
 import * as safetyModule from "../defaults/mods/bots/safety.js";
-const { actionOf, draftOf, draftSaid, draftWaits, heldFor, nameFor, named: wellNamed, quickRules, recordSaid, reviewNote, reviewSaid, ruleOf, ruleSaid } = safetyModule as any;
+const { actionOf, commandOf, pathsOf, draftOf, draftSaid, draftWaits, heldFor, nameFor, named: wellNamed, quickRules, recordSaid, reviewNote, reviewSaid, ruleOf, ruleSaid } = safetyModule as any;
 
 /** What a daemon with drafts answers: none wait unless a test says so. */
 const safe = (drafts: object[] = []) => ({ "draft list": () => ok({ drafts, more: false }) });
@@ -2743,6 +2743,46 @@ test("why a request waits, the exact action, and the rules that a card may offer
   expect(ruleOf(card("reviewer"))).toEqual({ words: "cargo test --all", args: ["--command=cargo test --all"] });
   expect(ruleOf(card("reviewer", { raw: "Write", args: { file_path: "/home/me/app/src/a.rs", content: "x" } }), "/home/me")).toEqual({ words: "Write in ~/app/src", args: ["--tool=Write", "--path=/home/me/app/src"] });
   expect(ruleOf(card("reviewer", { raw: "mcp__github__create_issue", args: { title: "x" } }))).toEqual({ words: "create_issue", args: ["--tool=mcp__github__create_issue"] });
+  // A command as Codex gives it, in words: the script that a shell is given, or the words as one line.
+  expect(commandOf({ command: ["bash", "-lc", "cargo build"] })).toBe("cargo build");
+  expect(commandOf({ command: ["/usr/bin/zsh.exe", "-c", " make all "] })).toBe("make all");
+  expect(commandOf({ command: ["git", "commit", "-m", "two words", 7] })).toBe("git commit -m 'two words'");
+  expect([commandOf({ command: [] }), commandOf({ command: "  " }), commandOf({ command: 7 }), commandOf(null), commandOf({})]).toEqual(["", "", "", "", ""]);
+  expect(actionOf({ command: ["bash", "-lc", "cargo build"] })).toBe("cargo build");
+  // One command never becomes a rule for every command.
+  expect(ruleOf(card("reviewer", { raw: "command", args: { command: ["bash", "-lc", "cargo build"], cwd: "/w" } }))).toEqual({ words: "cargo build", args: ["--command=cargo build"] });
+  for (const raw of ["command", "Bash", "shell", "local_shell", "run_terminal_cmd", "PowerShell"]) {
+    for (const args of [{}, { command: [] }, { command: "" }, { cmd: "ls" }, null]) expect(ruleOf(card("reviewer", { raw, args }))).toBeNull();
+  }
+  // In a rule * and ? stand for anything: a command that has them would allow more than itself.
+  expect([ruleOf(card("reviewer", { args: { command: "rm build/*.o" } })), ruleOf(card("reviewer", { args: { command: "ls file?.txt" } })), ruleOf(card("reviewer", { raw: "command", args: { command: ["sh", "-c", "echo *"] } }))]).toEqual([null, null, null]);
+  // Every file a tool names, as the review gathers them.
+  expect(pathsOf({ file_path: "/a/x", notebook_path: "/a/n", paths: ["/a/y", 3], changes: [{ path: "/a/z", kind: { type: "update", move_path: "/b/z" } }] })).toEqual(["/a/x", "/a/n", "/a/y", "/a/z", "/b/z"]);
+  expect(pathsOf({ changes: { "/a/x": { type: "add" }, "src/y": {} } })).toEqual(["/a/x", "src/y"]);
+  expect([pathsOf(null), pathsOf("x"), pathsOf({ path: "" })]).toEqual([[], [], []]);
+  // A change to files is a rule for its folder only when all of it is known to be in one, and never for the whole tool.
+  const change = (args: object, raw = "file_change") => ruleOf(card("reviewer", { raw, args }), "/home/me");
+  expect(change({ changes: [{ path: "/home/me/app/a.rs", kind: { type: "update" } }, { path: "/home/me/app/b.rs", kind: { type: "add" } }] })).toEqual({ words: "file_change in ~/app", args: ["--tool=file_change", "--path=/home/me/app"] });
+  expect(change({ changes: { "/home/me/app/a.rs": { type: "update" } } })).toEqual({ words: "file_change in ~/app", args: ["--tool=file_change", "--path=/home/me/app"] });
+  expect(change({ file_path: "C:\\work\\app\\a.rs" }, "Edit").args).toEqual(["--tool=Edit", "--path=C:\\work\\app"]);
+  expect([
+    change({ changes: [{ path: "/home/me/app/a.rs" }, { path: "/home/me/other/b.rs" }] }), // two folders
+    change({ changes: [{ path: "/home/me/app/a.rs", kind: { type: "update", move_path: "/tmp/a.rs" } }] }), // moved elsewhere
+    change({ changes: [{ path: "/home/me/app/a.rs" }, { path: "src/b.rs" }] }), // one named from where the bot works
+    change({ changes: { "src/a.rs": {} } }), change({ changes: [] }), change({}), change(null), change({ patch: "*** Begin Patch" }, "apply_patch"),
+    change({ file_path: "/home/me/app/a.rs", path: "/etc/hosts" }, "Write"), change({ file_path: "src/a.rs" }, "Edit"), change({ file_path: "~/a.rs" }, "Edit"),
+    change({ file_path: "/home/me/app/../../../etc/x" }, "Edit"), change({ pattern: "TODO" }, "Grep"), change({ query: "rust" }, "WebSearch"), change({ paths: ["/a/x", "/b/y"] }, "Read"),
+  ].filter(Boolean)).toEqual([]);
+  expect(change({ file_path: "/home/me/app/a.rs" }, "Read")).toEqual({ words: "Read in ~/app", args: ["--tool=Read", "--path=/home/me/app"] });
+  // No rule of these names every command, every edit or every read.
+  for (const raw of ["command", "file_change", "Bash", "Edit", "Write", "Read", "Grep", "apply_patch"]) {
+    for (const args of [{ command: ["bash", "-lc", "cargo build"] }, { changes: [{ path: "/w/a.rs" }] }, { file_path: "/w/a.rs" }, {}]) {
+      const rule = ruleOf(card("reviewer", { raw, args }));
+      expect(rule === null || rule.args.some((arg: string) => /^--(command|path)=/.test(arg))).toBe(true);
+    }
+  }
+  // A tool whose name has what a rule takes as anything gets none.
+  expect(ruleOf(card("reviewer", { raw: "mcp__x__*", args: {} }))).toBeNull();
   // Not from what is not all of it, nor from a command over several lines.
   expect([ruleOf(card("reviewer", { cut: true })), ruleOf(card("reviewer", { args: { command: "a\nb" } })), ruleOf(card("reviewer", { raw: "", args: {} }))]).toEqual([null, null, null]);
   // What the review passed on can be allowed or asked about from now on; a bot that asks about everything asks already.
@@ -2883,7 +2923,9 @@ test("a draft is a card in the chat with Send, Edit and Discard, and what nothin
   await d.follow(s);
   await d.happen(s, added(entryOf(2, "d-1", "bot:ada", "draft", body)));
   // Once: where it was made, and not over the place to write as well.
-  expect(s.text("bots-draft-chat-d-1")).toBe("Ada · email draft to mina@example.com Waits for you Friday See you at ten. Look twice: it may have a secret in it: password (line 1) Discard Edit Send");
+  expect(s.text("bots-draft-chat-d-1")).toBe("Ada · email draft to mina@example.com Waits for you Friday See you at ten. Look twice: it may have a secret in it: password (line 1) Nothing here can send this yet. Send it yourself, then mark it as sent. Discard Edit Copy Mark as sent");
+  // Only a channel's post is sent from here: no Send that could only fail.
+  expect(find(s.draw(), "bots-draft-send-chat-d-1")).toBeNull();
   expect(find(s.draw(), "bots-drafts")).toBeNull();
   expect(s.text().match(/email draft to mina/g)).toHaveLength(1);
   // Changed in place.
@@ -2895,11 +2937,12 @@ test("a draft is a card in the chat with Send, Edit and Discard, and what nothin
   await d.happen(s, changed("d-1", { text: "See you at eleven." }));
   expect(s.text("bots-draft-chat-d-1")).toContain("See you at eleven.");
   // Nothing here sends an email yet: the card says so, and the person marks it once they sent it.
-  await s.click("bots-draft-send-chat-d-1");
-  expect(s.calls).toContainEqual(["draft", "send", "d-1"]);
+  expect(s.calls.some((call: string[]) => call[0] === "draft" && call[1] === "send")).toBe(false);
   expect(s.text("bots-draft-chat-d-1")).toContain("Nothing here can send this yet. Send it yourself, then mark it as sent. Discard Edit Copy Mark as sent");
   await s.click("bots-draft-copy-chat-d-1");
   expect(s.effects).toContainEqual(["copy", "See you at eleven."]);
+  // All of it was on the card, so nothing was asked for.
+  expect(s.calls.some((call: string[]) => call[0] === "draft" && call[1] === "show")).toBe(false);
   await s.click("bots-draft-done-chat-d-1");
   expect(s.calls).toContainEqual(["draft", "done", "d-1"]);
   await d.happen(s, changed("d-1", { state: "sent", outcome: "sent by the person, outside Nightherd" }));
@@ -2910,6 +2953,37 @@ test("a draft is a card in the chat with Send, Edit and Discard, and what nothin
   expect(s.calls).toContainEqual(["draft", "discard", "d-2"]);
   await d.happen(s, changed("d-2", { state: "discarded", outcome: "discarded by the person" }));
   expect(s.text("bots-draft-chat-d-2")).toBe("Ada · email draft to mina@example.com Discarded Friday See you at ten. discarded by the person");
+});
+
+test("a draft that is cut on its card is copied whole, and a post that no channel can send falls back to the person", async () => {
+  const eng = { id: "work", messenger: "slack", state: "connected", links: [{ name: "eng", channel: "C1", reader: { bot: "ada" }, allow: ["U1"], per_hour: 20 }] };
+  const long = `See you at ten.\n${"More. ".repeat(400)}`;
+  const waiting = [{ kind: "draft", id: "d-1", bot: "ada", title: "Friday", text: "See you at ten.", draft_kind: "email", target: "mina@example.com", state: "pending", at: WHEN }, { kind: "outgoing", id: "x1", bot: "ada", title: "eng", text: "Hello, all", state: "waiting" }];
+  const answers: Record<string, any> = {
+    // The list is of a daemon that has none for the first page, so that page has only the overview's first line.
+    "draft list": () => ok({ drafts: [posted()], more: false }), "draft show": () => ok({ draft: mail({ body: long }) }),
+    "draft send": no("no_backend", "nothing here can send a draft of kind channel yet"), "channel list": ok({ connections: [eng], waiting: [] }),
+  };
+  const s = await open({ look: { channels: [eng], waiting }, answers });
+  // The first page has a part of it: Copy asks for the rest first.
+  expect(s.text("bots-draft-home-d-1")).toContain("Discard Edit Copy Mark as sent");
+  expect(find(s.draw(), "bots-draft-send-home-d-1")).toBeNull();
+  await s.click("bots-draft-copy-home-d-1");
+  expect(s.calls).toContainEqual(["draft", "show", "d-1"]);
+  expect(s.effects).toContainEqual(["copy", long]);
+  expect(s.effects.some(([kind, text]: [string, string]) => kind === "copy" && text === "See you at ten.")).toBe(false);
+  // What cannot be read whole is not copied in part.
+  s.answers["draft show"] = no("not_found", "no draft d-1");
+  const copies = s.effects.length;
+  await s.click("bots-draft-copy-home-d-1");
+  expect(s.effects).toHaveLength(copies);
+  expect(s.text()).toContain("no draft d-1");
+  // A channel's post has Send; where the daemon says that nothing can send it, the person does.
+  expect(s.text("bots-draft-home-x1")).toContain("Discard Edit Send");
+  expect(s.text("bots-draft-home-x1")).not.toContain("Nothing here can send this yet.");
+  await s.click("bots-draft-send-home-x1");
+  expect(s.calls).toContainEqual(["draft", "send", "x1"]);
+  expect(s.text("bots-draft-home-x1")).toContain("Nothing here can send this yet. Send it yourself, then mark it as sent. Discard Edit Copy Mark as sent");
 });
 
 test("a channel's post that waits is the same card as a draft, once, in the chat and under Needs you", async () => {
@@ -2965,6 +3039,7 @@ test("a message with a secret in it is held back, and goes into the vault throug
     ...safe(), send: (args: string[]) => args.includes("--keep-secret") || !args.at(-1)!.includes(token) ? ok({ delivery: {} }) : refusal,
     "vault handoff": (args: string[]) => args.includes("--cancel") ? ok({ cancelled: true }) : ok({ id: "0123456789abcdef0123456789abcdef", path: "/bots/.state/vault/handoff/0123456789abcdef0123456789abcdef" }),
     "vault set": ok({ name: "deploy.token", backend: "file", rest: "deploy with [in the vault: deploy.token]" }),
+    "vault list": ok({ names: ["github.token", "Slack.Bot"], backend: "file" }),
   };
   const s = await open({ props: { bot: "ada" }, answers });
   s.view.composer.type(text);
@@ -2978,8 +3053,19 @@ test("a message with a secret in it is held back, and goes into the vault throug
   expect(s.view.heldName.value()).toBe("github.token");
   s.view.heldName.type("no good");
   expect(find(s.draw(), "bots-held-store").click).toBeUndefined();
+  // A name that the vault has already is refused: nothing is handed over, and the secret that is there stays.
+  for (const taken of ["github.token", "slack.bot"]) {
+    s.view.heldName.type(taken);
+    await s.click("bots-held-store");
+    expect(s.text()).toContain(`There is a secret called ${taken} in the vault already. Keep this one under another name.`);
+  }
+  expect(s.calls.filter((call: string[]) => call[0] === "vault").map((call: string[]) => call[1])).toEqual(["list", "list"]);
+  expect(s.written).toEqual([]);
+  expect(s.view.composer.value()).toBe(text);
+  expect(find(s.draw(), "bots-held")).not.toBeNull();
   s.view.heldName.type("deploy.token");
   await s.click("bots-held-store");
+  expect(s.calls.findLast((call: string[]) => call[0] === "vault" && call[1] !== "set")).toEqual(["vault", "handoff"]);
   expect(s.written).toEqual([["/bots/.state/vault/handoff/0123456789abcdef0123456789abcdef", text, ""]]);
   expect(s.calls).toContainEqual(["vault", "set", "deploy.token", "--handoff", "0123456789abcdef0123456789abcdef", "--from-message"]);
   // Only the first send, which nobody knew of yet, ever had it among a command's words.
@@ -3009,9 +3095,19 @@ test("a message with a secret in it is held back, and goes into the vault throug
   s.answers["vault set"] = no("no_secret", "nothing in it can be taken out as one secret");
   await s.click("bots-send");
   await s.click("bots-held-vault");
+  s.view.heldName.type("deploy.token");
   await s.click("bots-held-store");
   expect(s.calls.at(-1)).toEqual(["vault", "handoff", "--cancel", "0123456789abcdef0123456789abcdef"]);
   expect(s.text()).toContain("Nothing in it can be taken out as one secret. Add it to the vault under Safety");
+  expect(s.view.composer.value()).toBe(text);
+
+  // A vault that cannot say what it has takes nothing from here: it might replace a secret.
+  s.answers["vault set"] = ok({ name: "deploy.token", backend: "file", rest: "x" });
+  s.answers["vault list"] = no("vault", "the vault's key is missing");
+  const before = s.calls.length;
+  await s.click("bots-held-store");
+  expect(s.calls.slice(before)).toEqual([["vault", "list"]]);
+  expect(s.text()).toContain("the vault's key is missing");
   expect(s.view.composer.value()).toBe(text);
 });
 
@@ -3074,6 +3170,18 @@ test("the safety page has the review's rules, the vault's names and the record",
   expect([page.name.value(), page.value.value()]).toEqual(["", ""]);
   expect(s.text("bots-secret-slack.bot")).toBe("slack.bot Delete");
   expect(find(s.draw(), "bots-vault-form")).toBeNull();
+  // A name that is there already may be stored again from here, and the form says that it replaces.
+  await s.click("bots-vault-new");
+  page.name.type("fresh.name");
+  expect(s.text("bots-vault-form")).toContain("What it is called, such as github.token.");
+  expect(s.text("bots-vault-store")).toBe("Store");
+  page.name.type("GitHub.Token");
+  expect(s.text("bots-vault-form")).toContain("There is a secret called GitHub.Token already. Storing this replaces it.");
+  expect(s.text("bots-vault-store")).toBe("Replace");
+  page.value.type("ghx-made-up-0123456789");
+  const sets = s.calls.filter((call: string[]) => call[1] === "set").length;
+  await s.click("bots-vault-store");
+  expect(s.calls.filter((call: string[]) => call[1] === "set")).toHaveLength(sets + 1);
   // The value is gone from the field also when it could not be stored, and the handoff is taken back.
   s.answers["vault set"] = no("vault", "another program is changing the vault");
   await s.click("bots-vault-new");

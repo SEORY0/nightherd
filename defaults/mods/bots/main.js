@@ -32,7 +32,7 @@ import { LibraryPage, beginWith, chosen, insert, naming, repertoire } from "./li
 import { avatar, brief, card, dropdown, edge, flip, herd, legible, line, lit, pill, plate, round, toggle, unbreak, under } from "./look.js";
 import { MemoryPage } from "./memory.js";
 import { RoutinesPage, notification } from "./routines.js";
-import { SafetyPage, handOver, heldFor, nameFor, named } from "./safety.js";
+import { SafetyPage, handOver, has, heldFor, nameFor, named } from "./safety.js";
 import { SideFoot, SideList, SideTop } from "./side.js";
 import { everyone, lookout } from "./store.js";
 import { SubagentsPage, taskColor, TASK_WORDS } from "./subagents.js";
@@ -929,11 +929,17 @@ export default class Bots extends View {
     cx.notify();
   }
 
-  /** The secret of the held message goes into the vault, never as a word of a command, and the message names it instead. */
+  /**
+   * The secret of the held message goes into the vault, never as a word of a command, and the message names it instead.
+   * Not under a name that the vault has already: that secret would be gone, and nobody asked.
+   */
   stash(cx) {
     const key = this.selected && keyOf(this.selected), name = this.heldName.value().trim(), text = this.composer.value();
     if (!this.heldBack() || !named(name) || !text.trim()) return;
     this.act(cx, "held", async (cx) => {
+      // Storing under a name that is taken would replace that secret without a word.
+      const { names } = await this.botd(["vault", "list"]);
+      if (has(names, name)) throw new Error(`There is a secret called ${name} in the vault already. Keep this one under another name.`);
       let rest;
       try {
         ({ rest = "" } = await handOver(this, name, text, true));
@@ -963,6 +969,17 @@ export default class Bots extends View {
         await this.overview();
         await this.converse();
       }
+    });
+  }
+
+  /** Copies a draft for the person to send: all of it, which a card may not have. */
+  copyDraft(draft, cx) {
+    this.act(cx, `draft:${draft.id}`, async (cx) => {
+      const body = draft.part ? (await this.botd(["draft", "show", draft.id])).draft?.body : draft.body;
+      // Never a part of it as if it were all.
+      if (typeof body !== "string") throw new Error("Couldn't read all of the draft to copy it.");
+      cx.write_to_clipboard(body);
+      this.say("Copied.", cx);
     });
   }
 
