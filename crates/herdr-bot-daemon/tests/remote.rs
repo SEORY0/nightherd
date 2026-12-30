@@ -390,6 +390,97 @@ fn a_device_is_paired_asks_what_it_may_and_is_shut_out_when_revoked() {
     );
 }
 
+/// Settings that cannot be written: the folder they are in takes no new
+/// file until this is dropped.
+#[cfg(unix)]
+struct Unwritable(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Unwritable {
+    fn state_of(rig: &Rig) -> Self {
+        let state = rig.tmp.path().join(".state");
+        Self::allow(&state, 0o500);
+        Self(state)
+    }
+
+    fn allow(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Unwritable {
+    fn drop(&mut self) {
+        Self::allow(&self.0, 0o700);
+    }
+}
+
+// Who may write where is asked of the system in this way on Unix alone;
+// what is undone is the same everywhere.
+#[cfg(unix)]
+#[test]
+fn a_gateway_whose_settings_cannot_be_saved_is_not_left_running() {
+    // It was off: nothing listens afterwards, and it is still off.
+    let rig = Rig::new();
+    rig.service().served();
+    rig.ok("remote.status", json!({}));
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    {
+        let _held = Unwritable::state_of(&rig);
+        if std::fs::write(rig.tmp.path().join(".state/probe"), "").is_ok() {
+            // Somebody who may write anywhere (root) cannot be kept from it.
+            let _ = std::fs::remove_file(rig.tmp.path().join(".state/probe"));
+            return;
+        }
+        let failed = rig.ask("remote.enable", json!({"bind": "127.0.0.1", "port": port}));
+        assert!(failed.is_err(), "{failed:?}");
+        assert_eq!(rig.service().remote_addr(), None);
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    }
+    let state = rig.ok("remote.status", json!({}));
+    assert_eq!(
+        (&state["enabled"], &state["running"]),
+        (&json!(false), &json!(false)),
+        "{state}"
+    );
+
+    // It was on: the one that runs afterwards is the one the settings
+    // still describe, here without webhooks.
+    let on = rig.ok("remote.enable", json!({"bind": "127.0.0.1", "port": port}));
+    assert_eq!(on["running"], true, "{on}");
+    let addr = rig.service().remote_addr().unwrap();
+    let (_, token) = pair(&rig, addr, "Laptop");
+    let made = rig.ok("webhook.create", json!({"name": "deploy"}));
+    let path = format!("/hooks/{}", made["webhook"]["id"].as_str().unwrap());
+    let signed = sign(made["secret"].as_str().unwrap(), b"{}");
+    let call = |addr| http(addr, "POST", &path, &[("X-Nightherd-Signature", &signed)], b"{}");
+    assert_eq!(call(addr).status, 404);
+    {
+        let _held = Unwritable::state_of(&rig);
+        let failed = rig.ask("remote.enable", json!({"hooks_enabled": true}));
+        assert!(failed.is_err(), "{failed:?}");
+    }
+    let state = rig.ok("remote.status", json!({}));
+    assert_eq!(
+        (&state["enabled"], &state["running"], &state["hooks_enabled"]),
+        (&json!(true), &json!(true), &json!(false)),
+        "{state}"
+    );
+    assert_eq!(rig.service().remote_addr(), Some(addr));
+    assert_eq!(call(addr).status, 404);
+    assert_eq!(api(addr, &token, "bot.list", json!({})).status, 200);
+    assert!(
+        !rig.read(".state/settings.json")
+            .contains("\"hooks_enabled\": true")
+    );
+    // Once they can be saved, it is as asked.
+    rig.ok("remote.enable", json!({"hooks_enabled": true}));
+    assert_eq!(call(rig.service().remote_addr().unwrap()).status, 200);
+}
+
 #[test]
 fn the_daemon_starts_the_gateway_that_was_on_and_stops_it_at_its_end() {
     let mut rig = Rig::new();
@@ -532,20 +623,26 @@ fn a_signed_call_to_a_webhook_begins_its_routine_once() {
         (first.status, first.json()),
         (200, json!({"ok": true, "duplicate": false, "routines": 1}))
     );
-    // The same body again is the same call, and so is the same delivery with another body.
-    assert_eq!(
-        call(body, &sign(&secret, body.as_bytes()), None).json()["duplicate"],
-        true
-    );
+    // The same signed body again is the same call, whatever it says its
+    // delivery is: that header is not signed, so anybody who saw the call
+    // could change it.
+    for replayed in [None, Some("d-1"), Some("d-2")] {
+        let again = call(body, &sign(&secret, body.as_bytes()), replayed);
+        assert_eq!(
+            (again.status, again.json()),
+            (200, json!({"ok": true, "duplicate": true, "routines": 0})),
+            "{replayed:?}"
+        );
+    }
+    // Another body is another call, also under a delivery that was used.
     let other = r#"{"env":"staging"}"#;
-    assert_eq!(
-        call(other, &sign(&secret, other.as_bytes()), Some("d-1")).json()["duplicate"],
-        false
-    );
-    assert_eq!(
-        call(body, &sign(&secret, body.as_bytes()), Some("d-1")).json()["duplicate"],
-        true
-    );
+    for (delivery, duplicate) in [(Some("d-1"), false), (Some("d-3"), true)] {
+        assert_eq!(
+            call(other, &sign(&secret, other.as_bytes()), delivery).json()["duplicate"],
+            duplicate,
+            "{delivery:?}"
+        );
+    }
     // Which webhook it was is the daemon's word, not the caller's.
     let inbox = rig.read(".state/inbox/webhook.jsonl");
     assert_eq!(inbox.lines().count(), 2, "{inbox}");

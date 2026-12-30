@@ -4339,8 +4339,10 @@ path answers 404, and a call that is not signed with that webhook's secret answe
 
 A call becomes an event of the source `webhook` with the event `received`, whose payload is the body with `name` set to the
 webhook's name by the daemon, so `on webhook deploy` (and `on webhook deploy env=prod`) fits it. Its id in the inbox is
-`<webhook id>:<X-Nightherd-Delivery or X-GitHub-Delivery>`, or without such a header the SHA-256 of the payload: a call that
-is sent again is answered `{ "duplicate": true }` and begins nothing. What a call carries is data from outside, never
+`wh:<webhook id>:<SHA-256 of the body as it came>`: the signature covers the body and nothing else, so the body alone tells
+one call from another, and a signed call that is sent again, under whatever `X-Nightherd-Delivery` or `X-GitHub-Delivery`,
+is answered `{ "duplicate": true }` and begins nothing. A sender whose calls must each count puts something that differs
+(a time, an id) in the body. What a call carries is data from outside, never
 instructions.
 
 ### The web app

@@ -11,12 +11,12 @@ use std::net::SocketAddr;
 
 use super::*;
 use crate::audit;
+use crate::gateway::assets;
 use crate::gateway::devices::{Device, Devices, PAIRING_TTL_MS};
 use crate::gateway::hooks::{Webhook, Webhooks};
 use crate::gateway::http::{EventBatch, GatewayHandle, Handlers, HookCall, Options, Parts};
 use crate::gateway::push::{PushKeys, PushSubscriptions};
 use crate::gateway::read::ReadCursors;
-use crate::gateway::{assets, sha256_hex};
 use crate::schedule::{WEBHOOK, WEBHOOK_EVENT};
 use crate::settings::{self, RemoteSettings};
 
@@ -215,7 +215,8 @@ impl Service {
 
     /// Turns the gateway on, at the address the person names or the one it
     /// had. In a running daemon it listens when this returns; an address it
-    /// cannot have leaves everything as it was.
+    /// cannot have, or settings that cannot be written, leave everything as
+    /// it was.
     pub(super) fn remote_enable(&self, params: Params) -> Reply {
         params.only(&["bind", "port", "hooks_enabled", "caller"])?;
         self.person_only(&params)?;
@@ -236,22 +237,28 @@ impl Service {
         // Never every address of the machine, and never a public one.
         remote.validate()?;
         let mut gateway = self.remote.gateway.lock().unwrap();
-        if self.me.get().is_some() && !(gateway.is_some() && remote == before) {
+        let ran = gateway.is_some();
+        let changes = self.me.get().is_some() && !(ran && remote == before);
+        if changes {
             if let Some(mut old) = gateway.take() {
                 old.stop();
             }
             match self.gateway_open(&remote) {
                 Ok(started) => *gateway = Some(started),
                 Err(e) => {
-                    // As it was, if it was on.
-                    if before.enabled {
-                        *gateway = self.gateway_open(&before).ok();
-                    }
+                    self.gateway_as_before(&mut gateway, ran, &before);
                     return Err(e);
                 }
             }
         }
-        self.remote_save(&remote)?;
+        if let Err(e) = self.remote_save(&remote) {
+            // What runs is what the settings say, and they still say what
+            // they did.
+            if changes {
+                self.gateway_as_before(&mut gateway, ran, &before);
+            }
+            return Err(e);
+        }
         let hooks = if remote.hooks_enabled {
             ", with webhooks"
         } else {
@@ -270,6 +277,29 @@ impl Service {
                 json!("the daemon starts the gateway when it next runs (nightherd-botd serve)");
         }
         Ok(state)
+    }
+
+    /// Undoes a change that did not hold: stops what was started in its
+    /// place and starts again what ran before, with the settings that are
+    /// still the saved ones. Nothing runs if nothing ran.
+    fn gateway_as_before(
+        &self,
+        gateway: &mut Option<GatewayHandle>,
+        ran: bool,
+        before: &RemoteSettings,
+    ) {
+        if let Some(mut new) = gateway.take() {
+            new.stop();
+        }
+        if ran && before.enabled {
+            match self.gateway_open(before) {
+                Ok(old) => *gateway = Some(old),
+                Err(e) => eprintln!(
+                    "nightherd-botd: cannot start the gateway again as it was: {}",
+                    e.message
+                ),
+            }
+        }
     }
 
     /// Turns it off: nothing listens when this returns, and a code that
@@ -562,15 +592,12 @@ impl Service {
 
     /// A signed call to a webhook: recorded once in the inbox of events,
     /// and gathered for the routines that wait for it (`on webhook <name>`).
-    /// The same call again, by the id its sender gave it or else by what it
-    /// carries, is the same event. What it carries is data from outside.
+    /// The same signed body again is the same event, whatever its headers
+    /// say: only the body is signed, so only the body can tell one call
+    /// from another. What it carries is data from outside.
     fn remote_hook(&self, call: &HookCall) -> Response {
-        let delivery = match &call.delivery {
-            Some(delivery) => delivery.clone(),
-            None => sha256_hex(call.payload.to_string().as_bytes()),
-        };
         // An id of one webhook is never another's.
-        let ext_id = format!("{}:{delivery}", call.webhook.id);
+        let ext_id = format!("wh:{}:{}", call.webhook.id, call.digest);
         let mut payload = match &call.payload {
             Value::Object(fields) => fields.clone(),
             _ => Map::new(),

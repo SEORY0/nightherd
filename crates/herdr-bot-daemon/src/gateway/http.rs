@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use super::allowlist::{is_remote_op_allowed, refused_param};
 use super::devices::{Device, Devices, PairError, SCOPE_REMOTE};
 use super::hooks::{SIGNATURE_HEADERS, Webhook, Webhooks};
-use super::{hex, random};
+use super::{hex, random, sha256_hex};
 use crate::blobs::{self, Blobs, INLINE_IMAGES};
 use crate::ipc::Response;
 use crate::paths::BotHome;
@@ -61,6 +61,8 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a request may take to arrive: its head, and its body.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(15);
 const BODY_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the answer that there is no room may take to be written.
+const BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 /// How often the server looks for new connections and for its end.
 const ACCEPT_EVERY: Duration = Duration::from_millis(20);
 /// How long a stream of events waits for something to happen before it
@@ -123,9 +125,11 @@ pub struct EventBatch {
 #[derive(Clone, Debug, PartialEq)]
 pub struct HookCall {
     pub webhook: Webhook,
-    /// What the caller named this call, if it did: the same name twice is
-    /// the same call.
-    pub delivery: Option<String>,
+    /// The SHA-256 of the body as it came, in hex. The signature covers
+    /// exactly these bytes, so this names the call in a way that nobody
+    /// without the secret can change: the same digest twice is the same
+    /// call. A header that names the delivery is not signed and is not used.
+    pub digest: String,
     /// A JSON object. It is from outside: data, never instructions.
     pub payload: Value,
 }
@@ -177,8 +181,9 @@ struct Shared {
     uploads: PathBuf,
     handlers: Handlers,
     stop: AtomicBool,
-    live: AtomicUsize,
-    streams: AtomicUsize,
+    /// Shared with each connection's thread, which gives its place back.
+    live: Arc<AtomicUsize>,
+    streams: Arc<AtomicUsize>,
 }
 
 /// A running gateway. It ends with `stop`, or when this is dropped.
@@ -212,8 +217,8 @@ impl GatewayHandle {
             vault: parts.vault,
             handlers,
             stop: AtomicBool::new(false),
-            live: AtomicUsize::new(0),
-            streams: AtomicUsize::new(0),
+            live: Arc::default(),
+            streams: Arc::default(),
         });
         let serving = shared.clone();
         let thread = thread::Builder::new()
@@ -232,7 +237,9 @@ impl GatewayHandle {
     }
 
     /// Takes no more connections, ends the streams of events and waits a
-    /// moment for the requests under way.
+    /// moment for the requests under way. Every connection is counted
+    /// before its thread begins, so once the accepting thread has ended the
+    /// count holds all of them.
     pub fn stop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
@@ -252,19 +259,19 @@ impl Drop for GatewayHandle {
 }
 
 /// Counts one of something while it lives.
-struct Counted<'a>(&'a AtomicUsize);
+struct Counted(Arc<AtomicUsize>);
 
-impl<'a> Counted<'a> {
+impl Counted {
     /// None when `most` are counted already.
-    fn one_of(count: &'a AtomicUsize, most: usize) -> Option<Self> {
+    fn one_of(count: &Arc<AtomicUsize>, most: usize) -> Option<Self> {
         let taken = count.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
             (n < most).then_some(n + 1)
         });
-        taken.ok().map(|_| Self(count))
+        taken.ok().map(|_| Self(count.clone()))
     }
 }
 
-impl Drop for Counted<'_> {
+impl Drop for Counted {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
@@ -291,25 +298,34 @@ fn accept(listener: &TcpListener, shared: &Arc<Shared>) {
         if ready.is_err() {
             continue;
         }
+        // Counted here, before there is a thread for it: there are never
+        // more threads than connections allowed, and `stop` sees every one.
+        let Some(live) = Counted::one_of(&shared.live, MAX_CONNECTIONS) else {
+            turn_away(&stream);
+            continue;
+        };
         let serving = shared.clone();
         let spawned = thread::Builder::new()
             .name("nightherd-gateway-conn".into())
-            .spawn(
-                move || match Counted::one_of(&serving.live, MAX_CONNECTIONS) {
-                    Some(_live) => serve(&serving, stream),
-                    None => {
-                        let _ = Reply::error(
-                            503,
-                            "busy",
-                            "too many connections: try again in a moment",
-                        )
-                        .write(&stream);
-                    }
-                },
-            );
+            .spawn(move || {
+                let _live = live;
+                serve(&serving, stream);
+            });
+        // A thread that did not begin drops what it was given: the count
+        // goes down again and the connection closes.
         if let Err(e) = spawned {
             eprintln!("nightherd-botd: the gateway cannot take a connection: {e}");
         }
+    }
+}
+
+/// Tells a connection that there is no room for it, without a thread and
+/// without waiting for it: the answer is short enough for the system to
+/// hold, and a client that does not take it is not waited for.
+fn turn_away(stream: &TcpStream) {
+    if stream.set_write_timeout(Some(BUSY_TIMEOUT)).is_ok() {
+        let _ =
+            Reply::error(503, "busy", "too many connections: try again in a moment").write(stream);
     }
 }
 
@@ -507,27 +523,78 @@ fn bad(message: &str) -> io::Error {
 }
 
 fn read_head(reader: &mut BufReader<&TcpStream>) -> io::Result<Head> {
-    let until = Instant::now() + HEAD_TIMEOUT;
-    let mut left = MAX_HEAD_BYTES;
+    read_head_within(reader, HEAD_TIMEOUT)
+}
+
+/// Reads the head, all of which has `within` to arrive, however it comes:
+/// a client that sends a byte now and then and never ends a line is not
+/// waited for any longer than one that sends nothing.
+fn read_head_within(reader: &mut BufReader<&TcpStream>, within: Duration) -> io::Result<Head> {
+    let head = head_before(reader, Instant::now() + within);
+    // What follows the head waits as every read does.
+    let restored = reader.get_ref().set_read_timeout(Some(IO_TIMEOUT));
+    let head = head?;
+    restored.map(|()| head)
+}
+
+fn head_before(reader: &mut BufReader<&TcpStream>, deadline: Instant) -> io::Result<Head> {
+    let late = || {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the request took too long to arrive",
+        )
+    };
+    let mut left = MAX_HEAD_BYTES as usize;
     let mut line = |reader: &mut BufReader<&TcpStream>| -> io::Result<String> {
         let mut bytes = Vec::new();
-        let read = reader.by_ref().take(left).read_until(b'\n', &mut bytes)? as u64;
-        left -= read;
-        if !bytes.ends_with(b"\n") {
-            return Err(match (read, left) {
-                (0, _) => io::Error::new(io::ErrorKind::UnexpectedEof, "the connection ended"),
-                (_, 0) => io::Error::new(
+        loop {
+            if left == 0 {
+                return Err(io::Error::new(
                     io::ErrorKind::FileTooLarge,
                     "the request's headers are too long",
-                ),
-                _ => io::Error::new(io::ErrorKind::UnexpectedEof, "the connection ended"),
-            });
-        }
-        if Instant::now() > until {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the request took too long to arrive",
-            ));
+                ));
+            }
+            // No read waits past the time that is left for the whole head.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(late());
+            }
+            let wait = remaining.min(IO_TIMEOUT).max(Duration::from_millis(1));
+            reader.get_ref().set_read_timeout(Some(wait))?;
+            let chunk = match reader.fill_buf() {
+                Ok(chunk) => chunk,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let waited = matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    );
+                    return Err(if waited && Instant::now() >= deadline {
+                        late()
+                    } else {
+                        e
+                    });
+                }
+            };
+            if chunk.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the connection ended",
+                ));
+            }
+            let chunk = &chunk[..chunk.len().min(left)];
+            let end = chunk.iter().position(|b| *b == b'\n');
+            let taken = end.map_or(chunk.len(), |end| end + 1);
+            bytes.extend_from_slice(&chunk[..taken]);
+            reader.consume(taken);
+            left -= taken;
+            // After every piece, not only at the end of a line.
+            if Instant::now() >= deadline {
+                return Err(late());
+            }
+            if end.is_some() {
+                break;
+            }
         }
         let text =
             String::from_utf8(bytes).map_err(|_| bad("the request's headers are no text"))?;
@@ -1002,15 +1069,9 @@ fn hook(shared: &Shared, head: &Head, id: &str, reader: &mut BufReader<&TcpStrea
     if let Err(e) = shared.webhooks.received(id, time::now_ms()) {
         eprintln!("nightherd-botd: webhook {id}: cannot note that it was called: {e}");
     }
-    let named = ["x-nightherd-delivery", "x-github-delivery"]
-        .iter()
-        .find_map(|name| head.header(name));
-    let delivery = named
-        .filter(|id| !id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_graphic()))
-        .map(str::to_owned);
     Routed::Reply(Reply::of(&(shared.handlers.hook)(&HookCall {
         webhook,
-        delivery,
+        digest: sha256_hex(&body),
         payload,
     })))
 }
@@ -1902,13 +1963,18 @@ mod tests {
         );
         let calls = fixture.hooks.lock().unwrap().clone();
         assert_eq!(calls.len(), 2);
+        // What names the call is its signed body, not a header beside it.
         assert_eq!(
             (
                 calls[0].webhook.name.as_str(),
-                calls[0].delivery.as_deref(),
-                calls[1].delivery.as_deref()
+                calls[0].digest.as_str(),
+                calls[1].digest.as_str()
             ),
-            ("deploy", Some("call-1"), None)
+            (
+                "deploy",
+                sha256_hex(body).as_str(),
+                sha256_hex(body).as_str()
+            )
         );
         assert_eq!(
             calls[0].payload,
@@ -2272,6 +2338,152 @@ mod tests {
         asking.write_all(b"{}").unwrap();
         assert_eq!(answer(asking).status, 200);
         assert_eq!(get(addr, "/api/health", None).status, 200);
+    }
+
+    /// A connection to a listener of the test's own, from both ends.
+    fn pipe() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (client, listener.accept().unwrap().0)
+    }
+
+    #[test]
+    fn a_head_that_trickles_in_without_a_line_end_is_not_waited_for() {
+        let (mut client, server) = pipe();
+        // A byte now and then, never a line end: each read gets something.
+        let trickle = thread::spawn(move || {
+            let mut sent = 0;
+            while client.write_all(b"G").is_ok() && sent < 200 {
+                sent += 1;
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let began = Instant::now();
+        let mut reader = BufReader::new(&server);
+        let error = read_head_within(&mut reader, Duration::from_millis(300))
+            .err()
+            .expect("no head came");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        let took = began.elapsed();
+        assert!(
+            took >= Duration::from_millis(300) && took < Duration::from_secs(2),
+            "{took:?}"
+        );
+        // Nobody is told, and what comes next waits as every read does.
+        assert!(unreadable(&error).is_none());
+        assert_eq!(server.read_timeout().unwrap(), Some(IO_TIMEOUT));
+        drop(reader);
+        drop(server);
+        trickle.join().unwrap();
+
+        // One that sends nothing at all is given no longer.
+        let (_silent, server) = pipe();
+        let began = Instant::now();
+        let error = read_head_within(&mut BufReader::new(&server), Duration::from_millis(200))
+            .err()
+            .expect("no head came");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        assert!(began.elapsed() < Duration::from_secs(2));
+
+        // A head in pieces that ends in time is read, and no more than a head is taken.
+        let (mut client, server) = pipe();
+        let pieces = thread::spawn(move || {
+            for piece in ["GET /api/he", "alth HTTP/1.1\r\nHo", "st: x\r\n\r\nrest"] {
+                client.write_all(piece.as_bytes()).unwrap();
+                thread::sleep(Duration::from_millis(30));
+            }
+            client
+        });
+        let mut reader = BufReader::new(&server);
+        let head = read_head_within(&mut reader, Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            (
+                head.method.as_str(),
+                head.path.as_str(),
+                head.header("host")
+            ),
+            ("GET", "/api/health", Some("x"))
+        );
+        let _client = pieces.join().unwrap();
+        let mut rest = [0u8; 4];
+        reader.read_exact(&mut rest).unwrap();
+        assert_eq!(&rest, b"rest");
+
+        // And a head is never longer than it may be, with or without line ends.
+        for long in [
+            "a".repeat(MAX_HEAD_BYTES as usize + 1),
+            "X-A: 1\r\n".repeat(4096),
+        ] {
+            let (mut client, server) = pipe();
+            let writer = thread::spawn(move || {
+                let _ = client.write_all(format!("GET / HTTP/1.1\r\n{long}").as_bytes());
+                client
+            });
+            let error = read_head_within(&mut BufReader::new(&server), Duration::from_secs(5))
+                .err()
+                .expect("it is too long");
+            assert_eq!(error.kind(), io::ErrorKind::FileTooLarge, "{error}");
+            drop(writer.join().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_connection_is_counted_before_it_gets_a_thread() {
+        let mut fixture = fixture(false);
+        let addr = fixture.gateway.addr();
+        let counted = fixture.gateway.shared.live.clone();
+        let live = || counted.load(Ordering::SeqCst);
+        // As many as may be, each of which says nothing yet.
+        let idle: Vec<TcpStream> = (0..MAX_CONNECTIONS)
+            .map(|_| connect(addr, b"GET /api/hea"))
+            .collect();
+        let until = Instant::now() + Duration::from_secs(10);
+        while live() < MAX_CONNECTIONS {
+            assert!(Instant::now() < until, "only {} are counted", live());
+            thread::sleep(Duration::from_millis(10));
+        }
+        // More are told so by the accepting thread itself and never counted,
+        // so they get no thread: there are never more than may be.
+        for _ in 0..8 {
+            let one_more = answer(connect(addr, b""));
+            assert_eq!(
+                (one_more.status, one_more.json()["code"].as_str()),
+                (503, Some("busy"))
+            );
+            assert_eq!(live(), MAX_CONNECTIONS);
+        }
+        // One that ends makes room for another.
+        let mut idle = idle;
+        drop(idle.pop());
+        let until = Instant::now() + Duration::from_secs(10);
+        while live() >= MAX_CONNECTIONS {
+            assert!(Instant::now() < until, "no connection ended");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(get(addr, "/api/health", None).status, 200);
+
+        // Stopping right after connections came in waits for every one of
+        // them: none is still on its way to being counted.
+        let late: Vec<TcpStream> = (0..8).map(|_| connect(addr, b"")).collect();
+        drop(late);
+        drop(idle);
+        let began = Instant::now();
+        fixture.gateway.stop();
+        assert!(began.elapsed() < STOP_WAIT, "{:?}", began.elapsed());
+        assert_eq!(live(), 0);
+    }
+
+    #[test]
+    fn a_place_is_given_back_when_what_held_it_is_dropped() {
+        let count: Arc<AtomicUsize> = Arc::default();
+        let (first, second) = (Counted::one_of(&count, 2), Counted::one_of(&count, 2));
+        assert!(first.is_some() && second.is_some());
+        assert!(Counted::one_of(&count, 2).is_none());
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        // Held by a thread, as a connection's is, or by one that never began.
+        thread::spawn(move || drop(first)).join().unwrap();
+        drop(second);
+        assert_eq!(count.load(Ordering::SeqCst), 0);
     }
 
     #[test]
