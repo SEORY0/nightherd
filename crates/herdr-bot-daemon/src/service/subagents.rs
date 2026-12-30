@@ -705,7 +705,8 @@ fn task_json(task: &Task) -> Reply {
     for key in ["known_harness", "tell", "cleaned", "attempts", "sent", "command"] {
         json.as_object_mut().map(|json| json.remove(key));
     }
-    json.get_mut("cloud").and_then(Value::as_object_mut).map(|cloud| cloud.remove("seen"));
+    // Nor the key of its report: that is for the session and the daemon alone.
+    json.get_mut("cloud").and_then(Value::as_object_mut).map(|cloud| (cloud.remove("seen"), cloud.remove("key")));
     Ok(json)
 }
 

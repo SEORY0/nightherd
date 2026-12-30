@@ -105,6 +105,19 @@ impl Audit {
         Ok(all)
     }
 
+    /// Every line that is kept, the oldest first: for counting (see `metrics`).
+    pub fn all(&self) -> io::Result<Vec<Record>> {
+        let _writing = self.writing.lock().unwrap();
+        let mut all = Vec::new();
+        for file in [self.older(), self.file()] {
+            read_lines(&file, |line| {
+                all.push(serde_json::from_slice(line)?);
+                Ok(())
+            })?;
+        }
+        Ok(all)
+    }
+
     /// Takes in the refusals that were kept in a file of their own before
     /// there was this record, and removes that file.
     pub fn fold_refused(&self) -> io::Result<()> {

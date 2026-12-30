@@ -6,6 +6,7 @@ import { WORDS } from "./about.js";
 import { browserSaid } from "./browser.js";
 import { SESSIONS, agentOf, away, logo, worker } from "./coding.js";
 import { fit } from "./composer.js";
+import { tr } from "./i18n.js";
 import { avatar, card, edge, lit, pill, round } from "./look.js";
 import { TASK_WORDS, isOpen, taskColor } from "./subagents.js";
 import { clock, structured, workedOn } from "./transcript.js";
@@ -19,7 +20,7 @@ const MOST = 6;
 function mark(ui, t, word) {
   const { div, h_flex, svg } = ui;
   if (word === "working" || word === "starting") return svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900);
-  if (word === "blocked") return h_flex().h(18).px(6).flex_none().items_center().rounded(5).bg(`${t.blocked}26`).text_color(t.blocked).text_size(10.5).font_semibold().child("Needs you");
+  if (word === "blocked") return h_flex().h(18).px(6).flex_none().items_center().rounded(5).bg(`${t.blocked}26`).text_color(t.blocked).text_size(10.5).font_semibold().child(tr("Needs you"));
   return div().size(7).rounded(4).flex_none().bg(t[word] ?? t.dim);
 }
 
@@ -54,7 +55,7 @@ export class Crew {
     if (rail) return v_flex().size_full().min_h(0).pt(EDGE).child(list.children(rows.map((row) => h_flex().flex_none().h(ROW).justify_center().items_center().child(this.dot(t, row)))));
     return v_flex().size_full().min_h(0).pt(EDGE).text_size(13)
       .when(host.bots.length > 0, (el) => el.child(h_flex().h(HEAD).flex_none().mx(8).pl(8).pr(4).gap(4).items_center()
-        .child(this.ui.div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.dim).child("Bots"))
+        .child(this.ui.div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.dim).child(tr("Bots")))
         // Those that do nothing now have a terminal all the same.
         .children(resting.slice(0, 5).map((bot) => this.rest(t, bot)))))
       .child(list.children(rows.map((row) => this.row(t, row))));
@@ -63,7 +64,7 @@ export class Crew {
   rest(t, bot) {
     const { h_flex } = this.ui, { host } = this, word = host.status(bot.id);
     return h_flex().id(`bots-crew-${bot.id}`).size(24).flex_none().items_center().justify_center().rounded(12).cursor_pointer().role("button")
-      .accessibility_label(`${bot.name}, ${WORDS[word]}`).tooltip(`${bot.name} · ${WORDS[word]}`).hover((s) => s.bg(t.hover)).on_click(() => host.watch(bot.id))
+      .accessibility_label(`${bot.name}, ${tr(WORDS[word])}`).tooltip(`${bot.name} · ${tr(WORDS[word])}`).hover((s) => s.bg(t.hover)).on_click(() => host.watch(bot.id))
       .child(avatar(this.ui, t, bot, word === "done" ? "idle" : word, 18));
   }
 
@@ -82,7 +83,7 @@ export class Crew {
   row(t, row) {
     const { div, h_flex } = this.ui, { host } = this, { bot, task, word, title } = row, on = this.on(row);
     return h_flex().id(`bots-crew-${row.key}`).h(ROW - 2).mb(2).px(8).gap(9).flex_none().items_center().rounded(8).cursor_pointer()
-      .tooltip(task ? `${worker(host, task)} for ${bot.name}` : `${bot.name} itself`)
+      .tooltip(task ? tr("{worker} for {name}", { worker: worker(host, task), name: bot.name }) : tr("{name} itself", { name: bot.name }))
       .when(on, (el) => el.bg(t.selected)).when(!on, (el) => el.hover((s) => s.bg(t.hover))).on_click(() => host.watch(bot.id, task?.id))
       .child(avatar(this.ui, t, bot, "idle", 18))
       .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(title))
@@ -108,21 +109,21 @@ export function browserSection(host, ui, t, bot, { narrow = false } = {}) {
   const path = said.key !== "closed" && blob ? host.pictures.get(blob) : null, size = fit(host.sizes.get(blob) ?? { width: 1280, height: 820 }, narrow ? 236 : 132, narrow ? 150 : 84);
   const chat = (_e, cx) => host.go({ kind: "bot", id: bot.id }, cx);
   const buttons = said.key === "closed" ? [] : [
-    host.button(t, "bots-browser-refresh", busy ? "Working…" : "Refresh", (_e, cx) => host.browserRefresh(bot.id, cx), { off: busy }),
-    ...(said.waits ? [host.button(t, "bots-browser-done", "I'm done", (_e, cx) => host.browserDone(bot.id, cx), { primary: true, off: busy })] : []),
-    host.button(t, "bots-browser-close", "Close browser", (_e, cx) => host.browserClose(bot.id, cx), { off: busy }),
+    host.button(t, "bots-browser-refresh", busy ? tr("Working…") : tr("Refresh"), (_e, cx) => host.browserRefresh(bot.id, cx), { off: busy }),
+    ...(said.waits ? [host.button(t, "bots-browser-done", tr("I'm done"), (_e, cx) => host.browserDone(bot.id, cx), { primary: true, off: busy })] : []),
+    host.button(t, "bots-browser-close", tr("Close browser"), (_e, cx) => host.browserClose(bot.id, cx), { off: busy }),
   ];
-  const picture = path ? [div().id("bots-browser-shot").flex_none().w(size.width).h(size.height).rounded(8).overflow_hidden().bg(lit(t)).border_1().border_color(edge(t)).cursor_pointer().tooltip("Open the chat").on_click(chat).child(image(path).w(size.width).h(size.height))]
+  const picture = path ? [div().id("bots-browser-shot").flex_none().w(size.width).h(size.height).rounded(8).overflow_hidden().bg(lit(t)).border_1().border_color(edge(t)).cursor_pointer().tooltip(tr("Open the chat")).on_click(chat).child(image(path).w(size.width).h(size.height))]
     : narrow ? [] : [h_flex().size(36).flex_none().items_center().justify_center().rounded(18).bg(lit(t)).child(svg(I("monitor")).size(16).text_color(t.muted))];
   const words = v_flex().flex_1().min_w(0).gap(2)
-    .child(h_flex().gap(8).items_center().child(div().flex_none().text_size(13).font_semibold().text_color(t.foreground).child("Browser")).child(browserBadge(ui, t, said)))
+    .child(h_flex().gap(8).items_center().child(div().flex_none().text_size(13).font_semibold().text_color(t.foreground).child(tr("Browser"))).child(browserBadge(ui, t, said)))
     .when(Boolean(said.title), (el) => el.child(div().id("bots-browser-page").truncate().text_size(12.5).text_color(t.foreground).tooltip(known.browser.url).child(said.title)))
     .when(Boolean(said.domain), (el) => el.child(div().truncate().text_size(12).text_color(t.muted).child(said.domain)))
-    .when(said.waits, (el) => el.child(div().text_size(12).line_height("17px").text_color(t.blocked).child(said.reason ? `It needs you there: ${said.reason}` : "It needs you there. The page is in its chat.")))
+    .when(said.waits, (el) => el.child(div().text_size(12).line_height("17px").text_color(t.blocked).child(said.reason ? tr("It needs you there: {reason}", { reason: said.reason }) : tr("It needs you there. The page is in its chat."))))
     .when(Boolean(said.files), (el) => el.child(div().id("bots-browser-files").truncate().text_size(12).text_color(t.dim).tooltip(known.downloads.map((file) => file.name).join("\n")).child(said.files)));
   // Beside a chat the page in the chat is next to it: no button leads there.
   const foot = h_flex().gap(6).items_center().flex_wrap().when(!narrow, (el) => el.justify_end())
-    .children(said.waits && !narrow ? [host.button(t, "bots-browser-chat", "Open the page in its chat", chat)] : []).children(buttons);
+    .children(said.waits && !narrow ? [host.button(t, "bots-browser-chat", tr("Open the page in its chat"), chat)] : []).children(buttons);
   if (narrow) {
     return v_flex().id("bots-browser").flex_none().w_full().rounded(13).bg(card(t)).border_1().border_color(said.waits ? t.input : edge(t)).px(13).py(12).gap(9)
       .child(words).children(picture).when(buttons.length > 0, (el) => el.child(foot));
@@ -177,7 +178,7 @@ export class WorkHead {
     };
     // A job that is over stays in the row while it is looked at.
     const listed = task && !jobs.some((one) => one.id === task.id) ? [task, ...jobs] : jobs;
-    const says = task ? [agent.name && task.harness ? worker(host, task) : "", TASK_WORDS[task.state] ?? "over"].filter(Boolean).join(" · ") : WORDS[word];
+    const says = task ? [agent.name && task.harness ? worker(host, task) : "", tr(TASK_WORDS[task.state] ?? "over")].filter(Boolean).join(" · ") : tr(WORDS[word]);
     const waits = task ? task.state === "blocked" : word === "blocked";
     const stopping = host.doing.has(`stop:${task?.id ?? bot.id}`), stops = task ? isOpen(task) && !task.gone : word === "working";
     const surfs = host.store.browser(bot.id).browser;
@@ -186,10 +187,10 @@ export class WorkHead {
       .child(h_flex().flex_initial().min_w(0).gap(2).items_center().role("tab_list").child(tab(null)).children(listed.map(tab)))
       .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(waits ? t.blocked : t.dim).child(host.notice?.text ?? says))
       // Its browser, while there is one: a word that leads to the chat, where a page that waits for the person is.
-      .when(surfs.running, (el) => el.child(pill(this.ui, t, "bots-work-browser", { icon: I("monitor"), label: surfs.handover ? "Browser needs you" : "Browser", tip: surfs.handover ? `${surfs.handover.reason || "It waits for you"} · the page is in its chat` : [surfs.title, surfs.domain].filter(Boolean).join(" · ") || "Its browser is open", on: Boolean(surfs.handover), onClick: (_e, cx) => host.go({ kind: "bot", id: bot.id }, cx) })))
-      .when(stops, (el) => el.child(pill(this.ui, t, "bots-work-stop", { icon: "mods/bots/stop.svg", label: stopping ? "Stopping…" : away(task) ? "Stop waiting" : "Stop", tip: away(task) ? "The session in the cloud goes on" : task ? "End this job" : "End its turn", onClick: (_e, cx) => host.stop(bot, task, cx) })))
-      .when(Boolean(terminal), (el) => el.child(round(this.ui, t, "bots-work-keep", I("pin"), "Keep it as a tab of this space", () => { app.run("terminal.keep", { terminal: terminal.address }); app.setShared("bots.watch", null); }, { size: 28, bare: true })))
-      .child(pill(this.ui, t, "bots-work-chat", { icon: "mods/bots/chat.svg", label: "Chat", tip: `Back to ${bot.name}`, onClick: (_e, cx) => host.go({ kind: "bot", id: bot.id }, cx) }));
+      .when(surfs.running, (el) => el.child(pill(this.ui, t, "bots-work-browser", { icon: I("monitor"), label: surfs.handover ? tr("Browser needs you") : tr("Browser"), tip: surfs.handover ? tr("{reason} · the page is in its chat", { reason: surfs.handover.reason || tr("It waits for you") }) : [surfs.title, surfs.domain].filter(Boolean).join(" · ") || tr("Its browser is open"), on: Boolean(surfs.handover), onClick: (_e, cx) => host.go({ kind: "bot", id: bot.id }, cx) })))
+      .when(stops, (el) => el.child(pill(this.ui, t, "bots-work-stop", { icon: "mods/bots/stop.svg", label: stopping ? tr("Stopping…") : away(task) ? tr("Stop waiting") : tr("Stop"), tip: away(task) ? tr("The session in the cloud goes on") : task ? tr("End this job") : tr("End its turn"), onClick: (_e, cx) => host.stop(bot, task, cx) })))
+      .when(Boolean(terminal), (el) => el.child(round(this.ui, t, "bots-work-keep", I("pin"), tr("Keep it as a tab of this space"), () => { app.run("terminal.keep", { terminal: terminal.address }); app.setShared("bots.watch", null); }, { size: 28, bare: true })))
+      .child(pill(this.ui, t, "bots-work-chat", { icon: "mods/bots/chat.svg", label: tr("Chat"), tip: tr("Back to {name}", { name: bot.name }), onClick: (_e, cx) => host.go({ kind: "bot", id: bot.id }, cx) }));
   }
 }
 
@@ -224,43 +225,43 @@ export class WorkOver {
       this.asked = task.id;
       cx.timer.after(0, (cx) => cx.spawn(async (cx) => { await this.load(); cx.notify(); }));
     }
-    const chat = host.button(t, "bots-over-chat", "Open the chat", (_e, cx) => host.go({ kind: "bot", id: bot.id }, cx), { primary: true });
-    const own = host.button(t, "bots-over-own", `Look at ${bot.name}`, () => host.watch(bot.id));
+    const chat = host.button(t, "bots-over-chat", tr("Open the chat"), (_e, cx) => host.go({ kind: "bot", id: bot.id }, cx), { primary: true });
+    const own = host.button(t, "bots-over-own", tr("Look at {name}", { name: bot.name }), () => host.watch(bot.id));
     const frame = v_flex().id("bots-over").size_full().min_h(0).overflow_y_scroll().items_center().px(24).py(32).gap(16);
     // The bot's browser, while it is open or has downloaded something: nothing otherwise.
     const browser = [browserSection(host, this.ui, t, bot)].filter(Boolean);
     if (!task && structured(bot)) {
       return frame.justify_center()
         .child(avatar(this.ui, t, bot, host.mood(bot.id), 72, t.background))
-        .child(div().text_size(16).font_semibold().text_color(t.foreground).child(`${bot.name} runs without a terminal`))
-        .child(div().max_w(380).text_center().text_size(12.5).line_height("19px").text_color(t.muted).child("Its answers, and what it asks before it uses a tool, come to its chat."))
+        .child(div().text_size(16).font_semibold().text_color(t.foreground).child(tr("{name} runs without a terminal", { name: bot.name })))
+        .child(div().max_w(380).text_center().text_size(12.5).line_height("19px").text_color(t.muted).child(tr("Its answers, and what it asks before it uses a tool, come to its chat.")))
         .child(h_flex().gap(8).child(chat)).children(browser);
     }
     if (!task) {
       const starting = host.doing.has(`start:${bot.id}`), word = host.status(bot.id);
       return frame.justify_center()
         .child(avatar(this.ui, t, bot, word, 72, t.background))
-        .child(div().text_size(16).font_semibold().text_color(t.foreground).child(`${bot.name} is not running`))
-        .child(div().max_w(380).text_center().text_size(12.5).line_height("19px").text_color(t.muted).child(word === "offline" ? "The daemon that starts it does not run." : "It starts by itself with the next message, and its terminal shows here."))
-        .child(h_flex().gap(8).child(host.button(t, "bots-over-start", starting ? "Starting…" : "Start", (_e, cx) => word === "offline" ? host.startDaemon(cx) : host.startBot(bot.id, cx), { off: starting })).child(chat)).children(browser);
+        .child(div().text_size(16).font_semibold().text_color(t.foreground).child(tr("{name} is not running", { name: bot.name })))
+        .child(div().max_w(380).text_center().text_size(12.5).line_height("19px").text_color(t.muted).child(word === "offline" ? tr("The daemon that starts it does not run.") : tr("It starts by itself with the next message, and its terminal shows here.")))
+        .child(h_flex().gap(8).child(host.button(t, "bots-over-start", starting ? tr("Starting…") : tr("Start"), (_e, cx) => word === "offline" ? host.startDaemon(cx) : host.startBot(bot.id, cx), { off: starting })).child(chat)).children(browser);
     }
     const state = ended?.state ?? task.state, open = !state || isOpen({ state }), bad = state === "failed", agent = agentOf(host, (ended ?? task).harness), gone = away(ended ?? task), branch = workedOn(ended?.cloud);
-    const words = { done: "is done", failed: "could not finish", stopped: "was stopped" }[state];
+    const who = worker(host, ended ?? task), words = { done: tr("{worker} is done", { worker: who }), failed: tr("{worker} could not finish", { worker: who }), stopped: tr("{worker} was stopped", { worker: who }) }[state] ?? `${who} ${state}`;
     return frame
       .child(v_flex().flex_none().w_full().max_w(760).rounded(18).bg(card(t)).border_1().border_color(edge(t))
         .child(h_flex().px(18).py(15).gap(13).items_center()
           .child(avatar(this.ui, t, bot, "idle", 36, card(t)))
           .child(v_flex().flex_1().min_w(0).gap(1)
-            .child(div().truncate().text_size(15).font_semibold().text_color(t.foreground).child(ended?.title ?? task.title ?? "A job"))
+            .child(div().truncate().text_size(15).font_semibold().text_color(t.foreground).child(ended?.title ?? task.title ?? tr("A job")))
             .child(h_flex().gap(6).items_center().text_size(12).text_color(t.muted)
               .children(agent.icon ? [logo(this.ui, agent, 13).text_color(t.muted)] : [])
-              .child(div().min_w(0).truncate().child(open ? !state || state === "starting" ? "It starts, and its terminal shows here." : gone ? "It goes on in the cloud. What comes of it shows here." : "Its terminal has closed. What came of it shows here." : `${worker(host, ended ?? task)} ${words ?? state} · ${clock(ended?.updated_at)}`))))
+              .child(div().min_w(0).truncate().child(open ? !state || state === "starting" ? tr("It starts, and its terminal shows here.") : gone ? tr("It goes on in the cloud. What comes of it shows here.") : tr("Its terminal has closed. What came of it shows here.") : `${words} · ${clock(ended?.updated_at)}`))))
           .child(open ? mark(this.ui, t, "working") : svg(I(state === "done" ? "check" : "x")).size(16).flex_none().text_color(bad ? t.blocked : state === "done" ? t.done : t.dim)))
         .when(Boolean(ended?.error), (el) => el.child(div().px(18).pb(12).text_size(12.5).text_color(bad ? t.blocked : t.muted).child(ended?.error)))
         .when(Boolean(ended?.report), (el) => el.child(v_flex().px(18).py(14).gap(8).border_t(1).border_color(edge(t)).children(host.body(t, `over-${task.id}`, ended?.report))))
         .when(Boolean(branch), (el) => el.child(div().px(18).py(12).border_t(1).border_color(edge(t)).text_size(12.5).text_color(t.muted).child(branch))))
-      .when(Boolean(this.error), (el) => el.child(div().text_size(12.5).text_color(t.blocked).child(`Couldn't load it: ${this.error}`)))
+      .when(Boolean(this.error), (el) => el.child(div().text_size(12.5).text_color(t.blocked).child(tr("Couldn't load it: {error}", { error: this.error }))))
       .child(h_flex().flex_none().gap(8).child(own)
-        .when(open && gone, (el) => el.child(host.button(t, "bots-over-away", "Open claude.ai/code", (_e, cx) => cx.open_url(SESSIONS)))).child(chat)).children(browser);
+        .when(open && gone, (el) => el.child(host.button(t, "bots-over-away", tr("Open claude.ai/code"), (_e, cx) => cx.open_url(SESSIONS)))).child(chat)).children(browser);
   }
 }

@@ -3,6 +3,7 @@
 // view, `ui` is what gpui gives.
 
 import { AUTONOMY } from "./about.js";
+import { tr } from "./i18n.js";
 import { brief, dropdown, flip, folderName, pill, tilde, toggle } from "./look.js";
 
 const FOLDER = "mods/workspace-chrome/folder.svg";
@@ -14,7 +15,7 @@ export const logo = (ui, agent, size = 14) => (agent.tint ? ui.svg(agent.icon) :
 export const agentOf = (host, key) => host.agents.find((one) => one.key === key) ?? { key, name: key };
 
 /** Whose work a job is, for a line about it. */
-export const worker = (host, task) => (task.cloud ? "Claude in the cloud" : task.coding ? agentOf(host, task.harness).name : "Subagent");
+export const worker = (host, task) => (task.cloud ? tr("Claude in the cloud") : task.coding ? agentOf(host, task.harness).name : tr("Subagent"));
 
 /**
  * Who asks, where a card in a bot's chat is a subagent's (`{ id, title }`): the job by its name, and whether it is coding work
@@ -22,12 +23,12 @@ export const worker = (host, task) => (task.cloud ? "Claude in the cloud" : task
  */
 export function askedBy(host, subagent) {
   const body = host.line?.ids.get(`job-${subagent.id}`)?.body, task = host.tasks?.find((one) => one.id === subagent.id);
-  const who = body?.cloud || task?.cloud ? "Claude in the cloud" : body?.coding || task?.coding ? "The coding agent" : "A subagent";
-  return { who, job: subagent.title || subagent.id, text: `${who} asks, at work on ${subagent.title ? `"${subagent.title}"` : "a job of this bot"}.` };
+  const who = body?.cloud || task?.cloud ? tr("Claude in the cloud") : body?.coding || task?.coding ? tr("The coding agent") : tr("A subagent");
+  return { who, job: subagent.title || subagent.id, text: subagent.title ? tr("{who} asks, at work on \"{title}\".", { who, title: subagent.title }) : tr("{who} asks, at work on a job of this bot.", { who }) };
 }
 
 /** The same where there is little room for it. */
-export const briefly = (host, task) => (task.cloud ? "In the cloud" : worker(host, task));
+export const briefly = (host, task) => (task.cloud ? tr("In the cloud") : worker(host, task));
 
 /** Where the person finds every session in the cloud. Nobody tells which of them has a job. */
 export const SESSIONS = "https://claude.ai/code";
@@ -65,37 +66,37 @@ export function codingLines(host, ui, t, where, line) {
   const chosen = coding.agent ? agentOf(host, coding.agent) : null, ids = { who: `bots-coding-who-${where}`, far: `bots-coding-far-${where}`, skills: `bots-coding-skills-${where}` };
   const mark = (agent) => (agent.icon ? logo(ui, agent) : null);
   const who = dropdown(ui, t, host.menus, ids.who, pill(ui, t, ids.who, {
-    mark: chosen ? mark(chosen) : null, icon: chosen ? null : "mods/workspace-chrome/terminal.svg", label: chosen?.name ?? "What the bot runs", more: true, tip: "Who does the coding work", onClick: (_e, cx) => flip(host.menus, ids.who, cx),
+    mark: chosen ? mark(chosen) : null, icon: chosen ? null : "mods/workspace-chrome/terminal.svg", label: chosen?.name ?? tr("What the bot runs"), more: true, tip: tr("Who does the coding work"), onClick: (_e, cx) => flip(host.menus, ids.who, cx),
   }), [
     ...(coding.agents ?? []).map((key) => agentOf(host, key)).map((agent) => ({
-      key: agent.key, label: agent.name, note: agent.installed === false ? `Install the command ${agent.key} first` : "", on: coding.agent === agent.key, mark: mark(agent), pick: (cx) => set(host, cx, "coding-agent", agent.key),
+      key: agent.key, label: agent.name, note: agent.installed === false ? tr("Install the command {command} first", { command: agent.key }) : "", on: coding.agent === agent.key, mark: mark(agent), pick: (cx) => set(host, cx, "coding-agent", agent.key),
     })),
-    { key: "own", label: "What the bot runs", note: "Each hands it to the program it is itself", on: !coding.agent, icon: "mods/workspace-chrome/terminal.svg", pick: (cx) => set(host, cx, "coding-agent") },
+    { key: "own", label: tr("What the bot runs"), note: tr("Each hands it to the program it is itself"), on: !coding.agent, icon: "mods/workspace-chrome/terminal.svg", pick: (cx) => set(host, cx, "coding-agent") },
   ], { width: 270 });
   const far = dropdown(ui, t, host.menus, ids.far, pill(ui, t, ids.far, {
-    icon: "mods/workspace-chrome/circle-check.svg", label: AUTONOMY[coding.autonomy]?.[0] ?? coding.autonomy, more: true, tip: "How far it goes in your projects before it asks you", onClick: (_e, cx) => flip(host.menus, ids.far, cx),
-  }), Object.entries(AUTONOMY).map(([key, [label, note]]) => ({ key, label, note: key === "ask" ? "Except where the bot itself need not" : `${note}. Only in your projects`, on: coding.autonomy === key, pick: (cx) => set(host, cx, "coding-autonomy", key) })), { width: 290 });
+    icon: "mods/workspace-chrome/circle-check.svg", label: tr(AUTONOMY[coding.autonomy]?.[0] ?? coding.autonomy), more: true, tip: tr("How far it goes in your projects before it asks you"), onClick: (_e, cx) => flip(host.menus, ids.far, cx),
+  }), Object.entries(AUTONOMY).map(([key, [label, note]]) => ({ key, label: tr(label), note: key === "ask" ? tr("Except where the bot itself need not") : tr("{note}. Only in your projects", { note: tr(note) }), on: coding.autonomy === key, pick: (cx) => set(host, cx, "coding-autonomy", key) })), { width: 290 });
   const packs = host.library.filter((pack) => pack.coding), on = coding.packs ?? [];
   const skills = dropdown(ui, t, host.menus, ids.skills, pill(ui, t, ids.skills, {
-    icon: "mods/workspace-chrome/layers.svg", label: packs.filter((pack) => on.includes(pack.id)).map((pack) => pack.title).join(", ") || "None", more: true, tip: "What every coding job on this computer is told to work by", onClick: (_e, cx) => flip(host.menus, ids.skills, cx),
+    icon: "mods/workspace-chrome/layers.svg", label: packs.filter((pack) => on.includes(pack.id)).map((pack) => pack.title).join(", ") || tr("None"), more: true, tip: tr("What every coding job on this computer is told to work by"), onClick: (_e, cx) => flip(host.menus, ids.skills, cx),
   }), packs.map(({ id, title, about, cost }) => ({ key: id, label: title, note: [about, cost].filter(Boolean).join(" "), on: on.includes(id), pick: (cx) => set(host, cx, "coding-packs", ...(on.includes(id) ? on.filter((one) => one !== id) : [...on, id])) })), { width: 310 });
-  const add = pill(ui, t, `bots-coding-add-${where}`, { icon: "mods/workspace-chrome/folder-plus.svg", label: "Add a project", tip: "A folder where the coding agent works", onClick: (_e, cx) => cx.spawn(async (cx) => {
-    const path = await app.pickFolder({ prompt: "Add this project" });
+  const add = pill(ui, t, `bots-coding-add-${where}`, { icon: "mods/workspace-chrome/folder-plus.svg", label: tr("Add a project"), tip: tr("A folder where the coding agent works"), onClick: (_e, cx) => cx.spawn(async (cx) => {
+    const path = await app.pickFolder({ prompt: tr("Add this project") });
     if (path && !projects.includes(path)) set(host, cx, "projects", ...projects, path);
   }) });
   const project = (path, i) => h_flex().id(`bots-coding-project-${where}-${i}`).flex_none().max_w_full().h(26).pl(9).pr(5).gap(6).items_center().rounded(13).bg(t.hover).text_size(12).text_color(t.muted).tooltip(tilde(path, user))
     .child(svg(FOLDER).size(13).flex_none()).child(div().min_w(0).truncate().child(brief(path, user, 24)))
-    .child(h_flex().id(`bots-coding-drop-${where}-${i}`).flex_none().size(16).rounded(8).items_center().justify_center().cursor_pointer().role("button").accessibility_label(`Remove ${folderName(path, user)}`)
+    .child(h_flex().id(`bots-coding-drop-${where}-${i}`).flex_none().size(16).rounded(8).items_center().justify_center().cursor_pointer().role("button").accessibility_label(tr("Remove {name}", { name: folderName(path, user) }))
       .hover((s) => s.bg(t.selected).text_color(t.foreground)).on_click((_e, cx) => set(host, cx, "projects", ...projects.filter((one) => one !== path))).child(svg("mods/workspace-chrome/x.svg").size(10)));
   return [
-    line("Done by", who),
-    line("Asks", far),
-    ...(packs.length ? [line("Skills", skills)] : []),
+    line(tr("Done by"), who),
+    line(tr("Asks"), far),
+    ...(packs.length ? [line(tr("Skills"), skills)] : []),
     // A daemon from before does not know it.
-    ...("cloud" in coding ? [line("Cloud", h_flex().flex_1().min_w(0).gap(9).items_center()
-      .child(div().id(`bots-coding-away-${where}`).flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).tooltip("Claude Code goes on there while this computer is off. Only for your projects, and it counts toward your Claude plan").child("Bots may use it"))
-      .child(toggle(ui, t, `bots-coding-cloud-${where}`, coding.cloud, "Bots may send work to the cloud", (_e, cx) => set(host, cx, "coding-cloud", coding.cloud ? "off" : "on"), { off: host.doing.has("coding") })))] : []),
-    line("Projects", v_flex().flex_1().min_w(0).gap(5).items_start().children(projects.map(project)).child(add)),
+    ...("cloud" in coding ? [line(tr("Cloud"), h_flex().flex_1().min_w(0).gap(9).items_center()
+      .child(div().id(`bots-coding-away-${where}`).flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).tooltip(tr("Claude Code goes on there while this computer is off. Only for your projects, and it counts toward your Claude plan")).child(tr("Bots may use it")))
+      .child(toggle(ui, t, `bots-coding-cloud-${where}`, coding.cloud, tr("Bots may send work to the cloud"), (_e, cx) => set(host, cx, "coding-cloud", coding.cloud ? "off" : "on"), { off: host.doing.has("coding") })))] : []),
+    line(tr("Projects"), v_flex().flex_1().min_w(0).gap(5).items_start().children(projects.map(project)).child(add)),
   ];
 }
 

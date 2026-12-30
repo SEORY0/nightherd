@@ -3,6 +3,7 @@
 // to be allowed, and how each turn ended. No UI and no calls here.
 
 import { handoverOf } from "./browser.js";
+import { tr } from "./i18n.js";
 import { fromAnswer, fromChannel, fromRoutine, fromTask } from "./transcript.js";
 
 /** The run and the number of a cursor: events of the same run are told apart by the number. */
@@ -159,7 +160,7 @@ export function carried(entry) {
 }
 
 /** A tool by its own name: one that comes over MCP is `mcp__<server>__<name>` to its harness. */
-export const toolName = (name) => String(name || "A tool").replace(/^mcp__.+?__(?=.)/, "");
+export const toolName = (name) => String(name || tr("A tool")).replace(/^mcp__.+?__(?=.)/, "");
 
 /** What a message to the bot is in the chat: the same as an item of its log. */
 function told(entry, bot, base) {
@@ -198,7 +199,7 @@ function itemOf(line, entry, bot) {
   if (kind === "tool" && quiet(body)) return null;
   if (kind === "tool") return { ...base, tool: { id, at, name: toolName(body.name), status: body.status ?? "running", input: body.input, output: body.output, ms: body.duration_ms, cut: { input: Boolean(body.input_clipped), output: Boolean(body.output_clipped) }, daemon: body.via === "daemon" } };
   // `raw` is the tool as its harness names it, which a rule is made of; `review` says why the daemon passed it on to the person.
-  if (kind === "approval") return { ...base, approval: { id, tool: body.tool ? toolName(body.tool) : "a tool", raw: body.tool ?? "", args: body.args, reason: body.reason ?? "", review: body.review ?? null, state: body.state ?? "pending", because: body.denied_because ?? "", cut: Boolean(body.args_clipped), subagent: asker(body.subagent) } };
+  if (kind === "approval") return { ...base, approval: { id, tool: body.tool ? toolName(body.tool) : tr("a tool"), raw: body.tool ?? "", args: body.args, reason: body.reason ?? "", review: body.review ?? null, state: body.state ?? "pending", because: body.denied_because ?? "", cut: Boolean(body.args_clipped), subagent: asker(body.subagent) } };
   // What the bot prepared for the person to send: the entry follows the draft.
   if (kind === "draft") return { ...base, draft: { ...body, id } };
   if (kind === "choice") {
@@ -289,26 +290,26 @@ export function inRoom(messages, entries) {
 
 /** Who reacted with an emoji, in words: the person first. */
 export function reactors(by, name) {
-  const who = (by ?? []).map((one) => (one === "user" ? "You" : name(String(one).replace(/^bot:/, ""))));
-  return who.sort((a, b) => Number(b === "You") - Number(a === "You")).join(", ");
+  const you = tr("You"), who = (by ?? []).map((one) => (one === "user" ? you : name(String(one).replace(/^bot:/, ""))));
+  return who.sort((a, b) => Number(b === you) - Number(a === you)).join(", ");
 }
 
 /** How long something took, in few letters. */
 export function took(ms) {
   if (!Number.isFinite(ms) || ms < 0) return "";
-  if (ms < 1000) return `${Math.round(ms)} ms`;
+  if (ms < 1000) return tr("{n} ms", { n: Math.round(ms) });
   const s = ms / 1000;
-  if (s < 10) return `${s.toFixed(1)} s`;
-  if (s < 60) return `${Math.round(s)} s`;
-  return `${Math.floor(s / 60)} min ${Math.round(s % 60)} s`;
+  if (s < 10) return tr("{n} s", { n: s.toFixed(1) });
+  if (s < 60) return tr("{n} s", { n: Math.round(s) });
+  return tr("{m} min {s} s", { m: Math.floor(s / 60), s: Math.round(s % 60) });
 }
 
 /** How a tool went, beside its name. */
 export function toolSays({ status, ms }) {
   const time = took(ms);
-  if (status === "running") return "Running…";
-  if (status === "failed") return time ? `Failed · ${time}` : "Failed";
-  return time || "Done";
+  if (status === "running") return tr("Running…");
+  if (status === "failed") return time ? `${tr("Failed")} · ${time}` : tr("Failed");
+  return time || tr("Done");
 }
 
 const GIST = ["command", "cmd", "file_path", "path", "pattern", "query", "url", "prompt", "description", "question", "text"];
@@ -335,7 +336,7 @@ export function head(text, most = 40) {
 export function toolsSay(tools) {
   const running = tools.filter((one) => one.status === "running").length, failed = tools.filter((one) => one.status === "failed").length;
   const time = took(tools.reduce((sum, one) => sum + (one.ms ?? 0), 0));
-  return [`${tools.length} tools`, running ? `${running} running` : time, failed ? `${failed} failed` : ""].filter(Boolean).join(" · ");
+  return [tr("{n} tools", { n: tools.length }), running ? tr("{n} running", { n: running }) : time, failed ? tr("{n} failed", { n: failed }) : ""].filter(Boolean).join(" · ");
 }
 
 const ENDED = {
@@ -348,12 +349,12 @@ const ENDED = {
 /** How a turn ended that did not end as it should, in the chat's words; `bad` where it was not the person's doing. */
 export function endSaid({ outcome, error, continued }) {
   const bad = ["failed", "disconnected"].includes(outcome);
-  const text = `${ENDED[outcome] ?? `Ended: ${outcome}`}${error ? `: ${error}` : ""}`;
-  return { text: continued ? `${text} · you asked it to go on` : text, bad };
+  const text = `${ENDED[outcome] ? tr(ENDED[outcome]) : tr("Ended: {outcome}", { outcome })}${error ? `: ${error}` : ""}`;
+  return { text: continued ? `${text} · ${tr("you asked it to go on")}` : text, bad };
 }
 
 /** How a message of the person's went into work that was under way. */
-export const steeredSaid = (how) => (how === "steered" ? "Went into the work under way" : how === "redirected" ? "Redirected the work: what it was at was stopped for this" : null);
+export const steeredSaid = (how) => (how === "steered" ? tr("Went into the work under way") : how === "redirected" ? tr("Redirected the work: what it was at was stopped for this") : null);
 
 const JOB_STATES = { starting: "Starting", running: "Working", blocked: "Needs you", done: "Done", failed: "Failed", stopped: "Stopped" };
 const DRIVERS = { structured: "without a terminal", acp: "without a terminal, over ACP", terminal: "in a terminal" };
@@ -364,10 +365,10 @@ const DRIVERS = { structured: "without a terminal", acp: "without a terminal, ov
  */
 export function jobSaid(job, name = job.harness) {
   const open = ["starting", "running", "blocked"].includes(job.state);
-  const who = job.cloud ? "Claude in the cloud" : job.coding ? "Coding agent" : "Subagent";
+  const who = job.cloud ? tr("Claude in the cloud") : job.coding ? tr("Coding agent") : tr("Subagent");
   // What is done in the cloud runs on no program here.
-  const how = job.cloud ? "" : [name, DRIVERS[job.driver] ?? job.driver].filter(Boolean).join(" ");
-  return { who, how, state: JOB_STATES[job.state] ?? job.state, open, bad: job.state === "failed", waits: job.state === "blocked", line: open ? job.progress : "" };
+  const how = job.cloud ? "" : [name, tr(DRIVERS[job.driver] ?? job.driver)].filter(Boolean).join(" ");
+  return { who, how, state: tr(JOB_STATES[job.state] ?? job.state), open, bad: job.state === "failed", waits: job.state === "blocked", line: open ? job.progress : "" };
 }
 
 /** What a bot in a terminal says of its work, beside the way to watch it. */

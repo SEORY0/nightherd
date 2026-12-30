@@ -3,6 +3,7 @@
 // `ui` is what gpui gives.
 
 import { card, colorOf, edge, entry, label, lit, plate, toggle } from "./look.js";
+import { tr } from "./i18n.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
 
@@ -59,7 +60,7 @@ export function slash(host, ui, t, bot) {
       .child(div().flex_none().text_size(13).text_color(t.foreground).child(`/${name}`)).child(quiet(description))
       .when(name === enter, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child("Enter")))))
     .child(row("bots-slash-library", (_e, cx) => host.see(bot.id, "library", cx)).child(svg(I("layers")).size(14).flex_none().text_color(t.muted))
-      .child(quiet(all.length > MOST ? `${all.length - MOST} more: type on, or look in the library` : all.length ? "Its library" : "It has no skills yet. Look at those that come with the app")))];
+      .child(quiet(all.length > MOST ? tr("{n} more: type on, or look in the library", { n: all.length - MOST }) : all.length ? tr("Its library") : tr("It has no skills yet. Look at those that come with the app"))))];
 }
 
 export class LibraryPage {
@@ -114,7 +115,7 @@ export class LibraryPage {
     cx.notify();
     if (!args) return;
     cx.spawn(async (cx) => {
-      const shown = await this.host.botd(args).catch((e) => ({ text: `Couldn't read it: ${e.message}` }));
+      const shown = await this.host.botd(args).catch((e) => ({ text: tr("Couldn't read it: {error}", { error: e.message }) }));
       this.texts.set(key, told(shown.text));
       cx.notify();
     });
@@ -142,12 +143,12 @@ export class LibraryPage {
       .when(open, (el) => el.child(v_flex().mt(-10).pl(38).pr(14).pb(14).gap(10)
         .child(div().text_size(12).line_height("18px").text_color(t.muted).child(description))
         .when(buttons.length > 0, (inner) => inner.child(h_flex().flex_wrap().gap(8).children(buttons)))
-        .child(text === undefined ? div().text_size(12).text_color(t.dim).child("Loading…") : div().min_w(0).text_size(13).line_height("20px").text_color(t.foreground)
-          .child(TextView.markdown(`bots-library-text-${where}-${name}`, text || "It says nothing.").raw_html(false).selectable(true)))));
+        .child(text === undefined ? div().text_size(12).text_color(t.dim).child(tr("Loading…")) : div().min_w(0).text_size(13).line_height("20px").text_color(t.foreground)
+          .child(TextView.markdown(`bots-library-text-${where}-${name}`, text || tr("It says nothing.")).raw_html(false).selectable(true)))));
   }
 
   use(t, name) {
-    return this.host.button(t, `bots-library-use-${name}`, "Use", (_e, cx) => this.host.begin(this.id, name, cx), { primary: true }).tooltip(`Begin a message with /${name}`);
+    return this.host.button(t, `bots-library-use-${name}`, tr("Use"), (_e, cx) => this.host.begin(this.id, name, cx), { primary: true }).tooltip(tr("Begin a message with /{name}", { name }));
   }
 
   /** What a pack says of itself, its switch, and its skills once somebody wants to see them. */
@@ -156,7 +157,7 @@ export class LibraryPage {
     const on = Boolean(bot?.packs?.includes(id)), open = this.open.has(id), folded = `${id}/more`;
     const skills = [...pack.skills].sort((a, b) => Number(b.name === start?.skill) - Number(a.name === start?.skill));
     const shown = skills.filter((one) => !isQuiet(pack, one.name)), more = skills.filter((one) => isQuiet(pack, one.name));
-    const row = (one) => this.skill(t, id, one, ["library", "show", id, one.name], on && !own.has(one.name) && !apps.has(one.name) ? [this.use(t, one.name)] : [], own.has(one.name) ? "its own or a shared one is used" : apps.has(one.name) ? "a connected app's is used" : "");
+    const row = (one) => this.skill(t, id, one, ["library", "show", id, one.name], on && !own.has(one.name) && !apps.has(one.name) ? [this.use(t, one.name)] : [], own.has(one.name) ? tr("its own or a shared one is used") : apps.has(one.name) ? tr("a connected app's is used") : "");
     const fold = (key, text) => h_flex().id(`bots-library-fold-${key}`).flex_none().h(40).px(12).gap(11).items_center().rounded(13).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.unfold(key, cx))
       .child(svg(I("layers")).size(15).flex_none().text_color(t.muted)).child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(text)).child(this.arrow(t, this.open.has(key)));
     const says = (text) => div().text_size(12).line_height("18px").text_color(t.muted).child(text);
@@ -166,13 +167,13 @@ export class LibraryPage {
           .child(div().flex_1().min_w(0).truncate().text_size(13).font_medium().text_color(t.foreground).child(title))
           .child(toggle(this.ui, t, `bots-library-switch-${id}`, on, title, (_e, cx) => this.choose(id, cx), { color: colorOf(bot), off: !bot || host.doing.has(`packs:${this.id}`) })))
         .child(says(about))
-        .when(Boolean(start), (el) => el.child(says(`For ${start?.when} it begins with ${start?.skill}. The others are yours to begin, or that one leads to them.`)))
+        .when(Boolean(start), (el) => el.child(says(tr("For {when} it begins with {skill}. The others are yours to begin, or that one leads to them.", { when: start?.when, skill: start?.skill }))))
         .when(Boolean(cost), (el) => el.child(says(cost)))
-        .child(h_flex().child(div().id(`bots-library-by-${id}`).min_w(0).text_size(11.5).text_color(t.dim).child(`By ${by} · ${license}`)
+        .child(h_flex().child(div().id(`bots-library-by-${id}`).min_w(0).text_size(11.5).text_color(t.dim).child(tr("By {by} · {license}", { by, license }))
           .when(Boolean(source), (el) => el.cursor_pointer().role("link").tooltip(source).hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => cx.open_url(source))))))
-      .child(fold(id, `${skills.length} ${skills.length === 1 ? "skill" : "skills"}`))
+      .child(fold(id, skills.length === 1 ? tr("{n} skill", { n: skills.length }) : tr("{n} skills", { n: skills.length })))
       .when(open, (el) => el.children(shown.map(row))
-        .when(more.length > 0, (inner) => inner.child(fold(folded, `${more.length} more that these lead to`)).children(this.open.has(folded) ? more.map(row) : [])));
+        .when(more.length > 0, (inner) => inner.child(fold(folded, tr("{n} more that these lead to", { n: more.length }))).children(this.open.has(folded) ? more.map(row) : [])));
   }
 
   view(t) {
@@ -184,33 +185,33 @@ export class LibraryPage {
     // What comes before a pack's skill of the same name: its own, then a shared one, then an app's.
     const names = new Set([...(own?.skills ?? []).map((one) => one.name), ...(own?.held ?? []), ...(own?.problems ?? []).map((one) => one.id), ...shared.map((one) => one.name), ...unusable.map((one) => one.id)]);
     const apps = new Set(brought.map((one) => one.name));
-    const edit = (name) => host.button(t, `bots-library-edit-${name}`, "Edit", (_e, cx) => host.see(this.id, "memory", cx)).tooltip("Its skills are written beside its memory");
+    const edit = (name) => host.button(t, `bots-library-edit-${name}`, tr("Edit"), (_e, cx) => host.see(this.id, "memory", cx)).tooltip(tr("Its skills are written beside its memory"));
     // One of the bot's own becomes every bot's, unless there is a shared one of that name already.
-    const share = (name) => host.button(t, `bots-library-share-${name}`, "Share with all bots", (_e, cx) => this.change(cx, `share:${name}`, "skill", "share", this.id, name), { off: host.doing.has(`share:${name}`) })
-      .tooltip("Make it a shared skill that every bot has, in place of its own");
+    const share = (name) => host.button(t, `bots-library-share-${name}`, tr("Share with all bots"), (_e, cx) => this.change(cx, `share:${name}`, "skill", "share", this.id, name), { off: host.doing.has(`share:${name}`) })
+      .tooltip(tr("Make it a shared skill that every bot has, in place of its own"));
     // A shared one is gone for every bot, and nothing brings it back: so it takes a second press.
     const remove = (name) => this.sure === name
-      ? host.button(t, `bots-library-remove-${name}`, "Remove for all bots", (_e, cx) => this.change(cx, `unshare:${name}`, "skill", "shared", "delete", name), { off: host.doing.has(`unshare:${name}`) }).tooltip("This cannot be undone")
-      : host.button(t, `bots-library-remove-${name}`, "Remove", (_e, cx) => { this.sure = name; cx.notify(); });
-    const mine = !own ? (this.error ? [] : [this.quiet(t, "Loading…")])
-      : [plate(this.ui, t).when(!own.skills.length, (el) => el.px(13).py(11).text_size(13).line_height("20px").text_color(t.muted).child("None yet. Ask it to save what went well as a skill: it writes down how, and you decide whether it keeps that."))
+      ? host.button(t, `bots-library-remove-${name}`, tr("Remove for all bots"), (_e, cx) => this.change(cx, `unshare:${name}`, "skill", "shared", "delete", name), { off: host.doing.has(`unshare:${name}`) }).tooltip(tr("This cannot be undone"))
+      : host.button(t, `bots-library-remove-${name}`, tr("Remove"), (_e, cx) => { this.sure = name; cx.notify(); });
+    const mine = !own ? (this.error ? [] : [this.quiet(t, tr("Loading…"))])
+      : [plate(this.ui, t).when(!own.skills.length, (el) => el.px(13).py(11).text_size(13).line_height("20px").text_color(t.muted).child(tr("None yet. Ask it to save what went well as a skill: it writes down how, and you decide whether it keeps that.")))
         .children(own.skills.map((one) => this.skill(t, "own", one, ["skill", "show", this.id, one.name], [this.use(t, one.name), edit(one.name), ...(sharing && !taken.has(one.name) ? [share(one.name)] : [])])))];
     return v_flex().id(`bots-library-${this.id}`).flex_1().min_h(0).overflow_y_scroll().px(14).pt(10).pb(28).gap(24)
-      .when(Boolean(this.error), (el) => el.child(this.bad(t, `Couldn't load its own: ${this.error}`)))
-      .child(this.section(t, "Its own skills", ...mine,
-        ...(own?.held ?? []).map((name) => this.bad(t, `${name} is held back until you accept it under Memory.`)),
-        ...(own?.problems ?? []).map((one) => this.bad(t, `${one.id} can't be used: ${one.error}`)),
-        this.quiet(t, "What it reads when a job needs it. It chooses by itself, or you begin a message with / and a name.")))
+      .when(Boolean(this.error), (el) => el.child(this.bad(t, tr("Couldn't load its own: {error}", { error: this.error }))))
+      .child(this.section(t, tr("Its own skills"), ...mine,
+        ...(own?.held ?? []).map((name) => this.bad(t, tr("{name} is held back until you accept it under Memory.", { name }))),
+        ...(own?.problems ?? []).map((one) => this.bad(t, tr("{id} can't be used: {error}", { id: one.id, error: one.error }))),
+        this.quiet(t, tr("What it reads when a job needs it. It chooses by itself, or you begin a message with / and a name."))))
       // A daemon from before has no shared skills, and says nothing of them.
-      .when(sharing || unusable.length > 0, (el) => el.child(this.section(t, "Shared with all your bots",
+      .when(sharing || unusable.length > 0, (el) => el.child(this.section(t, tr("Shared with all your bots"),
         ...(shared.length ? [plate(this.ui, t).children(shared.map((one) => this.skill(t, "shared", one, ["skill", "shared", "show", one.name], [this.use(t, one.name), remove(one.name)])))]
-          : unusable.length ? [] : [plate(this.ui, t).px(13).py(11).text_size(13).line_height("20px").text_color(t.muted).child("None yet. When a bot suggests a skill, accept it for all bots under Memory, or share one of its own from the list above.")]),
-        ...unusable.map((one) => this.bad(t, `${one.id} can't be used: ${one.error}`)),
-        this.quiet(t, "Yours, for every bot. A bot's own skill of the same name comes first; these come before the app's."))))
-      .when(brought.length > 0 || unread.length > 0, (el) => el.child(this.section(t, "From its connected apps",
+          : unusable.length ? [] : [plate(this.ui, t).px(13).py(11).text_size(13).line_height("20px").text_color(t.muted).child(tr("None yet. When a bot suggests a skill, accept it for all bots under Memory, or share one of its own from the list above."))]),
+        ...unusable.map((one) => this.bad(t, tr("{id} can't be used: {error}", { id: one.id, error: one.error }))),
+        this.quiet(t, tr("Yours, for every bot. A bot's own skill of the same name comes first; these come before the app's.")))))
+      .when(brought.length > 0 || unread.length > 0, (el) => el.child(this.section(t, tr("From its connected apps"),
         ...(brought.length ? [plate(this.ui, t).children(brought.map((one) => this.skill(t, `plugin-${one.plugin}`, one, ["skill", "show", this.id, one.name], [this.use(t, one.name)])))] : []),
-        ...unread.map((one) => this.bad(t, `${one.id} can't be used: ${one.error}`)),
-        this.quiet(t, "What an app brings that is turned on for this bot under Connectors. Its own and the shared ones come first; these come before the app's packs."))))
-      .when(packs.length > 0, (el) => el.child(this.section(t, "From the app", ...packs.map((pack) => this.pack(t, pack, names, apps)))));
+        ...unread.map((one) => this.bad(t, tr("{id} can't be used: {error}", { id: one.id, error: one.error }))),
+        this.quiet(t, tr("What an app brings that is turned on for this bot under Connectors. Its own and the shared ones come first; these come before the app's packs.")))))
+      .when(packs.length > 0, (el) => el.child(this.section(t, tr("From the app"), ...packs.map((pack) => this.pack(t, pack, names, apps)))));
   }
 }

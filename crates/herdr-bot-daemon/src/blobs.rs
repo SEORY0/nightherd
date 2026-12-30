@@ -13,10 +13,12 @@
 
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use crate::files::write_atomic;
 use crate::paths::{BotHome, validate_bot_id};
@@ -241,6 +243,10 @@ impl Blobs {
     fn keep(&self, temp: &Path, sha256: &str, bytes: u64) -> io::Result<()> {
         let body = self.body(sha256);
         if fs::metadata(&body).is_ok_and(|kept| kept.is_file() && kept.len() == bytes) {
+            // Added anew: it counts as new for the cleanup (see `gc`), which
+            // else could take it before its message is written.
+            touch(&body);
+            touch(&self.meta(sha256));
             return Ok(());
         }
         if let Some(dir) = body.parent() {
@@ -440,6 +446,207 @@ impl Blobs {
         let path = format!("{FILES_DIR}/{}/{name}", attachment.sha256);
         Ok((path, opens(&name, mime)))
     }
+}
+
+/// What a cleanup removed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct GcReport {
+    /// Blobs that nothing names any more, and how much they were.
+    pub blobs: u64,
+    pub blob_bytes: u64,
+    /// Copies in the bots' inboxes of files that nothing names any more.
+    pub inbox_files: u64,
+    pub inbox_bytes: u64,
+    /// Blobs that nothing names, but that are too new to be removed yet.
+    pub waiting: u64,
+}
+
+impl GcReport {
+    pub fn files(&self) -> u64 {
+        self.blobs + self.inbox_files
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.blob_bytes + self.inbox_bytes
+    }
+}
+
+impl Blobs {
+    /// How many blobs nothing in `referenced` names, and how much they come
+    /// to with what is kept beside them. Only looks: for `doctor`.
+    pub fn unreferenced(&self, referenced: &HashSet<String>) -> io::Result<(u64, u64)> {
+        let named: HashSet<&str> = referenced.iter().map(|id| id.strip_prefix("b-").unwrap_or(id)).collect();
+        let hash = |name: &str| name.len() == 64 && name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        let (mut files, mut bytes) = (0, 0);
+        for shelf in list(&self.dir)? {
+            let name = shelf.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            if name.len() != 2 || !fs::symlink_metadata(&shelf).is_ok_and(|found| found.is_dir()) {
+                continue;
+            }
+            for body in list(&shelf)? {
+                let sha256 = body.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                if !hash(&sha256) || !sha256.starts_with(&name) || named.contains(sha256.as_str()) {
+                    continue;
+                }
+                let Some(kept) = fs::symlink_metadata(&body).ok().filter(|found| found.is_file()) else { continue };
+                let beside = fs::symlink_metadata(self.meta(&sha256)).ok().filter(|found| found.is_file());
+                files += 1;
+                bytes += kept.len() + beside.map_or(0, |found| found.len());
+            }
+        }
+        Ok((files, bytes))
+    }
+
+    /// Removes the files that no chat names any more: the blobs that are
+    /// not among `referenced` (ids as `b-<sha256>`, or the hash alone), with
+    /// what is kept beside them, and the copies that bots were given of
+    /// such files (`inbox/<bot>/files/<12 hex digits>/`). Nothing that was
+    /// added or changed within `min_age` goes: a file that was just
+    /// attached may not be in its message yet. What is left over from a
+    /// copy that a crash interrupted goes with them.
+    ///
+    /// The caller says what is referenced, and has to be sure of it: a blob
+    /// that is not in the set is gone for good.
+    pub fn gc(&self, referenced: &HashSet<String>, min_age: Duration) -> io::Result<GcReport> {
+        let named: HashSet<&str> = referenced.iter().map(|id| id.strip_prefix("b-").unwrap_or(id)).collect();
+        let now = SystemTime::now();
+        // Only real folders and files are looked at, and nothing through a link.
+        let old = |found: &fs::Metadata| found.modified().ok().and_then(|at| now.duration_since(at).ok()).is_some_and(|age| age >= min_age);
+        let hash = |name: &str| name.len() == 64 && name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        let mut report = GcReport::default();
+        let mut waiting: HashSet<String> = HashSet::new();
+        for shelf in list(&self.dir)? {
+            let found = fs::symlink_metadata(&shelf)?;
+            let name = shelf.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            // What a copy that was cut short left behind.
+            if found.is_file() && name.starts_with('.') && name.ends_with(".tmp") && age_of(&found, now) >= STALE_COPY {
+                let _ = fs::remove_file(&shelf);
+                continue;
+            }
+            if !found.is_dir() || name.len() != 2 {
+                continue;
+            }
+            for body in list(&shelf)? {
+                let sha256 = body.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                if !hash(&sha256) || !sha256.starts_with(&name) || named.contains(sha256.as_str()) {
+                    continue;
+                }
+                let Ok(kept) = fs::symlink_metadata(&body) else { continue };
+                if !kept.is_file() {
+                    continue;
+                }
+                let meta = self.meta(&sha256);
+                let beside = fs::symlink_metadata(&meta).ok().filter(|found| found.is_file());
+                if !old(&kept) || beside.as_ref().is_some_and(|found| !old(found)) {
+                    report.waiting += 1;
+                    // Its copies wait with it.
+                    waiting.insert(sha256[..12].to_owned());
+                    continue;
+                }
+                fs::remove_file(&body)?;
+                report.blobs += 1;
+                report.blob_bytes += kept.len();
+                if let Some(beside) = beside {
+                    let _ = fs::remove_file(&meta);
+                    report.blob_bytes += beside.len();
+                }
+            }
+            // Gone with its last blob. Not empty: it stays.
+            let _ = fs::remove_dir(&shelf);
+        }
+        // A bot's copies: a folder by the start of the hash, with the file under its name.
+        let starts: HashSet<&str> = named.iter().filter_map(|sha256| sha256.get(..12)).collect();
+        for bot in list(&self.inbox)? {
+            let files = bot.join("files");
+            if !fs::symlink_metadata(&bot).is_ok_and(|found| found.is_dir()) || !fs::symlink_metadata(&files).is_ok_and(|found| found.is_dir()) {
+                continue;
+            }
+            for folder in list(&files)? {
+                let name = folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let is_copy = name.len() == 12 && name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+                let Ok(found) = fs::symlink_metadata(&folder) else { continue };
+                if !is_copy || !found.is_dir() || starts.contains(name.as_str()) || waiting.contains(&name) {
+                    continue;
+                }
+                let copies: Vec<(PathBuf, fs::Metadata)> = list(&folder)?.into_iter().filter_map(|path| fs::symlink_metadata(&path).ok().map(|found| (path, found))).collect();
+                // By the copies, not the folder: that is as new as the last thing that happened in it.
+                if copies.iter().any(|(_, found)| !old(found)) {
+                    continue;
+                }
+                for (path, found) in copies {
+                    // A folder, or a link, is not what the daemon put there: it stays, and so does its folder.
+                    if found.is_file() && fs::remove_file(&path).is_ok() {
+                        report.inbox_files += 1;
+                        report.inbox_bytes += found.len();
+                    }
+                }
+                let _ = fs::remove_dir(&folder);
+            }
+        }
+        Ok(report)
+    }
+}
+
+/// A copy that was not finished within this was cut short.
+const STALE_COPY: Duration = Duration::from_secs(60 * 60);
+
+fn age_of(found: &fs::Metadata, now: SystemTime) -> Duration {
+    found.modified().ok().and_then(|at| now.duration_since(at).ok()).unwrap_or_default()
+}
+
+/// What is in a folder. A missing folder has nothing.
+fn list(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut paths = entries.map(|entry| entry.map(|entry| entry.path())).collect::<io::Result<Vec<_>>>()?;
+    paths.sort();
+    Ok(paths)
+}
+
+/// Marks a file as changed just now. Not being able to changes nothing else.
+fn touch(path: &Path) {
+    if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+/// The ids of blobs (`b-<sha256>`) that a text names anywhere in it.
+pub fn ids_in(text: &[u8], into: &mut HashSet<String>) {
+    let hex = |b: &u8| b.is_ascii_digit() || (b'a'..=b'f').contains(b);
+    let mut at = 0;
+    while at + 66 <= text.len() {
+        if text[at] == b'b' && text[at + 1] == b'-' && text[at + 2..at + 66].iter().all(hex) {
+            // Longer than a hash is something else.
+            if text.get(at + 66).is_none_or(|next| !hex(next)) {
+                into.insert(String::from_utf8_lossy(&text[at..at + 66]).into_owned());
+            }
+            at += 66;
+        } else {
+            at += 1;
+        }
+    }
+}
+
+/// The ids of the blobs that the file at `path` names, read piece by piece.
+pub fn ids_in_file(path: &Path, into: &mut HashSet<String>) -> io::Result<()> {
+    let mut file = File::open(path)?;
+    let mut buffer = vec![0; 256 * 1024];
+    // The end of the piece before, so that an id across two pieces is found.
+    let mut kept = 0;
+    loop {
+        let read = file.read(&mut buffer[kept..])?;
+        if read == 0 {
+            break;
+        }
+        let have = kept + read;
+        ids_in(&buffer[..have], into);
+        let tail = have.min(66);
+        buffer.copy_within(have - tail..have, 0);
+        kept = tail;
+    }
+    Ok(())
 }
 
 /// Whether a file of this name and kind is opened by a press: its ending is
@@ -1121,4 +1328,79 @@ mod tests {
         let left = fs::read_dir(blobs.dir()).map_or(0, |dir| dir.count());
         assert_eq!(left, 0);
     }
+    #[test]
+    fn a_cleanup_removes_only_what_nothing_names_and_is_old_enough() {
+        let (tmp, blobs) = blobs();
+        let add = |name: &str, text: &str| {
+            let file = tmp.path().join(name);
+            fs::write(&file, text).unwrap();
+            blobs.add(&file, None).unwrap()
+        };
+        let (kept, orphan, fresh) = (add("kept.txt", "kept"), add("orphan.txt", "orphan"), add("fresh.txt", "fresh"));
+        for attachment in [&kept, &orphan, &fresh] {
+            blobs.give("ada", attachment).unwrap();
+        }
+        let long_ago = SystemTime::now() - Duration::from_secs(3 * 60 * 60);
+        let age = |path: &Path| fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(long_ago).unwrap();
+        for attachment in [&kept, &orphan] {
+            age(&blobs.body(&attachment.sha256));
+            age(&blobs.meta(&attachment.sha256));
+            age(&blobs.place_for("ada", attachment));
+        }
+        // A copy that a crash cut short long ago, and something that is not the daemon's.
+        let cut_short = blobs.dir().join(".999-0.tmp");
+        fs::write(&cut_short, "half").unwrap();
+        age(&cut_short);
+        let other = blobs.dir().join("README");
+        fs::write(&other, "not a blob").unwrap();
+        age(&other);
+        let referenced: HashSet<String> = [kept.id.clone()].into();
+        let hour = Duration::from_secs(60 * 60);
+        let report = blobs.gc(&referenced, hour).unwrap();
+        assert_eq!((report.blobs, report.inbox_files, report.waiting), (1, 1, 1));
+        assert_eq!(report.inbox_bytes, 6);
+        assert!(report.blob_bytes > 6 && report.files() == 2 && report.bytes() == report.blob_bytes + 6);
+        // What is named stays with its copy, what is new stays for now, and the orphan is gone with both.
+        assert!(blobs.get(&kept.id).unwrap().is_some() && blobs.place_for("ada", &kept).exists());
+        assert!(blobs.get(&fresh.id).unwrap().is_some() && blobs.place_for("ada", &fresh).exists());
+        assert!(blobs.get(&orphan.id).unwrap().is_none());
+        assert!(!blobs.body(&orphan.sha256).exists() && !blobs.meta(&orphan.sha256).exists());
+        assert!(!blobs.place_for("ada", &orphan).parent().unwrap().exists());
+        assert!(!cut_short.exists() && other.exists());
+        // The same bytes added again count as new, however old the blob was.
+        age(&blobs.body(&fresh.sha256));
+        age(&blobs.meta(&fresh.sha256));
+        age(&blobs.place_for("ada", &fresh));
+        add("fresh-again.txt", "fresh");
+        assert_eq!(blobs.gc(&referenced, hour).unwrap(), GcReport { waiting: 1, ..GcReport::default() });
+        // With no age asked for, it goes at once. The hash alone names a blob as well.
+        let by_hash: HashSet<String> = [kept.sha256.clone()].into();
+        let report = blobs.gc(&by_hash, Duration::ZERO).unwrap();
+        assert_eq!((report.blobs, report.inbox_files, report.waiting), (1, 1, 0));
+        assert!(blobs.get(&kept.id).unwrap().is_some() && blobs.place_for("ada", &kept).exists());
+        // A second time there is nothing left to remove.
+        assert_eq!(blobs.gc(&by_hash, Duration::ZERO).unwrap(), GcReport::default());
+        // A home without blobs has nothing to clean.
+        let empty = tempfile::tempdir().unwrap();
+        let none = Blobs::of(&BotHome::at(empty.path()).unwrap());
+        assert_eq!(none.gc(&HashSet::new(), Duration::ZERO).unwrap(), GcReport::default());
+    }
+
+    #[test]
+    fn the_blobs_a_text_names_are_found_also_across_pieces() {
+        let id = format!("b-{}", "0123456789abcdef".repeat(4));
+        let mut found = HashSet::new();
+        ids_in(format!("{{\"id\":\"{id}\",\"x\":\"b-123\",\"y\":\"{id}0\"}}").as_bytes(), &mut found);
+        assert_eq!(found, [id.clone()].into());
+        // In a file that is read in pieces: one id lies across the end of the first piece.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("log.jsonl");
+        let other = format!("b-{}", "f".repeat(64));
+        let filler = "x".repeat(256 * 1024 - 30);
+        fs::write(&path, format!("{filler}{id} and {other}\n")).unwrap();
+        let mut found = HashSet::new();
+        ids_in_file(&path, &mut found).unwrap();
+        assert_eq!(found, [id, other].into());
+    }
+
 }

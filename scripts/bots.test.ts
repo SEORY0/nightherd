@@ -94,7 +94,7 @@ const colors = { background: "#131315", canvas: "#0e0e10", surface: "#1b1b1e", f
 
 type Options = {
   answers?: Record<string, any>; look?: object; platform?: object; layout?: object; terminals?: any[]; panes?: any[]; data?: Record<string, any>; agents?: any[];
-  spaces?: any[]; programs?: any[]; folder?: string | null; picked?: string[] | null;
+  spaces?: any[]; programs?: any[]; folder?: string | null; picked?: string[] | null; locale?: string;
 };
 
 /** A window, what its copies of the mod share, and a nightherd-botd that answers from `answers`, by the command's first words. `look` is what it says of itself at one look. */
@@ -148,6 +148,7 @@ function open_window(options: Options = {}) {
       node("work-view").active = "main";
     }
   };
+  const locale = options.locale ?? "";
   it.globals = {
     ...files, everyone: lookout(), View: class {}, div: element, svg: element, image: (path: string) => { const el = element(); el.node.src = path; return el; }, h_flex: element, v_flex: element, PathBuilder: { fill: element }, Background: { linear_gradient() {} }, globalThis: { window: { paint_path: element } },
     InputState: { new: field }, TextareaState: { new: field }, Input: { new: element }, Textarea: { new: element }, Popup: { new: (_id: string, trigger: any) => element().child(trigger) },
@@ -156,6 +157,8 @@ function open_window(options: Options = {}) {
     exec: async (command: string, args: string[], options: { timeout?: number } = {}) => {
       // What the system opens files with is no nightherd-botd: it is noted, and says nothing.
       if (["xdg-open", "open", "explorer"].includes(command)) { it.effects.push(["exec", command, ...args]); return { code: 0, stdout: "", stderr: "" }; }
+      // Nor is the shell that tells the system's language: `locale` is what it prints.
+      if (["sh", "powershell"].includes(command)) return { code: 0, stdout: locale, stderr: "" };
       it.calls.push(args.slice(1));
       it.waits.push([args.slice(1, 3).join(" "), options.timeout]); // how long each command may take
       const key = Object.keys(it.answers).filter((k) => args.slice(1).join(" ").startsWith(k)).sort((a, b) => b.length - a.length)[0];
@@ -1430,7 +1433,7 @@ test("what the sidebar chose is what the page, the row over it and the panel sho
   await w.press("side", "bots-side-room-design");
   expect(w.text("panel", "bots-room-design")).toStartWith("In this room Ada host · not running Bob not running");
   await w.press("foot", "bots-first");
-  expect(w.text("head")).toBe("Overview Automations Channels Connectors Safety Remote Search");
+  expect(w.text("head")).toBe("Overview Automations Channels Connectors Safety Remote Search Diagnostics");
   expect(find(w.parts.page.draw(), "bots-home")).not.toBeNull();
 });
 
@@ -6029,6 +6032,65 @@ test("a handover's card that the chat still keeps as waiting is closed once the 
   expect(s.view.pageShots()).toEqual([]);
 });
 
+test("what browser status answers after a newer handover event began is dropped: the card keeps its buttons, and the next look asks again", async () => {
+  const { browserOf, handoverNow, handoverOf, nextEpoch, sameEpoch } = browserModule as any;
+  // The count only grows, and whatever stood there before counts as none.
+  expect([nextEpoch(0), nextEpoch(7), nextEpoch(undefined), nextEpoch(-3), nextEpoch("x")]).toEqual([1, 8, 1, 1, 1]);
+  expect([sameEpoch(2, 2), sameEpoch(undefined, 0), sameEpoch(2, 3)]).toEqual([true, true, false]);
+
+  // The store alone: a look is on its way while the daemon tells of a handover, and comes back saying there is none.
+  const store = lookout(), card = handoverOf(handed()), asked: string[] = [];
+  let late: Function[] = [], now: any = { bot: "ada", running: false };
+  const slow = (args: string[]) => { asked.push(args[1]); return args[1] === "status" ? new Promise((done) => late.push(() => done({ bot: "ada", browser: now }))) : Promise.resolve({ downloads: [] }); };
+  const first = store.browse(slow, "ada"), began = store.browser("ada").epoch;
+  expect(store.browsed({ type: "browser", bot: "ada", action: "handover_started", browser: surfing({ handover: handed() }) })).toBe(true);
+  expect(store.browser("ada").epoch).toBeGreaterThan(began);
+  // One that asks meanwhile waits for the one under way, and then asks for itself: the answer under way is already old.
+  const second = store.browse(slow, "ada");
+  late.shift()!();
+  await first;
+  expect(store.browser("ada")).toMatchObject({ known: true, browser: { key: "waiting", handover: { id: "h-1" } } });
+  expect(handoverNow(card, store.browser("ada"))).toBe(card);
+  // The look after it is asked with the count as it is now, and is taken: the browser really was closed since.
+  await new Promise((done) => setTimeout(done, 5));
+  expect(asked.filter((what) => what === "status")).toHaveLength(2);
+  late.shift()!();
+  expect(await second).toBe(true);
+  expect(store.browser("ada")).toMatchObject({ stale: false, browser: { key: "closed", handover: null } });
+  expect(handoverNow(card, store.browser("ada"))).toEqual({ ...card, state: "closed" });
+  // What the person did there counts as well: a look from before it does not undo the page as the daemon answered it.
+  now = surfing();
+  const third = store.browse(slow, "ada", { now: Date.now() + 10000 });
+  store.moved("ada");
+  Object.assign(store.browser("ada"), { browser: browserOf(surfing({ handover: handed({ handover_id: "h-2" }) })), known: true });
+  late.shift()!();
+  await third;
+  expect(store.browser("ada").browser.handover).toMatchObject({ id: "h-2" });
+  // With nothing in between, an answer is taken as before.
+  const calm = lookout();
+  expect(await calm.browse(async (args: string[]) => args[1] === "status" ? { bot: "ada", browser: surfing({ handover: handed() }) } : { downloads: [] }, "ada")).toBe(true);
+  expect(calm.browser("ada")).toMatchObject({ known: true, epoch: 0, browser: { key: "waiting" } });
+
+  // In the chat: the look began with the browser closed, the handover started, and then the look answered.
+  const d = timelines([toBot(1, "Buy the tea")]);
+  let hold: Function | null = null, closed = true;
+  const status = () => closed ? new Promise((done) => { hold = () => done(ok({ bot: "ada", browser: { bot: "ada", running: false } })); }) : ok({ bot: "ada", browser: surfing({ handover: handed() }) });
+  const s = await open({ props: { bot: "ada" }, answers: { ...d.answers, ...browsing({ "browser status": status }) } });
+  await d.follow(s);
+  const looking = s.view.store.browse(s.view.botd, "ada", { now: Date.now() + 10000 });
+  await s.settle();
+  expect(hold).not.toBeNull();
+  closed = false;
+  await d.happen(s, added(handoverEntry(2, "e-2")), { type: "browser", bot: "ada", action: "handover_started", browser: surfing({ handover: handed() }) });
+  hold!();
+  await looking;
+  await s.settle();
+  expect(s.text("bots-handover-e-2")).toContain("Browser needs you");
+  for (const id of ["bots-handover-done-e-2", "bots-handover-close-e-2", "bots-handover-type-e-2"]) expect(find(s.draw(), id)).not.toBeNull();
+  expect(s.view.handedOver()).toBe("ada");
+  expect(s.view.store.browser("ada").browser).toMatchObject({ key: "waiting", handover: { id: "h-1" } });
+});
+
 test("a handover is ended by closing the browser, a failure is said, and what could not be typed is not left behind", async () => {
   const d = timelines([toBot(1, "Buy the tea"), handoverEntry(2, "e-2")]);
   let fails = true;
@@ -6186,7 +6248,8 @@ async function webApp(answers: Record<string, any>) {
     if (path.startsWith("/blob/")) return { status: 200, ok: true, blob: async () => ({ id: decodeURIComponent(path.slice(6)) }) };
     const op = path.replace("/api/", ""), params = JSON.parse(options.body ?? "{}");
     asked.push([op, params]);
-    const answer = typeof answers[op] === "function" ? answers[op](params) : answers[op];
+    // An answer may take its time: one that is a promise is waited for, as a desktop that is slow to say.
+    const answer = typeof answers[op] === "function" ? await answers[op](params) : answers[op];
     return answer?.ok === false ? { status: 400, ok: false, json: async () => answer } : { status: 200, ok: true, json: async () => ({ ok: true, ...answer }) };
   };
   class Address extends URL {
@@ -6243,6 +6306,51 @@ test("on a paired device a handover's card that still says it waits is closed on
     expect(card(1).textContent).toBe("browser The browser was closed Solve the puzzle Sign in · shop.example Closed");
     expect(app.asked.filter(([op]) => op.startsWith("browser.") && op !== "browser.status" && op !== "browser.downloads")).toEqual([]);
   } finally {
+    await app.end();
+  }
+});
+
+test("on a paired device an answer to browser.status that was asked before a handover began does not close the handover's card", async () => {
+  let held: Function[] = [], browser: any = { bot: "ada", running: false }, slow = true;
+  const app = await webApp({
+    "bot.list": { bots: [ada] }, "room.list": { rooms: [] }, "timeline.seen": { seen: {}, last: {} }, "remote.read_list": { read: {} }, "remote.read_set": {},
+    "approval.list": { approvals: [] }, "choice.list": { choices: [] }, "draft.list": { drafts: [] },
+    "timeline.list": { entries: [toBot(1, "Buy the tea")], more: false, live: {} },
+    // The first answer is a long time on its way, and says how the browser was when it was asked for.
+    "browser.status": () => { if (!slow) return { bot: "ada", browser }; slow = false; const was = browser; return new Promise((done) => held.push(() => done({ bot: "ada", browser: was }))); },
+    "browser.handover_done": () => ({ bot: "ada", returned: {}, handover: handed({ state: "done" }) }),
+  });
+  try {
+    const { root } = app, card = () => root.of("card-browser")[0], statuses = () => app.asked.filter(([op]) => op === "browser.status").length;
+    await root.of("row")[0].fire("click");
+    await app.settle();
+    expect([statuses(), held.length]).toEqual([1, 1]);
+    // Meanwhile the bot hands its browser over: the event and the card arrive before the answer does.
+    browser = surfing({ handover: handed() });
+    await app.tell({ type: "browser", bot: "ada", action: "handover_started", browser }, { type: "entry", entry: { ...handoverEntry(2, "e-2"), conv: "bot:ada" } });
+    expect(card().textContent).toStartWith("browser Browser needs you Sign in to the shop");
+    // The old answer says that no browser runs. It is not taken: the card keeps its buttons and the bar still says it waits.
+    held.shift()!();
+    await app.settle();
+    expect(card().textContent).toStartWith("browser Browser needs you Sign in to the shop");
+    for (const label of ["Send", "Enter", "Tab", "Refresh", "Close browser", "I'm done"]) expect(card().saying(label)).not.toBeNull();
+    expect(root.of("browser-bar")[0].textContent).toStartWith("Browser Waiting for you");
+    // It was asked once more, and that answer, with nothing in between, is the one that counts.
+    expect(statuses()).toBe(2);
+    // The person is done, and the desktop is asked how the browser is now. Before that answer, which still has the
+    // handover in it, the desktop's event says that the bot has its browser again: the event stands.
+    slow = true;
+    await card().saying("I'm done").fire("click");
+    await app.settle();
+    expect(card().textContent).toContain("You gave Ada its browser back");
+    expect(held.length).toBe(1);
+    browser = surfing();
+    await app.tell({ type: "browser", bot: "ada", action: "handover_done", browser });
+    held.shift()!();
+    await app.settle();
+    expect(root.of("browser-bar")[0].textContent).toStartWith("Browser Active");
+  } finally {
+    for (const one of held) one();
     await app.end();
   }
 });
@@ -6356,4 +6464,507 @@ test("on a paired device a handover shows the page, takes taps and what is typed
   } finally {
     await app.end();
   }
+});
+
+// The web app of a paired device in Korean and English (web/app.js): its own small dictionary, the language it picks, and the toggle.
+
+/** The web app as a browser of `language` runs it, with what the device kept (`saved`), and a desktop that answers from `answers`. */
+async function pwaIn(language: string | undefined, saved: Record<string, string> = {}, answers: Record<string, any> | null = null) {
+  const source = await readFile(new URL("../web/app.js", import.meta.url), "utf8"), page = webPage();
+  const html = { lang: "en" }, document = { ...page.document, documentElement: html };
+  const kept: Record<string, string> = { ...(answers ? { "nightherd.device": JSON.stringify({ token: "nhd_made_up", name: "Phone" }) } : {}), ...saved };
+  let over = false, wake: Function | null = null;
+  const reader = { read: () => new Promise<any>((done) => { const next = () => (over ? done({ done: true }) : (wake = next)); next(); }) };
+  const fetch = async (path: string, options: any = {}) => {
+    if (path.startsWith("/events")) return over ? { status: 401, ok: false } : { status: 200, ok: true, body: { getReader: () => reader } };
+    if (path.startsWith("/blob/")) return { status: 200, ok: true, blob: async () => ({ id: path.slice(6) }) };
+    const op = path.replace("/api/", ""), answer = typeof answers?.[op] === "function" ? await answers[op](JSON.parse(options.body ?? "{}")) : answers?.[op];
+    return answer === undefined ? { status: 400, ok: false, json: async () => ({ ok: false, error: `no ${op}` }) } : { status: 200, ok: true, json: async () => ({ ok: true, ...answer }) };
+  };
+  class Address extends URL { static createObjectURL(blob: any) { return `blob:page/${blob.id}`; } static revokeObjectURL() {} }
+  const window: any = { matchMedia: () => ({ matches: false }), isSecureContext: false, addEventListener() {}, confirm: () => true };
+  const globals = {
+    document, fetch, URL: Address, window, navigator: language === undefined ? {} : { language },
+    localStorage: { getItem: (key: string) => kept[key] ?? null, setItem(key: string, value: string) { kept[key] = value; }, removeItem(key: string) { delete kept[key]; } },
+    location: { search: "", pathname: "/" }, history: { replaceState() {} }, setInterval: () => 0,
+  };
+  new Function(...Object.keys(globals), source)(...Object.values(globals));
+  const settle = () => new Promise((done) => setTimeout(done, 20));
+  await settle();
+  return { root: page.root, html, kept, settle, i18n: window.nightherdI18n, end: async () => { over = true; wake?.(); await settle(); } };
+}
+
+const pwaDesktop = (entries: object[] = [], more: Record<string, any> = {}) => ({
+  "bot.list": { bots: [ada] }, "room.list": { rooms: [{ id: "r-1", name: "Tea", members: ["ada", "bo"] }] }, "timeline.seen": { seen: {}, last: {} }, "remote.read_list": { read: {} }, "remote.read_set": {},
+  "approval.list": { approvals: [] }, "choice.list": { choices: [] }, "draft.list": { drafts: [] }, "routine.list": { routines: [] }, "know.list": { facts: [] },
+  "timeline.list": { entries, more: false, live: {} }, "browser.status": { bot: "ada", browser: { bot: "ada", running: false } }, ...more,
+});
+
+test("the web app picks Korean for a Korean browser and English otherwise, and a saved choice comes first", async () => {
+  const app = await pwaIn(undefined);
+  const { detectLocale } = app.i18n;
+  expect(detectLocale("system", { language: "ko-KR" })).toBe("ko");
+  expect(detectLocale("system", { language: "ko" })).toBe("ko");
+  expect(detectLocale("system", { language: "en-US" })).toBe("en");
+  expect(detectLocale(undefined, { languages: ["ko-KR", "en"] })).toBe("ko");
+  for (const other of [{ language: "ja-JP" }, { language: "kok-IN".slice(1) }, { language: 7 }, {}, null, undefined]) expect(detectLocale("system", other)).toBe("en");
+  // What the person chose stands, whatever the browser says; anything else that was kept is the browser's language.
+  expect(detectLocale("en", { language: "ko-KR" })).toBe("en");
+  expect(detectLocale("ko", { language: "en-US" })).toBe("ko");
+  expect(detectLocale("fr", { language: "ko-KR" })).toBe("ko");
+  // The same when the app starts: by the browser, and by what the device kept.
+  const started = async (language: string | undefined, saved: Record<string, string> = {}) => { const one = await pwaIn(language, saved); return [one.i18n.state.pref, one.i18n.state.locale, one.html.lang]; };
+  expect(await started("ko-KR")).toEqual(["system", "ko", "ko"]);
+  expect(await started("en-US")).toEqual(["system", "en", "en"]);
+  expect(await started(undefined)).toEqual(["system", "en", "en"]);
+  expect(await started("ko-KR", { "nightherd.lang": "en" })).toEqual(["en", "en", "en"]);
+  expect(await started("en-US", { "nightherd.lang": "ko" })).toEqual(["ko", "ko", "ko"]);
+  expect(await started("en-US", { "nightherd.lang": "klingon" })).toEqual(["system", "en", "en"]);
+});
+
+test("the web app's texts are English as written and Korean by its dictionary, with what is named filled in", async () => {
+  const [en, ko] = [await pwaIn("en-US"), await pwaIn("ko-KR")];
+  expect(en.i18n.t("{count} members", { count: 3 })).toBe("3 members");
+  expect(ko.i18n.t("{count} members", { count: 3 })).toBe("멤버 3명");
+  expect(en.i18n.t("You gave {name} its browser back", { name: "Ada" })).toBe("You gave Ada its browser back");
+  expect(ko.i18n.t("You gave {name} its browser back", { name: "Ada" })).toBe("Ada 봇에게 브라우저를 돌려줬어요");
+  expect(ko.i18n.t("Delete the routine \"{name}\"?", { name: "Tea {time}" })).toBe("\"Tea {time}\" 루틴을 삭제할까요?");
+  // What is not named stays as it is written, and a text without Korean is the English one, and is noted.
+  expect(ko.i18n.t("{name} · uploading…", {})).toBe("{name} · 올리는 중…");
+  expect(ko.i18n.t("A text of {n} words", { n: 5 })).toBe("A text of 5 words");
+  expect([...ko.i18n.state.missing]).toEqual(["A text of {n} words"]);
+  expect(en.i18n.t("constructor")).toBe("constructor");
+  // The words of the glossary.
+  const words = { Approve: "승인", Deny: "거부", Allow: "허용", Send: "보내기", Discard: "버리기", Memory: "기억", Routines: "루틴", Stop: "멈춤", Delete: "삭제", "Loading…": "불러오는 중…", You: "나", "Waiting for you": "확인이 필요해요", "Browser needs you": "브라우저를 확인해 주세요", "I'm done": "끝났어요", "Close browser": "브라우저 닫기", Show: "보임", Hide: "숨김", "Pairing code": "페어링 코드", "Device name": "기기 이름" };
+  for (const [english, korean] of Object.entries(words)) expect([english, ko.i18n.t(english), en.i18n.t(english)]).toEqual([english, korean, english]);
+  // What the desktop says as a state is shown in Korean when known, and as it came otherwise.
+  expect([ko.i18n.word("allowed"), ko.i18n.word("made_up"), en.i18n.word("allowed")]).toEqual(["허용됨", "made_up", "allowed"]);
+});
+
+test("every text the web app asks for has Korean, with the same names to fill in", async () => {
+  const source = await readFile(new URL("../web/app.js", import.meta.url), "utf8");
+  const { KO, KO_WORDS } = (await pwaIn("ko-KR")).i18n;
+  const asked = [...source.matchAll(/\bt\(\s*("(?:[^"\\\n]|\\.)*")/g)].map((found) => JSON.parse(found[1]));
+  expect(asked.length).toBeGreaterThan(120);
+  // The texts that are kept in a table or chosen between and asked for by a name: the sections, a bot's browser, the kinds of card.
+  const tabled = ["Stopped {name}.", "{name} had nothing to stop.", "{name} asks to use {tool}", "{name} asks to use {tool} (in a background job)", "Chats", "Approvals", "Routines", "Memory", "Waiting for you", "Active", "Closed", "Done", "approval", "question", "draft", "routine", "link", "list", "progress", "handoff", "table", "browser", "job", "notes", "This device was revoked or disconnected. Pair again from desktop."];
+  for (const key of tabled) expect(source).toContain(JSON.stringify(key));
+  const names = (text: string) => (text.match(/\{\w+\}/g) ?? []).sort();
+  for (const key of [...asked, ...tabled]) {
+    expect([key, typeof KO[key] === "string" && KO[key].trim().length > 0]).toEqual([key, true]);
+    expect([key, names(KO[key])]).toEqual([key, names(key)]);
+  }
+  // Nothing in the dictionary is empty, or English left as it was (but for what reads the same in both).
+  for (const [key, korean] of [...Object.entries(KO), ...Object.entries(KO_WORDS)] as [string, string][]) {
+    expect([key, korean.trim().length > 0, /[가-힣]/.test(korean) || korean === key]).toEqual([key, true, true]);
+  }
+  // No text is in it that the app never asks for.
+  for (const key of Object.keys(KO)) expect([key, asked.includes(key) || tabled.includes(key)]).toEqual([key, true]);
+});
+
+test("on a Korean device the web app is drawn in Korean, and the language is switched and kept from its header", async () => {
+  const approval = entryOf(3, "a-1", "bot:ada", "approval", { tool: "shell", title: "Run a command", reason: "To list the files", state: "pending" });
+  const draft = entryOf(4, "d-1", "bot:ada", "draft", { draft_kind: "email", target: "kim@example.com", title: "Tea", text: "Two boxes, please.", state: "pending" });
+  const browser = surfing({ handover: handed() });
+  const app = await pwaIn("ko-KR", {}, pwaDesktop([toBot(1, "Buy the tea"), { ...handoverEntry(2, "e-2"), conv: "bot:ada" }, approval, draft], { "browser.status": { bot: "ada", browser } }));
+  try {
+    const { root } = app, said = (name: string, at = 0) => root.of(name)[at].textContent;
+    expect(app.html.lang).toBe("ko");
+    // The shell: the sections, the state of the connection, and the list of bots and rooms.
+    expect(root.of("nav-label").map((one: any) => one.textContent)).toEqual(["채팅", "승인", "루틴", "기억"]);
+    expect(said("top")).toContain("연결됨");
+    expect(said("top")).toContain("로그아웃");
+    expect(said("top")).toContain("시크릿과 권한은 데스크톱에서 관리해요.");
+    expect(said("list")).toBe("봇 Ada claude · 실행 중 아님 방 Tea 멤버 2명");
+    expect(said("conv-empty")).toBe("봇을 골라 대화를 시작해 보세요.");
+    // A chat: the handover of a browser, an approval and a draft, with their buttons. Names and what the desktop wrote stay.
+    await root.of("row")[0].fire("click");
+    await app.settle();
+    expect(root.of("composer-text")[0].getAttribute("placeholder")).toBe("메시지");
+    expect(said("browser-bar")).toBe("브라우저 확인이 필요해요 Sign in · shop.example 끝났어요 브라우저 닫기");
+    const handover = root.of("card-browser")[0];
+    expect(handover.textContent).toStartWith("브라우저 브라우저를 확인해 주세요 Sign in to the shop Sign in · shop.example");
+    expect(handover.textContent).toContain("Ada 봇은 그 내용을 볼 수 없고, 끝났다고 알려 주면 이어서 작업해요.");
+    for (const label of ["보내기", "Enter", "Tab", "새로 고침", "브라우저 닫기", "끝났어요", "보임"]) expect([label, handover.saying(label) !== null]).toEqual([label, true]);
+    expect(root.of("handover-text")[0].getAttribute("placeholder")).toBe("페이지에 입력");
+    await handover.saying("보임").fire("click");
+    expect(handover.saying("숨김")).not.toBeNull();
+    expect(said("card-approval")).toBe("승인 Run a command Ada 봇이 shell 사용을 요청했어요 To list the files 허용 거부");
+    expect(said("card-draft")).toBe("초안 Tea 받는 곳 kim@example.com 제목 Tea 종류 email Two boxes, please. 보내기 버리기");
+    expect(root.of("composer")[0].saying("보내기")).not.toBeNull();
+    // The other pages.
+    for (const [at, text] of [[1, "승인 봇이 기다리고 있는 승인, 질문, 초안이에요. 확인할 것이 없어요."], [2, "루틴 봇이 알아서 하는 일이에요. 새 루틴은 채팅이나 데스크톱에서 만들 수 있어요. 아직 루틴이 없어요."]] as [number, string][]) {
+      await root.of("nav-item")[at].fire("click");
+      expect(root.of("page")[at - 1].textContent).toBe(text);
+    }
+    await root.of("nav-item")[3].fire("click");
+    await app.settle();
+    expect(root.of("page")[2].textContent).toBe("기억 봇이 기억하는 내용이에요. 여기서는 볼 수만 있고, 수정은 데스크톱에서 해요. 공유 기억 Ada의 노트 아직 기억한 내용이 없어요.");
+    // Nothing that was drawn was asked for in vain.
+    expect([...app.i18n.state.missing]).toEqual([]);
+
+    // The toggle: System, 한국어, English. English at once, and kept on the device.
+    await root.of("nav-item")[0].fire("click");
+    root.of("composer-text")[0].value = "half a thought";
+    const pick = () => root.of("lang-pick")[0];
+    expect(pick().children.map((one: any) => [one.getAttribute("value"), one.textContent, one.getAttribute("selected") !== null])).toEqual([["system", "시스템", true], ["ko", "한국어", false], ["en", "English", false]]);
+    expect(pick().getAttribute("aria-label")).toBe("언어");
+    pick().value = "en";
+    await pick().fire("change");
+    expect([app.kept["nightherd.lang"], app.html.lang, app.i18n.state.locale]).toEqual(["en", "en", "en"]);
+    expect(root.of("nav-label").map((one: any) => one.textContent)).toEqual(["Chats", "Approvals", "Routines", "Memory"]);
+    expect(said("list")).toBe("Bots Ada claude · Not running Rooms Tea 2 members");
+    expect(said("browser-bar")).toBe("Browser Waiting for you Sign in · shop.example I'm done Close browser");
+    expect(said("card-approval")).toBe("approval Run a command Ada asks to use shell To list the files Allow Deny");
+    expect(said("card-draft")).toBe("draft Tea To kim@example.com Subject Tea Kind email Two boxes, please. Send Discard");
+    expect(root.of("handover-text")[0].getAttribute("placeholder")).toBe("Type into the page");
+    expect(pick().children[0].textContent).toBe("System");
+    // What was being written is still there.
+    expect(root.of("composer-text")[0].value).toBe("half a thought");
+    // Korean by choice, and then the browser's language again, with nothing kept.
+    pick().value = "ko";
+    await pick().fire("change");
+    expect([app.kept["nightherd.lang"], app.html.lang, said("card-approval")]).toEqual(["ko", "ko", "승인 Run a command Ada 봇이 shell 사용을 요청했어요 To list the files 허용 거부"]);
+    pick().value = "system";
+    await pick().fire("change");
+    expect(["nightherd.lang" in app.kept, app.html.lang, root.of("nav-label")[0].textContent]).toEqual([false, "ko", "채팅"]);
+    // The device stays paired through all of it.
+    expect(JSON.parse(app.kept["nightherd.device"]).token).toBe("nhd_made_up");
+  } finally {
+    await app.end();
+  }
+});
+
+test("a device that is not paired yet is asked for its code in its language, and can choose another there", async () => {
+  const korean = await pwaIn("ko-KR"), card = () => korean.root.of("pair-card")[0];
+  expect(card().textContent).toBe("Nightherd 이 기기를 데스크톱의 봇과 연결해요. 페어링 코드 기기 이름 이 기기 페어링 데스크톱에서 설정 → 연결된 기기를 열고 기기 페어링을 선택하거나, 터미널에서  nightherd-botd remote pair  명령을 실행해 주세요. 코드는 한 번만 쓸 수 있어요. 시스템 한국어 English");
+  // The code that was typed stays when the language changes.
+  const code = korean.root.all().find((one: any) => one.getAttribute("id") === "pair-code");
+  code.value = "ABCD-EFGH";
+  const pick = korean.root.of("lang-pick")[0];
+  pick.value = "en";
+  await pick.fire("change");
+  expect(card().textContent).toBe("Nightherd Connect this device to the bots on your desktop. Pairing code Device name Pair this device On desktop, open Settings → Connected Devices and choose Pair a device, or run  nightherd-botd remote pair . The code works once. System 한국어 English");
+  expect(korean.root.all().find((one: any) => one.getAttribute("id") === "pair-code").getAttribute("value")).toBe("ABCD-EFGH");
+  expect([korean.kept["nightherd.lang"], korean.html.lang]).toEqual(["en", "en"]);
+  expect([...korean.i18n.state.missing]).toEqual([]);
+  // A choice that was kept is the language the next time, whatever the browser's is.
+  const again = await pwaIn("ko-KR", { "nightherd.lang": "en" });
+  expect(again.root.saying("Pair this device")).not.toBeNull();
+  const chosen = await pwaIn("en-US", { "nightherd.lang": "ko" });
+  expect(chosen.root.saying("이 기기 페어링")).not.toBeNull();
+  // A device where nothing can be kept still switches.
+  const english = await pwaIn("en-US");
+  expect(english.root.saying("Pair this device")).not.toBeNull();
+});
+
+test("the web app's worker keeps a new shell apart from the one before, and a push without words is in the browser's language", async () => {
+  const worker = await readFile(new URL("../web/sw.js", import.meta.url), "utf8");
+  expect(worker).toMatch(/const CACHE = "nightherd-shell-v[2-9]\d*";/);
+  const body = async (language?: string) => {
+    const on: Record<string, Function> = {}, told: string[] = [];
+    const self = { addEventListener: (name: string, f: Function) => { on[name] = f; }, location: { origin: "http://100.101.102.103:7420" }, navigator: language ? { language } : undefined, registration: { showNotification: async (_: string, options: any) => { told.push(options.body); } } };
+    new Function("self", "caches", "fetch", "Response", "URL", worker)(self, {}, async () => ({}), {}, URL);
+    on.push({ data: null, waitUntil() {} });
+    on.push({ data: { json: () => ({ body: "An approval waits for you" }) }, waitUntil() {} });
+    return told;
+  };
+  expect(await body("ko-KR")).toEqual(["봇이 기다리고 있어요", "An approval waits for you"]);
+  expect(await body("en-US")).toEqual(["A bot is waiting for you", "An approval waits for you"]);
+  expect(await body()).toEqual(["A bot is waiting for you", "An approval waits for you"]);
+});
+
+// The language of the pages, and the Diagnostics page (Phase 28)
+
+const i18n = await import(new URL("bots/i18n.js", mods).href) as any;
+const diagnosticsModule = await import(new URL("bots/diagnostics.js", mods).href) as any;
+// Every test above reads English, whatever the machine that runs them speaks.
+i18n.setLocale("en");
+/** Runs `work` in Korean, and leaves English behind. */
+async function inKorean(work: () => any) {
+  i18n.setLocale("ko");
+  try { return await work(); } finally { i18n.setLocale("en"); }
+}
+
+test("the language follows the system, a saved choice goes before it, and NIGHTHERD_LANG before both", () => {
+  const { detectLocale } = i18n, none = { language: undefined };
+  expect(detectLocale({ env: { LANG: "ko_KR.UTF-8" }, navigator: none })).toBe("ko");
+  expect(detectLocale({ env: { LANG: "en_US.UTF-8" }, navigator: none })).toBe("en");
+  expect(detectLocale({ env: { LANG: "ja_JP.UTF-8" }, navigator: none })).toBe("en");
+  expect(detectLocale({ env: {}, navigator: none })).toBe("en");
+  // LC_ALL goes before LANG, and "C" says nothing.
+  expect(detectLocale({ env: { LC_ALL: "ko_KR.UTF-8", LANG: "en_US.UTF-8" }, navigator: none })).toBe("ko");
+  expect(detectLocale({ env: { LC_ALL: "C", LANG: "ko_KR.UTF-8" }, navigator: none })).toBe("ko");
+  // A browser has no environment.
+  expect(detectLocale({ env: {}, navigator: { language: "ko-KR" } })).toBe("ko");
+  expect(detectLocale({ env: {}, navigator: { language: "en-US" } })).toBe("en");
+  // "kok" (Konkani) is not Korean.
+  expect(detectLocale({ env: { LANG: "kok_IN.UTF-8" }, navigator: none })).toBe("en");
+  // What the window found out, and the person's choice before it.
+  expect(detectLocale({ env: {}, system: "ko-KR", navigator: none })).toBe("ko");
+  expect(detectLocale({ env: { LANG: "ko_KR.UTF-8" }, pref: "en", navigator: none })).toBe("en");
+  expect(detectLocale({ env: { LANG: "en_US.UTF-8" }, pref: "ko", navigator: none })).toBe("ko");
+  expect(detectLocale({ env: { LANG: "ko_KR.UTF-8" }, pref: "auto", navigator: none })).toBe("ko");
+  // The override wins over everything, and one that names no language is not one.
+  expect(detectLocale({ env: { NIGHTHERD_LANG: "en", LANG: "ko_KR.UTF-8" }, pref: "ko", navigator: none })).toBe("en");
+  expect(detectLocale({ env: { NIGHTHERD_LANG: "ko", LANG: "en_US.UTF-8" }, pref: "en", navigator: none })).toBe("ko");
+  expect(detectLocale({ env: { NIGHTHERD_LANG: "KO_kr", LANG: "en_US.UTF-8" }, navigator: none })).toBe("ko");
+  expect(detectLocale({ env: { NIGHTHERD_LANG: "xx", LANG: "ko_KR.UTF-8" }, navigator: none })).toBe("ko");
+});
+
+test("a text is found by its English, filled in, and falls back to English", async () => {
+  const { t, tIn, getLocale, setLocale, getPreference } = i18n;
+  expect(getLocale()).toBe("en");
+  expect(t("Re-run checks")).toBe("Re-run checks");
+  expect(t("{n} failed", { n: 2 })).toBe("2 failed");
+  // What is not filled in stays, and a context is never shown.
+  expect(t("{n} failed")).toBe("{n} failed");
+  expect(t("Open#verb")).toBe("Open");
+  expect(t("No such text {x}", { x: 1 })).toBe("No such text 1");
+  await inKorean(() => {
+    expect(getLocale()).toBe("ko");
+    expect(getPreference()).toBe("ko");
+    expect(t("Re-run checks")).toBe("다시 검사");
+    expect(t("{n} failed", { n: 2 })).toBe("2개 실패");
+    expect(t("Compact logs & clean attachments")).toBe("로그 압축 및 첨부 정리");
+    expect(t("No such text {x}", { x: 1 })).toBe("No such text 1");
+  });
+  expect(tIn("ko", "Diagnostics")).toBe("진단");
+  expect(tIn("en", "Diagnostics")).toBe("Diagnostics");
+  // "auto" follows the system again.
+  expect(setLocale("auto")).toBe(i18n.detectLocale());
+  expect(getPreference()).toBe("auto");
+  setLocale("en");
+});
+
+test("a Korean particle follows the sound of what is filled in", () => {
+  const { KO } = i18n.DICT.ko ? { KO: i18n.DICT.ko } : { KO: {} };
+  KO["__test {name} waits"] = "{name:이/가} 기다려요";
+  KO["__test to {name}"] = "{name:으로/로}";
+  KO["__test {a} and {b}"] = "{a:과/와} {b:을/를}";
+  try {
+    expect(i18n.tIn("ko", "__test {name} waits", { name: "철수" })).toBe("철수가 기다려요");
+    expect(i18n.tIn("ko", "__test {name} waits", { name: "민준" })).toBe("민준이 기다려요");
+    expect(i18n.tIn("ko", "__test {name} waits", { name: "Ada" })).toBe("Ada가 기다려요");
+    expect(i18n.tIn("ko", "__test {name} waits", { name: "Design" })).toBe("Design이 기다려요");
+    expect(i18n.tIn("ko", "__test {name} waits", { name: "bot 3" })).toBe("bot 3이 기다려요");
+    // 로 follows a vowel and ㄹ, 으로 every other consonant.
+    expect(["서울", "부산", "제주"].map((name) => i18n.tIn("ko", "__test to {name}", { name }))).toEqual(["서울로", "부산으로", "제주로"]);
+    expect(i18n.tIn("ko", "__test {a} and {b}", { a: "방", b: "봇" })).toBe("방과 봇을");
+    expect(i18n.tIn("ko", "__test {a} and {b}", { a: "채널", b: "루틴" })).toBe("채널과 루틴을");
+    expect(i18n.tIn("ko", "__test {a} and {b}", { a: "메모", b: "기기" })).toBe("메모와 기기를");
+  } finally {
+    for (const key of Object.keys(KO)) if (key.startsWith("__test")) delete KO[key];
+  }
+});
+
+test("every text the pages ask for has Korean that keeps what is filled in", async () => {
+  const { ko, en } = i18n.DICT, { readdir } = await import("node:fs/promises");
+  const names = (await readdir(new URL("bots/", mods))).filter((name) => name.endsWith(".js") && !/^(ko(\..*)?|i18n)\.js$/.test(name));
+  const asked = new Map<string, string>();
+  for (const name of names) {
+    const text = await read(`bots/${name}`);
+    for (const [, quote, body] of text.matchAll(/\btr\(\s*(["'])((?:\\.|(?!\1).)*)\1/g)) asked.set(JSON.parse(`"${quote === "'" ? body.replace(/"/g, '\\"').replace(/\\'/g, "'") : body}"`), name);
+    // What is filled in is named in braces, never put into the key itself.
+    expect([name, [...text.matchAll(/\btr\(\s*`[^`]*\$\{/g)].map((m) => m[0])]).toEqual([name, []]);
+  }
+  // Every file with words in it is wired.
+  expect(asked.size).toBeGreaterThan(600);
+  const vars = (text: string) => [...text.matchAll(/\{(\w+)(?::[^{}]*)?\}/g)].map((m) => m[1]).sort();
+  const missing = [...asked].filter(([key]) => typeof ko[key] !== "string" || !ko[key].trim()).map(([key, name]) => `${name}: ${key}`);
+  expect(missing).toEqual([]);
+  // English is the key itself, or has a text of its own: either way there is Korean for it.
+  for (const key of Object.keys(en)) expect([key, Boolean(ko[key]?.trim())]).toEqual([key, true]);
+  for (const [key, value] of Object.entries(ko) as [string, string][]) {
+    expect([key, typeof value === "string" && value.trim() !== ""]).toEqual([key, true]);
+    // What the English fills in, the Korean fills in too, and nothing else.
+    expect([key, [...new Set(vars(value))]]).toEqual([key, [...new Set(vars(key))]]);
+    // Korean is written in Hangul, but for names that are the same everywhere.
+    if (/[a-z]{3,} [a-z]{3,} [a-z]{3,}/.test(value.replace(/\{[^}]*\}|`[^`]*`/g, "")) && !/[가-힣]/.test(value)) throw new Error(`not Korean: ${key} → ${value}`);
+  }
+  for (const key of ["Overview", "Automations", "Channels", "Connectors", "Safety", "Remote", "Search", "Diagnostics", "Activity", "Library", "Memory", "Changes", "Files", "Allow", "Deny", "Send", "Discard", "Language"]) {
+    expect([key, /[가-힣]/.test(ko[key] ?? "")]).toEqual([key, true]);
+  }
+});
+
+test("the window asks the system for its language once, and every copy keeps what it said", async () => {
+  const { systemLocale } = i18n, asked: any[] = [];
+  const exec = (stdout: string) => async (command: string, args: string[]) => { asked.push([command, args.at(-1)]); return { code: 0, stdout, stderr: "" }; };
+  // NIGHTHERD_LANG, LC_ALL, LC_MESSAGES, LANG: the first that says something.
+  expect(await systemLocale(exec("\n\n\nko_KR.UTF-8\n"), "linux")).toBe("ko_KR.UTF-8");
+  expect(await systemLocale(exec("en\nko_KR.UTF-8\n\nko_KR.UTF-8\n"), "linux")).toBe("en");
+  expect(await systemLocale(exec("\nC\n\nko_KR.UTF-8\n"), "linux")).toBe("ko_KR.UTF-8");
+  expect(asked.at(-1)[0]).toBe("sh");
+  expect(asked.at(-1)[1]).not.toContain("defaults read");
+  // A Mac app from the Finder has no LANG.
+  expect(await systemLocale(exec("\n\n\n\nko_KR\n"), "macos")).toBe("ko_KR");
+  expect(asked.at(-1)[1]).toContain("defaults read -g AppleLocale");
+  expect(await systemLocale(exec("\r\nko-KR\r\n"), "windows")).toBe("ko-KR");
+  expect(asked.at(-1)[0]).toBe("powershell");
+  expect(await systemLocale(exec(""), "linux")).toBe(null);
+  expect(await systemLocale(async () => { throw new Error("cannot start sh"); }, "linux")).toBe(null);
+
+  // In a window: Korean once the system said so, kept for the next window, and no command of nightherd-botd's.
+  try {
+    const s = await open({ locale: "\n\n\nko_KR.UTF-8\n", props: { page: "diagnostics" }, answers: { doctor: ok(report), metrics: ok(week) } });
+    expect(s.data.get("bots.lang.system")).toBe("ko_KR.UTF-8");
+    expect(i18n.getLocale()).toBe("ko");
+    expect(s.text("bots-doctor-run")).toBe("다시 검사");
+    expect(s.calls.some((call: string[]) => call.some((arg) => arg.includes("LANG")))).toBe(false);
+    // The person chooses English, which every copy reads from what they share.
+    await s.click("bots-language-en");
+    expect(s.data.get("bots.lang")).toBe("en");
+    expect(s.text("bots-doctor-run")).toBe("Re-run checks");
+    await s.click("bots-language-ko");
+    expect(s.text("bots-doctor-run")).toBe("다시 검사");
+    expect(s.text("bots-language")).toContain("시스템 (자동) 한국어 English");
+    await s.click("bots-language-auto");
+    expect(s.data.get("bots.lang")).toBe("auto");
+    expect(s.text("bots-language")).toContain("이 컴퓨터의 언어를 따라요: 한국어");
+  } finally {
+    i18n.bind({ get: () => null, set() {} });
+    i18n.setLocale("en");
+  }
+});
+
+const check = (id: string, name: string, status: string, summary: string, detail: string | null = null, fix: string | null = null) => ({ id, name, status, summary, detail, fix });
+const report = {
+  status: "fail", checked_at: "2026-12-30T13:19:47.163Z", version: "0.1.0", home: "/home/me/.config/nightherd/bots",
+  checks: [
+    check("daemon", "Daemon", "warn", "not running", "Bots answer, routines run and channels are read only while it runs.", "nightherd-botd core ensure (and `nightherd-botd autostart on` to have it start at login)"),
+    check("home", "Home and permissions", "ok", "/home/me/.config/nightherd/bots: writable, its state is private to you"),
+    check("core", "herdr-core", "ok", "hc 0.9.1"),
+    check("harnesses", "Harnesses", "fail", "the program of ada is not found", "claude: not on the PATH", "install Claude Code, or give ada another harness"),
+    check("browser", "Browser", "ok", "/usr/bin/google-chrome, 0 open now"),
+    check("vault", "Vault", "ok", "2 secrets in an encrypted file in the home"),
+    check("storage", "Storage", "ok", "logs 3.1 MiB, files of chats 12 MiB, browser profiles 80 MiB"),
+    check("background", "Autostart and keep-awake", "ok", "autostart off, keep-awake off", "After a restart of the machine the daemon runs only once the app is opened.", "nightherd-botd autostart on"),
+    check("remote", "Remote gateway", "ok", "off, 0 paired devices"),
+    check("links", "Channels and connectors", "ok", "1 channel, 2 of 2 connectors connected"),
+    check("bots", "Bots", "ok", "2 bots"),
+  ],
+};
+const usage = (bot: string, more: object) => ({ bot, turns: 0, messages_sent: 0, messages_replied: 0, tool_calls: 0, subagent_runs: 0, routine_runs: 0, routine_failures: 0, browser_visits: 0, browser_screenshots: 0, browser_handovers: 0, log_bytes: 0, profile_bytes: 0, ...more });
+const week = {
+  days: 7, since: "2026-12-23T13:19:47.169Z", until: "2026-12-30T13:19:47.169Z",
+  bots: [usage("ada", { turns: 41, tool_calls: 1203, routine_runs: 9, browser_visits: 17, log_bytes: 3 * 1024 * 1024, profile_bytes: 80 * 1024 * 1024 }), usage("zed", { turns: 1, log_bytes: 512 })],
+  totals: {
+    turns: 42, messages_sent: 50, messages_replied: 44, room_messages: 3, tool_calls: 1203, subagent_runs: 4, routine_runs: 9, routine_failures: 1, browser_visits: 17, browser_screenshots: 5, browser_handovers: 2,
+    approvals: { asked: 12, approved: 9, denied: 2, timed_out: 1 }, drafts: { sent: 3, discarded: 1, pending: 2 }, log_bytes: 3 * 1024 * 1024 + 512, blob_bytes: 12 * 1024 * 1024, browser_bytes: 80 * 1024 * 1024,
+  },
+};
+
+test("Diagnostics shows each check of doctor with its state, and what to do about what is not fine", async () => {
+  const s = await open({ props: { page: "diagnostics" }, answers: { doctor: ok(report), metrics: ok(week) } });
+  expect(s.calls).toContainEqual(["doctor"]);
+  expect(s.calls).toContainEqual(["metrics", "--days", "7"]);
+  // All eleven, in the daemon's order, under the page's own names.
+  const names = ["Daemon", "Home and permissions", "herdr-core", "Programs for bots", "Browser", "Vault", "Storage", "Autostart and keep-awake", "Remote gateway", "Channels and connectors", "Bots"];
+  expect(find(s.draw(), "bots-doctor").children.map((row: any) => row.id)).toEqual(report.checks.map((one) => `bots-doctor-${one.id}`));
+  expect(report.checks.map((one) => textOf(find(s.draw(), `bots-doctor-${one.id}`)).split(one.summary)[0].trim().split(" ").slice(1).join(" "))).toEqual(names);
+  expect(report.checks.map((one) => s.text(`bots-doctor-${one.id}-status`))).toEqual(["Warn", "OK", "OK", "Fail", "OK", "OK", "OK", "OK", "OK", "OK", "OK"]);
+  expect(s.text("bots-doctor-verdict")).toBe("1 failed · 1 warning · 9 OK");
+  // A finding that is not fine has its detail and its fix; one that is fine keeps both to itself.
+  expect(s.text("bots-doctor-daemon")).toContain("not running Bots answer, routines run and channels are read only while it runs.");
+  expect(s.text("bots-doctor-daemon-fix")).toBe("Fix: nightherd-botd core ensure (and `nightherd-botd autostart on` to have it start at login)");
+  expect(s.text("bots-doctor-harnesses-fix")).toBe("Fix: install Claude Code, or give ada another harness");
+  expect(find(s.draw(), "bots-doctor-background-fix")).toBe(null);
+  expect(s.text("bots-doctor-background")).toBe("OK Autostart and keep-awake autostart off, keep-awake off");
+  // Asked again on a press, and what changed shows.
+  const before = s.calls.filter((call: string[]) => call[0] === "doctor").length;
+  s.answers.doctor = ok({ ...report, status: "ok", checks: report.checks.map((one) => ({ ...one, status: "ok" })) });
+  expect(s.text("bots-doctor-run")).toBe("Re-run checks");
+  await s.click("bots-doctor-run");
+  expect(s.calls.filter((call: string[]) => call[0] === "doctor").length).toBe(before + 1);
+  expect(s.text("bots-doctor-verdict")).toBe("All 11 checks passed");
+  expect(find(s.draw(), "bots-doctor-daemon-fix")).toBe(null);
+  // A check of a newer daemon keeps the daemon's name for it.
+  s.answers.doctor = ok({ ...report, checks: [check("clock", "System clock", "warn", "off by 4 minutes", null, "turn on network time")] });
+  await s.click("bots-doctor-run");
+  expect(s.text("bots-doctor-clock")).toBe("Warn System clock off by 4 minutes Fix: turn on network time");
+  // What cannot be asked says why, and what was found before stays.
+  s.answers.doctor = no("failed", "the daemon's report cannot be read");
+  await s.click("bots-doctor-run");
+  expect(s.text()).toContain("Couldn't run the checks: the daemon's report cannot be read");
+  expect(s.text("bots-doctor-clock")).toContain("System clock");
+});
+
+test("Diagnostics counts the last week, for all bots and for each", async () => {
+  const s = await open({ props: { page: "diagnostics" }, answers: { doctor: ok(report), metrics: ok(week) } });
+  expect(s.text()).toContain("Last 7 days");
+  expect(s.text("bots-metrics-turns")).toBe("Turns 42 50 messages in, 44 answers");
+  expect(s.text("bots-metrics-tools")).toBe("Tool calls 1,203 4 subagent runs");
+  expect(s.text("bots-metrics-approvals")).toBe("Approvals 12 9 approved, 2 denied, 1 timed out");
+  expect(s.text("bots-metrics-drafts")).toBe("Drafts 4 3 sent, 1 discarded, 2 waiting");
+  expect(s.text("bots-metrics-routines")).toBe("Routine runs 9 1 failed");
+  expect(s.text("bots-metrics-browser")).toBe("Browser visits 17 5 screenshots, 2 handovers");
+  // Each bot by its name, one that is gone by its id.
+  expect(s.text("bots-metrics-head")).toBe("Bot Turns Tool calls Routine runs Browser visits Logs Browser profile");
+  expect(s.text("bots-metrics-bot-ada")).toBe("Ada 41 1,203 9 17 3.0 MB 80 MB");
+  expect(s.text("bots-metrics-bot-zed")).toBe("zed 1 0 0 0 512 B 0 B");
+  // What is on the disk now.
+  expect(s.text("bots-storage-sizes")).toBe("Logs 3.0 MB Attachments 12 MB Browser profiles 80 MB");
+  // Nothing done: no table, and no failure is said in words.
+  const idle = await open({ props: { page: "diagnostics" }, answers: { doctor: ok(report), metrics: ok({ ...week, bots: [], totals: { ...week.totals, routine_failures: 0 } }) } });
+  expect(find(idle.draw(), "bots-metrics-bots")).toBe(null);
+  expect(idle.text()).toContain("No bot has done anything in this time.");
+  expect(idle.text("bots-metrics-routines")).toBe("Routine runs 9 none failed");
+  const { tiles, disk } = diagnosticsModule;
+  expect(tiles({}).map((one: any) => one.value)).toEqual(["0", "0", "0", "0", "0", "0"]);
+  expect(disk(null).map((one: any) => one.value)).toEqual(["0 B", "0 B", "0 B"]);
+});
+
+test("Diagnostics compacts on a press, once, and says what that gave back", async () => {
+  let let_go: Function = () => {};
+  const result = { forced: false, logs: [{ log: "messages", id: "ada", bytes_before: 9000000, bytes_after: 1000000, lines_before: 9000, lines_after: 1000, trimmed: 8000 }], blobs: { blobs: 3, blob_bytes: 5000000, inbox_files: 1, inbox_bytes: 200, waiting: 2 }, problems: ["rooms/design: in use"], reclaimed_bytes: 13 * 1024 * 1024, reclaimed_files: 4 };
+  const s = await open({ props: { page: "diagnostics" }, answers: { doctor: ok(report), metrics: ok(week), compact: () => new Promise((done) => { let_go = () => done(ok(result)); }) } });
+  expect(s.text("bots-compact")).toBe("Compact logs & clean attachments");
+  expect(find(s.draw(), "bots-compact-result")).toBe(null);
+  const counted = () => s.calls.filter((call: string[]) => call[0] === "metrics").length, was = counted();
+  find(s.draw(), "bots-compact").click({}, s.cx);
+  await s.settle();
+  // Under way: the button says so and takes no second press.
+  expect(s.text("bots-compact")).toBe("Cleaning up…");
+  expect(find(s.draw(), "bots-compact").click).toBeUndefined();
+  s.answers.metrics = ok({ ...week, totals: { ...week.totals, log_bytes: 1024 * 1024, blob_bytes: 7 * 1024 * 1024 } });
+  let_go();
+  await s.settle();
+  // Without --force: what is too new stays, and the page says so.
+  expect(s.calls.filter((call: string[]) => call[0] === "compact")).toEqual([["compact"]]);
+  expect(s.waits).toContainEqual(["compact", 180000]);
+  expect(s.text("bots-compact-result")).toBe("Reclaimed 13 MB: 1 logs compacted, 4 attachments removed. 2 unused attachments are too new to remove yet. rooms/design: in use");
+  // The sizes are measured again.
+  expect(counted()).toBe(was + 1);
+  expect(s.text("bots-storage-sizes")).toBe("Logs 1.0 MB Attachments 7.0 MB Browser profiles 80 MB");
+  expect(s.text("bots-compact")).toBe("Compact logs & clean attachments");
+  // Nothing to do is said as that, and a refusal as why.
+  expect(diagnosticsModule.reclaimed({ logs: [], blobs: { waiting: 0 }, reclaimed_bytes: 0, reclaimed_files: 0 })).toEqual(["Nothing to clean up: the logs are short and every attachment is in use."]);
+  s.answers.compact = no("busy", "a compaction is under way");
+  await s.click("bots-compact");
+  expect(s.text("bots-compact-error")).toBe("Couldn't clean up: a compaction is under way");
+  expect(find(s.draw(), "bots-compact-result")).toBe(null);
+});
+
+test("Diagnostics is a page of the navigation, in Korean where that is the language, and says where to get a daemon that is missing", async () => {
+  const s = await open({ props: { page: "diagnostics" }, answers: { doctor: ok(report), metrics: ok(week) } });
+  expect(s.data.get("bots.at") ?? { kind: "page", id: "diagnostics" }).toMatchObject({ kind: "page", id: "diagnostics" });
+  expect(s.text()).toContain("Diagnostics");
+  await inKorean(() => {
+    const text = s.text();
+    for (const word of ["개요", "자동화", "커넥터", "안전", "원격", "검색", "진단", "언어", "상태 점검", "다시 검사", "최근 7일", "저장 공간", "로그 압축 및 첨부 정리"]) expect([word, text.includes(word)]).toEqual([word, true]);
+    expect(report.checks.map((one) => s.text(`bots-doctor-${one.id}-status`))).toEqual(["주의", "정상", "정상", "실패", "정상", "정상", "정상", "정상", "정상", "정상", "정상"]);
+    expect(s.text("bots-doctor-verdict")).toBe("1개 실패 · 1개 주의 · 9개 정상");
+    expect(s.text("bots-doctor-daemon-fix")).toBe("해결 방법: nightherd-botd core ensure (and `nightherd-botd autostart on` to have it start at login)");
+    expect(s.text("bots-metrics-approvals")).toBe("승인 요청 12 승인 9 · 거부 2 · 시간 초과 1");
+    expect(s.text("bots-metrics-head")).toBe("봇 턴 도구 호출 루틴 실행 브라우저 방문 로그 브라우저 프로필");
+    expect(s.text("bots-storage-sizes")).toBe("로그 3.0 MB 첨부 파일 12 MB 브라우저 프로필 80 MB");
+  });
+  // No daemon: where one comes from, the release's installer before a build.
+  const missing = () => { throw new Error("cannot start nightherd-botd: not found"); };
+  const none = await open({ props: { page: "diagnostics" }, answers: { status: missing, overview: missing, doctor: missing, metrics: missing } });
+  const text = none.text();
+  expect(text).toContain("nightherd-botd is not installed");
+  expect(text).toContain("install.sh");
+  expect(text).toContain("install.ps1");
+  expect(text).toContain("cargo install --locked --path crates/herdr-bot-daemon");
 });

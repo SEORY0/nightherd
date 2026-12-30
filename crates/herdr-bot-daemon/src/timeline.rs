@@ -29,6 +29,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::compact::{self, Policy, Trimmed};
 use crate::events::Events;
 use crate::files::{read_lines, write_atomic, write_copy};
 use crate::guard;
@@ -232,6 +233,18 @@ fn said(conv: &str, author: &str, kind: Kind, body: &Value) -> bool {
     theirs && matches!(kind, Kind::Text | Kind::Attachment | Kind::Card | Kind::Choice | Kind::Approval | Kind::Draft)
 }
 
+/// Whether an entry still waits for somebody, so that it stays however old
+/// it is: a message that is not delivered, a tool that runs, an approval, a
+/// question, a draft or a handover of a browser that nobody decided yet.
+fn waits(entry: &Entry) -> bool {
+    let body = &entry.body;
+    let state = |value: &Value, waiting: &[&str]| value.as_str().is_some_and(|state| waiting.contains(&state));
+    state(&body["delivery"], &["queued", "delivering"])
+        || state(&body["status"], &["running"])
+        || state(&body["state"], &["pending", "open", "waiting", "sending", "unsure"])
+        || state(&body["browser_handover"]["state"], &["waiting"])
+}
+
 impl Timeline {
     pub fn open(dir: PathBuf, events: Arc<Events>) -> Self {
         Self {
@@ -274,6 +287,8 @@ impl Timeline {
                 let seq = line["seq"].as_u64().unwrap_or_default();
                 known.next_seq = known.next_seq.max(seq + 1);
                 known.mirrored = known.mirrored.max(line["src"].as_u64().unwrap_or_default());
+                // The marker of a compaction: what was said last may be in the part that went.
+                known.last_said = known.last_said.max(line["compacted"]["last_said"].as_u64().unwrap_or_default());
                 if line.get("id").is_some() {
                     let entry: Entry = serde_json::from_value(line)?;
                     if said(conv, &entry.author, entry.kind, &entry.body) {
@@ -547,6 +562,123 @@ impl Timeline {
         }
         self.events.redact(conv, id, &SAID);
         Ok(())
+    }
+
+    /// Makes the conversation's file shorter (see `compact`): every update is
+    /// folded into its entry, and entries that are older than the policy
+    /// keeps, and wait for nobody, go. A first line says what went, and
+    /// keeps the numbers that the lines after it go on from. With `force`
+    /// also a file that is not over the policy's limits. None when there was
+    /// nothing to do. Nobody is told: what a chat has loaded stays as it is.
+    pub fn compact(&self, conv: &str, now: u64, policy: &Policy, force: bool) -> io::Result<Option<Trimmed>> {
+        let mut index = self.state.lock().unwrap();
+        let path = self.path(conv)?;
+        if !path.exists() || !(force || compact::over(&path, policy)) {
+            return Ok(None);
+        }
+        let known = *self.conv(&mut index, conv)?;
+        let (bytes_before, lines_before) = compact::measure(&path)?;
+        // Each entry as it is now, with the store's line that it mirrors.
+        let mut entries: Vec<(Entry, Option<u64>)> = Vec::new();
+        let mut places: HashMap<String, usize> = HashMap::new();
+        let (mut mirrored, mut before, mut folded) = (known.mirrored, Value::Null, 0u64);
+        read_lines(&path, |raw| {
+            let line: Value = serde_json::from_slice(raw)?;
+            mirrored = mirrored.max(line["src"].as_u64().unwrap_or_default());
+            if line.get("compacted").is_some() {
+                before = line["compacted"].clone();
+            } else if let Some(id) = line["update"].as_str() {
+                folded += 1;
+                let Some((entry, _)) = places.get(id).map(|place| &mut entries[*place]) else {
+                    return Ok(());
+                };
+                if let (Some(body), Some(patch)) = (entry.body.as_object_mut(), line["body"].as_object()) {
+                    body.extend(patch.clone());
+                }
+                entry.updated_at = line["at"].as_str().map(str::to_owned);
+            } else if line.get("id").is_some() {
+                let src = line["src"].as_u64();
+                let entry: Entry = serde_json::from_value(line)?;
+                places.insert(entry.id.clone(), entries.len());
+                entries.push((entry, src));
+            } else {
+                // A mark of a line that shows as nothing: the marker keeps how far the store is mirrored.
+                folded += 1;
+            }
+            Ok(())
+        })?;
+        for (entry, _) in &mut entries {
+            if let Some(body) = entry.body.as_object_mut().filter(|body| body.get("deleted") == Some(&json!(true))) {
+                SAID.iter().for_each(|key| drop(body.remove(*key)));
+            }
+        }
+        let cutoff = now.saturating_sub(policy.keep_ms);
+        let newest = entries.len().saturating_sub(policy.keep_entries);
+        let recent = |entry: &Entry| {
+            let at = entry.updated_at.as_deref().unwrap_or(&entry.at);
+            // What does not say when it was is not taken for old.
+            crate::time::parse(at).is_none_or(|at| at >= cutoff)
+        };
+        let (mut kept, mut gone): (Vec<_>, Vec<_>) = (Vec::new(), Vec::new());
+        for (place, (entry, src)) in entries.into_iter().enumerate() {
+            match place >= newest || recent(&entry) || waits(&entry) {
+                true => kept.push((entry, src)),
+                false => gone.push(entry),
+            }
+        }
+        if gone.is_empty() && folded == 0 {
+            return Ok(None);
+        }
+        let total = before["trimmed_total"].as_u64().unwrap_or_default() + gone.len() as u64;
+        let first_at = before["first_at"].as_str().or(gone.first().map(|entry| entry.at.as_str()));
+        let through = gone.iter().max_by_key(|entry| entry.seq);
+        let marker = json!({
+            "seq": known.next_seq.saturating_sub(1),
+            "src": mirrored,
+            "compacted": {
+                "at": crate::time::rfc3339(now),
+                "trimmed": gone.len(),
+                "trimmed_total": total,
+                "first_at": first_at,
+                "through_at": through.map(|entry| entry.at.as_str()).or(before["through_at"].as_str()),
+                "through_seq": through.map(|entry| entry.seq).or(before["through_seq"].as_u64()),
+                "last_said": known.last_said,
+            },
+        });
+        let mut text = format!("{marker}\n").into_bytes();
+        for (entry, src) in &kept {
+            let mut line = serde_json::to_value(entry)?;
+            if let Some(src) = src {
+                line["src"] = json!(src);
+            }
+            text.extend_from_slice(format!("{line}\n").as_bytes());
+        }
+        write_atomic(&path, &text)?;
+        Ok(Some(Trimmed {
+            log: "timeline",
+            id: conv.to_owned(),
+            bytes_before,
+            bytes_after: text.len() as u64,
+            lines_before,
+            lines_after: kept.len() as u64 + 1,
+            trimmed: gone.len() as u64,
+        }))
+    }
+
+    /// What the marker of the last compaction says of the part that went:
+    /// `trimmed_total`, `first_at`, `through_at`. Null for a file that never was compacted.
+    pub fn compacted(&self, conv: &str) -> Value {
+        let _index = self.state.lock().unwrap();
+        let mut found = Value::Null;
+        let Ok(path) = self.path(conv) else { return found };
+        let _ = read_lines(&path, |raw| {
+            let line: Value = serde_json::from_slice(raw)?;
+            if line.get("compacted").is_some() {
+                found = line["compacted"].clone();
+            }
+            Ok(())
+        });
+        found
     }
 
     /// How long the conversation's file is and when it last changed: for
@@ -1121,4 +1253,78 @@ mod tests {
         assert!(was_cut);
         assert_eq!(cut.as_str().unwrap().chars().count(), 21);
     }
+    #[test]
+    fn a_compacted_timeline_folds_its_updates_and_keeps_what_is_new_or_waits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conv = "bot:ada";
+        let old = "2026-01-01T00:00:00.000Z";
+        let now = crate::time::parse("2026-03-01T00:00:00.000Z").unwrap();
+        let new = "2026-02-27T00:00:00.000Z";
+        let policy = Policy { keep_entries: 2, keep_ms: 30 * 24 * 60 * 60 * 1000, ..Policy::default() };
+        let (tool_id, approval_id, last_seq);
+        {
+            let timeline = timeline(tmp.path());
+            for n in 0..10 {
+                timeline.append(conv, text(if n % 2 == 0 { "user" } else { "bot:ada" }, &format!("old {n}")), old).unwrap();
+            }
+            // Something that still waits for the person, from long ago.
+            let asks = NewEntry { kind: Kind::Approval, body: json!({ "tool": "Bash", "state": "pending" }), ..text("bot:ada", "") };
+            approval_id = timeline.append(conv, asks, old).unwrap().id;
+            // A line of the store that shows as nothing: only how far it is mirrored.
+            timeline.mark(conv, 41).unwrap();
+            let tool = NewEntry { kind: Kind::Tool, body: json!({ "name": "Bash", "status": "running" }), ..text("bot:ada", "") };
+            tool_id = timeline.append(conv, tool, new).unwrap().id;
+            timeline.update(conv, &tool_id, json!({ "status": "done", "output": "made" }), new).unwrap();
+            timeline.append(conv, text("bot:ada", "new 1"), new).unwrap();
+            last_seq = timeline.append(conv, text("user", "new 2"), new).unwrap().seq;
+            timeline.see(conv, Some(3), new).unwrap();
+            // Short as it is, it is left alone unless that is asked for.
+            assert_eq!(timeline.compact(conv, now, &policy, false).unwrap(), None);
+            let trimmed = timeline.compact(conv, now, &policy, true).unwrap().unwrap();
+            assert_eq!((trimmed.log, trimmed.id.as_str(), trimmed.trimmed), ("timeline", conv, 10));
+            assert_eq!((trimmed.lines_before, trimmed.lines_after), (16, 5));
+            assert!(trimmed.bytes_after < trimmed.bytes_before);
+            // Nothing to do a second time.
+            assert_eq!(timeline.compact(conv, now, &policy, true).unwrap(), None);
+        }
+        let path = tmp.path().join("timeline/bot-ada.jsonl");
+        let file = fs::read_to_string(&path).unwrap();
+        let marker: Value = serde_json::from_str(file.lines().next().unwrap()).unwrap();
+        assert_eq!(marker["compacted"]["trimmed_total"], 10);
+        assert_eq!(marker["compacted"]["first_at"], old);
+        assert_eq!(marker["compacted"]["through_seq"], 10);
+        assert_eq!((marker["seq"].as_u64(), marker["src"].as_u64()), (Some(last_seq), Some(41)));
+        assert!(!file.contains("\"update\"") && !file.contains("old 4"));
+        // Read anew, as after a restart: what waits and what is new is there, as it was.
+        let timeline = timeline(tmp.path());
+        let entries = timeline.entries(conv).unwrap();
+        let ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, [approval_id.as_str(), tool_id.as_str(), "e-15", "e-16"]);
+        assert_eq!(entries[0].body["state"], "pending");
+        assert_eq!((&entries[1].body["status"], &entries[1].body["output"], entries[1].updated_at.as_deref()), (&json!("done"), &json!("made"), Some(new)));
+        assert_eq!(entries[1].seq, 13);
+        // The numbers go on from where they were, the store is mirrored as far as before, and what was seen stays seen.
+        assert_eq!(timeline.mirrored(conv), 41);
+        let (seen, last) = timeline.marks(&[conv.to_owned()]);
+        assert_eq!((seen[conv], last[conv]), (3, 15));
+        let next = timeline.append(conv, text("bot:ada", "after"), new).unwrap();
+        assert_eq!((next.seq, next.id.as_str()), (last_seq + 1, "e-17"));
+        // What waits can still be decided.
+        timeline.update(conv, &approval_id, json!({ "state": "allowed" }), new).unwrap();
+        assert_eq!(timeline.get(conv, &approval_id).unwrap().unwrap().body["state"], "allowed");
+        assert_eq!(timeline.compacted(conv)["trimmed_total"], 10);
+
+        // What was said last is not forgotten with the entry that said it.
+        let quiet = "bot:bob";
+        timeline.append(quiet, text("bot:bob", "long ago"), old).unwrap();
+        for n in 0..3 {
+            timeline.append(quiet, text("user", &format!("mine {n}")), old).unwrap();
+        }
+        let none = Policy { keep_entries: 1, ..policy.clone() };
+        assert_eq!(timeline.compact(quiet, now, &none, true).unwrap().unwrap().trimmed, 3);
+        let again = self::timeline(tmp.path());
+        assert_eq!(again.marks(&[quiet.to_owned()]).1[quiet], 1);
+        assert_eq!(again.entries(quiet).unwrap().len(), 1);
+    }
+
 }

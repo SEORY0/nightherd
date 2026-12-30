@@ -55,6 +55,8 @@ mod drafts;
 mod identity;
 mod jobs;
 mod knowledge;
+mod maintenance;
+mod observe;
 mod memory;
 mod overview;
 mod questions;
@@ -165,6 +167,9 @@ pub struct ServiceOptions {
     pub awake: Option<Hold>,
     /// Whether work for a repository with this remote can go to the cloud.
     pub cloud_remote: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    /// Whether everybody can read the repository of such a remote: work for a
+    /// public one does not go to the cloud unless the person named it.
+    pub cloud_visibility: Box<dyn Fn(&str) -> crate::cloud::Visibility + Send + Sync>,
     /// Whether this process keeps sessions for the bots that run without a
     /// terminal. A command that stands in for the daemon does not: they would
     /// end with it.
@@ -212,6 +217,8 @@ pub struct ServiceOptions {
     pub connector_endpoints: Arc<crate::connectors::builtin::Overrides>,
     /// How the bots' browsers are run: which Chrome, and whether with a window.
     pub browser: crate::browser::BrowserOptions,
+    /// When the logs of conversations are compacted, and what is left of them.
+    pub compact: crate::compact::Policy,
 }
 
 pub type Harnesses = Box<
@@ -238,6 +245,7 @@ impl Default for ServiceOptions {
             adapter: Box::new(Messenger::adapter),
             awake: None,
             cloud_remote: Box::new(crate::cloud::on_github),
+            cloud_visibility: Box::new(crate::cloud::visibility),
             sessions: true,
             harnesses: Box::new(harness::registry::list),
             session_env: BTreeMap::new(),
@@ -253,6 +261,7 @@ impl Default for ServiceOptions {
             connector_idle: Duration::from_secs(10 * 60),
             connector_endpoints: Arc::new(crate::connectors::builtin::overrides_from_env()),
             browser: crate::browser::BrowserOptions::default(),
+            compact: crate::compact::Policy::default(),
         }
     }
 }
@@ -439,6 +448,12 @@ pub struct Service {
     browser: crate::browser::BrowserManager,
     /// In which turn a bot took a page in, and the handovers under way.
     browsing: browser::Browsing,
+    /// When the logs are next looked at for compacting (see `maintenance`). 0 before the first look.
+    maintenance_due_ms: AtomicU64,
+    /// That is under way.
+    maintaining: AtomicBool,
+    /// When this was opened, for how long the daemon has run (see `doctor`).
+    opened_ms: u64,
 }
 
 impl Service {
@@ -468,8 +483,11 @@ impl Service {
         let vault = crate::vault::Vault::new(home, options.vault);
         let browser = crate::browser::BrowserManager::new(home, options.browser.clone());
         let service = Self {
+            opened_ms: (options.clock)(),
             browser,
             browsing: browser::Browsing::default(),
+            maintenance_due_ms: AtomicU64::new(0),
+            maintaining: AtomicBool::new(false),
             audit: crate::audit::Audit::new(home),
             vault,
             home: home.clone(),
@@ -596,6 +614,9 @@ impl Service {
             "activity" => self.activity(params),
             "settings.show" => params.only(&[]).and_then(|()| Ok(json!({ "settings": self.settings_json()? }))),
             "settings.update" => self.settings_update(params),
+            "maintenance.compact" => self.maintenance_compact(params),
+            "doctor.run" => self.doctor_run(params),
+            "metrics.summary" => self.metrics_summary(params),
             "bot.create" => self.bot_create(params),
             "bot.list" => self.bot_list(),
             "bot.show" => self.bot_show(params),
@@ -815,7 +836,7 @@ impl Service {
 
     /// Fields left out stay; null clears `primary` and `coding_agent`.
     fn settings_update(&self, params: Params) -> Reply {
-        params.only(&["keep_awake", "primary", "coding_agent", "coding_autonomy", "projects", "coding_packs", "coding_cloud", "embedder", "summaries", "subagents", "caller"])?;
+        params.only(&["keep_awake", "primary", "coding_agent", "coding_autonomy", "projects", "coding_packs", "coding_cloud", "coding_cloud_public", "embedder", "summaries", "subagents", "caller"])?;
         self.person_only(&params)?;
         let _store = self.store();
         let mut settings = Settings::load(&self.home)?;
@@ -837,6 +858,20 @@ impl Service {
         }
         if params.has("coding_cloud") {
             settings.coding.cloud = params.flag("coding_cloud")?;
+        }
+        // Public repositories that work may go to the cloud for all the same, each as `owner/repo`.
+        if let Some(named) = params.optional::<Vec<String>>("coding_cloud_public")? {
+            let mut repos = Vec::new();
+            for name in named {
+                let repo = crate::cloud::repo_of(&format!("https://github.com/{}", name.trim())).filter(|_| !name.contains("://"));
+                let Some(repo) = repo else {
+                    return Err(ServiceError::new("invalid", format!("{name:?} is not the name of a repository on GitHub: it is <owner>/<repo>")));
+                };
+                if !repos.contains(&repo) {
+                    repos.push(repo);
+                }
+            }
+            settings.coding.cloud_public = repos;
         }
         if let Some(projects) = params.optional("projects")? {
             settings.coding.projects = projects;
@@ -2421,6 +2456,7 @@ impl Service {
             self.answers_all();
             self.work_tend();
             self.background_tend();
+            self.maintenance_tend();
             let waiting = self.store().pending_bots();
             for bot in waiting {
                 if self.flushing.taken(&bot) {

@@ -1,5 +1,7 @@
 // What the daemon's records mean for the screen. No UI and no calls here.
 
+import { tr } from "./i18n.js";
+
 const FENCE = /^\s*(`{3,}|~{3,})\s*(.*)$/;
 const TOOL = /^tool(?:[-_ ]?(?:call|use|result))?(?:[:\s]+(.*))?$/i;
 
@@ -53,7 +55,7 @@ export function fromRoom(message) {
 }
 
 /** Where the work of a job from the cloud is, once that is over; null before, and for other jobs. */
-export const workedOn = (cloud) => (cloud?.branch ? `Its work is on GitHub, in the branch ${cloud.branch}.` : null);
+export const workedOn = (cloud) => (cloud?.branch ? tr("Its work is on GitHub, in the branch {branch}.", { branch: cloud.branch }) : null);
 
 /** A subagent's end as the bot was told it: what it is about and what came of it; null for other messages. */
 export function fromTask(message) {
@@ -61,7 +63,7 @@ export function fromTask(message) {
   const text = message.text ?? "";
   try {
     const end = JSON.parse(text.slice(text.indexOf("```json\n") + 8, text.lastIndexOf("\n```")));
-    const how = end.state === "done" ? "" : `**${end.state === "stopped" ? "Stopped" : "Failed"}**${end.error ? `: ${end.error}` : ""}`;
+    const how = end.state === "done" ? "" : `**${end.state === "stopped" ? tr("Stopped") : tr("Failed")}**${end.error ? `: ${end.error}` : ""}`;
     return { title: end.title ?? "", task: end.id ?? null, text: [how, end.report, workedOn(end.cloud)].filter(Boolean).join("\n\n") || text, coding: /^\[(?:nightherd|herdr subagent)\] The coding agent/.test(text), cloud: end.cloud };
   } catch {
     return { title: "", text };
@@ -74,7 +76,7 @@ export function fromAnswer(message) {
   const text = message.text ?? "";
   try {
     const { asked, answer, error } = JSON.parse(text.slice(text.indexOf("```json\n") + 8, text.lastIndexOf("\n```")));
-    return { title: asked ?? "", text: answer ?? `**No answer**${error ? `: ${error}` : ""}` };
+    return { title: asked ?? "", text: answer ?? `**${tr("No answer")}**${error ? `: ${error}` : ""}` };
   } catch {
     return { title: "", text };
   }
@@ -129,24 +131,25 @@ export const runsApart = (harness) => Boolean(harness?.structured) && harness.ve
 
 /** How a stop went, as the daemon answers it: `bad` unless it confirms that all of it has stopped, and then what remains is said. */
 export function stopSaid(report) {
-  const count = (n, one, many) => (n > 0 ? `${n} ${n === 1 ? one : many}` : null);
-  const parts = [count(report?.turns, "turn", "turns"), count(report?.tasks, "job", "jobs"), count(report?.runs, "routine run", "routine runs"), count(report?.messages, "waiting message", "waiting messages")].filter(Boolean);
-  const done = parts.length ? `Stopped: ${parts.join(", ")}.` : "Nothing was running.";
+  const count = (n, said) => (n > 0 ? said(n) : null);
+  const parts = [count(report?.turns, (n) => (n === 1 ? tr("1 turn") : tr("{n} turns", { n }))), count(report?.tasks, (n) => (n === 1 ? tr("1 job") : tr("{n} jobs", { n }))),
+    count(report?.runs, (n) => (n === 1 ? tr("1 routine run") : tr("{n} routine runs", { n }))), count(report?.messages, (n) => (n === 1 ? tr("1 waiting message") : tr("{n} waiting messages", { n })))].filter(Boolean);
+  const done = parts.length ? tr("Stopped: {what}.", { what: parts.join(", ") }) : tr("Nothing was running.");
   const left = (report?.remaining ?? []).map((one) => {
-    const what = one.kind === "turn" ? `the turn of @${one.bot}` : `${one.kind === "cloud_task" ? "the job in the cloud" : "the job"} ${one.title || one.id || ""}`.trimEnd();
+    const what = one.kind === "turn" ? tr("the turn of @{bot}", { bot: one.bot }) : `${one.kind === "cloud_task" ? tr("the job in the cloud") : tr("the job")} ${one.title || one.id || ""}`.trimEnd();
     return one.why ? `${what} (${one.why})` : what;
   });
   if (report?.stopped === true && !left.length) return { text: done, bad: false };
-  return { text: `${parts.length ? `${done} ` : ""}Not confirmed as stopped: ${left.join("; ") || "the daemon did not say what"}.`, bad: true };
+  return { text: `${parts.length ? `${done} ` : ""}${tr("Not confirmed as stopped: {what}.", { what: left.join("; ") || tr("the daemon did not say what") })}`, bad: true };
 }
 
 /** What the daemon tells the person in a bot's chat: a name for it, and its words without the mark that it is the daemon's. */
 export function noticeOf(text) {
   const said = String(text ?? "").replace(/^\[nightherd\]\s*/, "");
-  if (/ now runs without a terminal\b/.test(said)) return { title: "Runs without a terminal now", text: said, bad: false };
-  if (/\bNot confirmed as stopped:/.test(said)) return { title: "Not everything stopped", text: said, bad: true };
-  if (/\b(Stopped: |Nothing was running\.)/.test(said)) return { title: "Stopped", text: said, bad: false };
-  return { title: "A note", text: said, bad: false };
+  if (/ now runs without a terminal\b/.test(said)) return { title: tr("Runs without a terminal now"), text: said, bad: false };
+  if (/\bNot confirmed as stopped:/.test(said)) return { title: tr("Not everything stopped"), text: said, bad: true };
+  if (/\b(Stopped: |Nothing was running\.)/.test(said)) return { title: tr("Stopped"), text: said, bad: false };
+  return { title: tr("A note"), text: said, bad: false };
 }
 
 /** Whether a question with options still waits for the person. */
@@ -199,8 +202,8 @@ export function items(entries) {
 }
 
 const REASONS = {
-  hop_limit: (room) => `the hop limit${room ? ` of ${room.max_hops}` : ""} is reached`,
-  turn_limit: (room) => `the limit of replies per turn${room ? ` (${room.max_replies_per_turn})` : ""} is reached`,
+  hop_limit: (room) => (room ? tr("the hop limit of {n} is reached", { n: room.max_hops }) : tr("the hop limit is reached")),
+  turn_limit: (room) => (room ? tr("the limit of replies per turn ({n}) is reached", { n: room.max_replies_per_turn }) : tr("the limit of replies per turn is reached")),
 };
 
 /** What a person should know about who a room message did not reach. */
@@ -210,9 +213,9 @@ export function notices(message, room) {
     if (target.state === "blocked") (blocked[target.reason] ??= []).push(`@${target.bot}`);
   }
   const lines = Object.entries(blocked).map(([reason, bots]) =>
-    `Loop guard: ${bots.join(", ")} not asked, ${REASONS[reason]?.(room) ?? reason}`);
+    tr("Loop guard: {bots} not asked, {why}", { bots: bots.join(", "), why: REASONS[reason]?.(room) ?? reason }));
   const unknown = message.mentions?.unknown ?? [];
-  if (unknown.length) lines.push(`Not in this room: ${unknown.map((name) => `@${name}`).join(", ")}`);
+  if (unknown.length) lines.push(tr("Not in this room: {names}", { names: unknown.map((name) => `@${name}`).join(", ") }));
   return lines;
 }
 
@@ -256,7 +259,7 @@ export function moment(at, now = new Date()) {
   const d = new Date(at), time = clock(at, d);
   if (!time) return "";
   const midnight = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime(), days = Math.round((midnight(now) - midnight(d)) / (24 * HOUR));
-  return days === 0 ? `Today ${time}` : days === 1 ? `Yesterday ${time}` : days > 1 && days < 7 ? `${DAYS[d.getDay()]} ${time}` : clock(at, now);
+  return days === 0 ? tr("Today {time}", { time }) : days === 1 ? tr("Yesterday {time}", { time }) : days > 1 && days < 7 ? `${tr(DAYS[d.getDay()])} ${time}` : clock(at, now);
 }
 
 /** Which messages hang together: `up` and `down` where the same one went on

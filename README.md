@@ -6,11 +6,31 @@ It is an independent fork of [Herdr](https://github.com/herdrdev/herdr-app) (Apa
 
 ## Install
 
-There are no prebuilt downloads: [build from source](#build-from-source). On macOS that puts the app in `~/Applications/Nightherd.app` and the command in `~/.local/bin/nightherd`.
+Each release on [GitHub Releases](https://github.com/SEORY0/herdr-app/releases) has one archive per system with the app (`nightherd`) and the bots' daemon (`nightherd-botd`) together, and `SHA256SUMS` to check them against. Unpack the one for your system and run its install script:
+
+```sh
+# Linux (x86_64) and macOS (universal)
+tar -xzf nightherd-<version>-<os>-<arch>.tar.gz
+nightherd/install.sh
+```
+
+```powershell
+# Windows (x86_64), in PowerShell
+tar -xzf nightherd-<version>-windows-x86_64.tar.gz
+powershell -ExecutionPolicy Bypass -File nightherd\install.ps1
+```
+
+| System | Where it goes |
+| --- | --- |
+| Linux | `nightherd` and `nightherd-botd` in `~/.local/bin`, with a launcher entry |
+| macOS | `~/Applications/Nightherd.app`, and `nightherd` and `nightherd-botd` in `~/.local/bin` |
+| Windows | `%LOCALAPPDATA%\Programs\Nightherd`, on your `PATH`, with a Start menu entry |
+
+Terminals need [herdr-core](https://github.com/herdrdev/herdr-core) (`hc`), installed separately. The macOS app is not notarized (`install.sh` clears the quarantine mark), and the Windows archive and `install.ps1` are built but have not been verified on a real Windows machine yet. Or [build from source](#build-from-source).
 
 Nightherd installs beside Herdr, with its own settings in `~/.config/nightherd`. Spaces and terminals live in herdr-core, so both apps show the same ones while they use the same core.
 
-The files under `distribution/`, `scripts/package`, the Windows installer and the release workflow are still upstream's and have not been adapted.
+The files under `distribution/` other than `distribution/nightherd/`, `scripts/package` and `release.yml` are still upstream's and have not been adapted.
 
 ## Talk to bots, watch them work
 
@@ -24,7 +44,36 @@ When the job is done and its terminal closes, its report is in both places.
 
 **Library** beside a chat has the skills that come with the app, for everyday work and for development. Switch on what that bot should use, and begin a message with `/` to start one.
 
-Bots need `nightherd-botd`, which keeps them working while the window is closed. Install it with `cargo install --locked --path crates/herdr-bot-daemon`; see [how bots work](docs/bot-architecture.md).
+## What bots can do
+
+A bot is an agent with a name, a memory and a job that keeps working when the window is closed. `nightherd-botd`, the daemon that comes with the app, keeps the bots, their chats and their queues on your machine; the window and your phone only show them. [How bots work](docs/bot-architecture.md) has the details.
+
+- **Any agent you use.** A bot runs on Claude Code or Codex in a session of the daemon's, on OpenCode and other agents that speak ACP, or on any program in a herdr-core terminal. Chats show the answer as it is written, tools as they run, and how each turn ended. Bots hand jobs to subagents and to each other, and talk together in rooms.
+- **Safe by default.** Each bot has a level of autonomy. What it may not do by itself waits as a card in the chat: **Approve** or **Deny**, with the reason. Messages to other people are drafts that only you send. Secrets live in a vault (an encrypted file, or the system keychain) that no bot is started with, are masked in chats, and never reach a paired device. Every decision is in a local record.
+- **Memory and search.** Facts that every bot knows and each bot's own notes, with where they are from, corrections and forgetting; one search over memory and earlier conversations.
+- **Connectors.** Gmail, Calendar, Drive, Notion, GitHub and Slack as you, or any MCP server of your own. Every tool has a grade (read, draft, write, send, destroy, blocked) that decides whether it runs, is reviewed, or asks you.
+- **Routines.** What a bot does by itself: at a time (cron in your time zone, every so often, once) or after a signed webhook. Quiet unless there is something to say, and paused after three failures in a row.
+- **Channels.** Bots and rooms answer the people you allow in Slack and Telegram. What they would do there beyond answering waits for you in your own chat.
+- **A browser for each bot,** with its own profile. Where only you can go on (a sign-in, a captcha, a payment), the bot hands the browser over and continues when you say you are done.
+- **From your phone.** Turn on remote access, pair a device with a one-time code, and use the web app built into the daemon over your tailnet or private network: chats, approvals, drafts and handovers. It is off until you turn it on and never listens on a public address.
+- **Background work.** Bots start at login and can keep the machine awake if you say so. Logs are compacted and unused attachments removed by themselves; after a restart, chats, queues and work go on where they were.
+- **Coding work in cloud sessions** of Claude Code is experimental and off by default.
+
+### Check how it is doing
+
+**Diagnostics** in the Bots view shows what `nightherd-botd doctor` finds, what was used in the last week, and a button to clean up. The same from a terminal:
+
+```sh
+nightherd-botd doctor            # 11 checks: daemon, home, herdr-core, harnesses, browser, vault, storage, autostart, remote, channels and connectors, bots
+nightherd-botd metrics --days 7  # turns, approvals, drafts, routine runs, browser visits and disk use, per bot; counted locally, sent nowhere
+nightherd-botd compact           # trim long logs and remove attachments that nothing names any more
+```
+
+Add `--json` for a program. `doctor` says what to do about each thing that is wrong, also when no daemon runs.
+
+### English and Korean
+
+The Bots view and the web app follow your system's language and come in English and Korean (한국어). Choose one under **Diagnostics → Language** in the window, or with the language button in the web app; `NIGHTHERD_LANG=ko` (or `en`) goes before both. The rest of the window (terminals, settings, the command palette) is in English.
 
 ## Find your work
 
@@ -80,7 +129,7 @@ Linux and Windows keep Ctrl+A for the shell; bind `terminal.select_all` in `keys
 
 ## Updates and privacy
 
-Nightherd does not update itself: pull the source and run `just install` again. Your terminals keep running. It never downloads upstream Herdr releases over itself.
+Nightherd does not update itself: run the install script of a newer release, or pull the source and run `just install` again. Your terminals keep running; restart the daemon with `nightherd-botd core ensure --restart` to use its new version. It never downloads upstream Herdr releases over itself.
 
 Usage telemetry is off by default in this fork. Turn it on in Settings → Privacy.
 Mods are trusted code, not sandboxed extensions. Read [security and privacy](docs/security.md) before installing someone else's mod.
@@ -119,6 +168,8 @@ just install
 ```
 
 Install [just](https://github.com/casey/just) to use these recipes.
+`just install` installs the app; for bots, also install the daemon with `cargo install --locked --path crates/herdr-bot-daemon`.
+`scripts/package-nightherd` builds the release archive with both for the system it runs on.
 The platform installer builds a release and adds the app to your desktop.
 On Linux it links to this checkout, so keep the checkout in place.
 Quit and reopen Nightherd to use the new build.

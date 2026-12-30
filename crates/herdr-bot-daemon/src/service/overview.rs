@@ -48,7 +48,7 @@ impl Service {
     }
 
     /// What only the person can decide, the oldest first.
-    fn waiting(&self, store: &Store) -> Vec<Value> {
+    pub(super) fn waiting(&self, store: &Store) -> Vec<Value> {
         let mut all = Vec::new();
         for bot in registry::list(&self.home).map(|(bots, _)| bots).unwrap_or_default() {
             for change in store.changes.list(&bot.id).iter().filter(|c| c.state == ChangeState::Pending) {

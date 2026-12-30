@@ -4,6 +4,7 @@
 
 import { avatar, card, edge, entry, label, line, lit, plate, under } from "./look.js";
 import { clock } from "./transcript.js";
+import { tr } from "./i18n.js";
 
 export const RUN_WORDS = { due: "starting", queued: "waits for the bot", running: "working", done: "done", failed: "failed", skipped: "skipped" };
 /** A routine's state as a few letters beside its name. One that is on needs none. */
@@ -14,18 +15,17 @@ export const CAUSES = { schedule: "schedule", event: "event", person: "manual" }
 export const FAILURES = 3;
 const EXAMPLES = ["@every 30m", "weekdays 09:00", "in 20m", "on github.pr_opened repo=me/app", "on mail.received from=@bank.com", "on slack.message in #releases", "on done of <bot>"];
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
-const times = (n) => `${n} ${n === 1 ? "time" : "times"}`;
 
 /** An answer where there is room for one line: without its line breaks and marks of Markdown. */
 export const oneLine = (text) => String(text ?? "").replace(/^#+ /gm, "").replace(/\*\*|`/g, "").replace(/\s+/g, " ").trim();
 
 /** How a run went, in a few words. */
 export function outcome(run) {
-  if (!run) return "never ran";
-  if (run.state === "due" && run.attempt > 1) return `trying again: ${run.error}`;
-  const often = run.count > 1 ? ` ${run.count} times` : "";
+  if (!run) return tr("never ran");
+  if (run.state === "due" && run.attempt > 1) return tr("trying again: {error}", { error: run.error });
+  const often = run.count > 1 ? ` ${tr("{n} times", { n: run.count })}` : "";
   const why = run.error ? `: ${run.error}` : "";
-  return run.state === "done" && run.nothing_new ? "nothing new" : `${RUN_WORDS[run.state] ?? run.state}${often}${why}`;
+  return run.state === "done" && run.nothing_new ? tr("nothing new") : `${tr(RUN_WORDS[run.state] ?? run.state)}${often}${why}`;
 }
 
 /** What a routine follows from outside: the kind of event, and which of them. Nothing for one that goes by the clock or a terminal. */
@@ -38,67 +38,67 @@ export function triggerSaid(trigger) {
 /** Whether a routine ends by itself, and how much of it is left or why it is over. */
 export function lifetime(routine) {
   const { max_runs: most, total_runs: ran = 0, expires_at: until } = routine;
-  if (routine.state === "completed") return most && ran >= most ? `over: it had its ${most === 1 ? "one run" : `${most} runs`}` : until ? `over: it ended ${until}` : "over";
-  const runs = most === 1 && !ran ? "runs once" : most ? `${ran} of ${most} runs` : "";
-  return [runs, until ? `until ${until}` : ""].filter(Boolean).join(", ") || "until you stop it";
+  if (routine.state === "completed") return most && ran >= most ? (most === 1 ? tr("over: it had its one run") : tr("over: it had its {n} runs", { n: most })) : until ? tr("over: it ended {when}", { when: until }) : tr("over");
+  const runs = most === 1 && !ran ? tr("runs once") : most ? tr("{ran} of {most} runs", { ran, most }) : "";
+  return [runs, until ? tr("until {when}", { when: until }) : ""].filter(Boolean).join(", ") || tr("until you stop it");
 }
 
 /** The linked channel of a messenger that a target names by its link (`channel:<link-name>`), or nothing for another target. */
 export const channelOf = (to) => (/^channel:(.+)$/.exec(String(to ?? "")) ?? [])[1] ?? "";
 
-/** Where reports go, when that is not the chat with the bot. `rooms` are those the window knows, for their names. */
-export function delivery(to, rooms = []) {
+/** Where reports go, when that is not the chat with the bot. `rooms` are those the window knows, for their names. `short` leaves out that it reports. */
+export function delivery(to, rooms = [], short = false) {
   if (!to || to === "dm") return "";
-  if (to === "origin") return "reports where it was asked for";
-  if (channelOf(to)) return `reports to the channel ${channelOf(to)}`;
-  const room = String(to).replace(/^room:/, "");
-  return `reports to ${rooms.find((one) => one.id === room)?.name ?? to}`;
+  if (to === "origin") return short ? tr("where it was asked for") : tr("reports where it was asked for");
+  if (channelOf(to)) return short ? tr("to the channel {name}", { name: channelOf(to) }) : tr("reports to the channel {name}", { name: channelOf(to) });
+  const room = String(to).replace(/^room:/, ""), name = rooms.find((one) => one.id === room)?.name ?? to;
+  return short ? tr("to {name}", { name }) : tr("reports to {name}", { name });
 }
 
 /** What is wrong with a routine whose last runs failed, and what follows from it. Nothing for one that is well. */
 export function failing(routine) {
   const failed = routine.consecutive_failures ?? 0;
   if (!failed) return "";
-  if (routine.state === "paused" && failed >= FAILURES) return `Paused by itself: it failed ${times(failed)} in a row. Resume it once that is fixed.`;
-  return `Failed ${times(failed)} in a row. After ${FAILURES} it is paused.`;
+  if (routine.state === "paused" && failed >= FAILURES) return tr("Paused by itself: it failed {n} times in a row. Resume it once that is fixed.", { n: failed });
+  return failed === 1 ? tr("Failed {n} time in a row. After {most} it is paused.", { n: failed, most: FAILURES }) : tr("Failed {n} times in a row. After {most} it is paused.", { n: failed, most: FAILURES });
 }
 
 /** What sets a routine apart from a plain one. */
 export function traits(routine, rooms = []) {
-  const time = (s) => (s % 3600 === 0 ? `${s / 3600} h` : s % 60 === 0 ? `${s / 60} min` : `${s} s`);
+  const time = (s) => (s % 3600 === 0 ? tr("{n} h", { n: s / 3600 }) : s % 60 === 0 ? tr("{n} min", { n: s / 60 }) : tr("{n} s", { n: s }));
   return [
     routine.time_zone,
     lifetime(routine),
-    routine.fresh ? "new session each time" : "in the bot's own session",
-    routine.quiet ? "quiet when nothing is new" : "reports every time",
+    routine.fresh ? tr("new session each time") : tr("in the bot's own session"),
+    routine.quiet ? tr("quiet when nothing is new") : tr("reports every time"),
     delivery(routine.deliver_to, rooms),
-    routine.notify === false ? "no notifications" : "",
-    routine.trigger?.debounce_s ? `gathers events for ${time(routine.trigger.debounce_s)}` : "",
-    routine.cooldown_s ? `at least ${time(routine.cooldown_s)} apart` : "",
-    `up to ${routine.max_per_day} a day (${routine.runs_today ?? 0} today)`,
-    routine.retries ? `${routine.retries} ${routine.retries === 1 ? "retry" : "retries"}` : "no retries",
+    routine.notify === false ? tr("no notifications") : "",
+    routine.trigger?.debounce_s ? tr("gathers events for {time}", { time: time(routine.trigger.debounce_s) }) : "",
+    routine.cooldown_s ? tr("at least {time} apart", { time: time(routine.cooldown_s) }) : "",
+    tr("up to {most} a day ({today} today)", { most: routine.max_per_day, today: routine.runs_today ?? 0 }),
+    routine.retries ? (routine.retries === 1 ? tr("{n} retry", { n: routine.retries }) : tr("{n} retries", { n: routine.retries })) : tr("no retries"),
   ].filter(Boolean).join(" · ");
 }
 
 /** One run in the history of its routine: what began it, how it went, how many events it stands for, where its report went, and what it said. */
 export function ran(run, rooms = []) {
-  const events = run.events?.length ?? 0, to = delivery(run.delivered_to, rooms).replace(/^reports /, "");
-  return [CAUSES[run.cause] ?? run.cause, outcome(run), events > 0 ? `${events} ${events === 1 ? "event" : "events"}` : "", to, oneLine(run.answer)].filter(Boolean).join(" · ");
+  const events = run.events?.length ?? 0, to = delivery(run.delivered_to, rooms, true);
+  return [tr(CAUSES[run.cause] ?? run.cause), outcome(run), events > 0 ? (events === 1 ? tr("{n} event", { n: events }) : tr("{n} events", { n: events })) : "", to, oneLine(run.answer)].filter(Boolean).join(" · ");
 }
 
 /** What a notification of the daemon's says here. */
 export function notification(notice) {
   const { kind, bot, name, text } = notice;
   const short = oneLine(text).slice(0, 240);
-  if (kind === "outgoing") return { title: `A message to ${name} ${notice.state === "waiting" ? "waits for you" : "was not sent"}`, body: short, level: notice.state === "waiting" ? "info" : "error" };
-  if (kind === "asks") return { title: `${name} ${notice.choice ? "asks" : "needs you"} (@${bot})`, body: short, level: "info" };
+  if (kind === "outgoing") return { title: notice.state === "waiting" ? tr("A message to {name} waits for you", { name }) : tr("A message to {name} was not sent", { name }), body: short, level: notice.state === "waiting" ? "info" : "error" };
+  if (kind === "asks") return { title: notice.choice ? tr("{name} asks (@{bot})", { name, bot }) : tr("{name} needs you (@{bot})", { name, bot }), body: short, level: "info" };
   // A bot wrote @user: in a room, or where the person does not look by themselves.
-  if (kind === "mention") return { title: `${name} addresses you${notice.room ? ` in ${notice.room_name ?? notice.room}` : ""} (@${bot})`, body: short, level: "info" };
-  if (kind === "draft") return { title: `@${bot} prepared a draft for you to send`, body: [name, short].filter(Boolean).join(": "), level: "info" };
-  if (kind === "proposed") return { title: `@${bot} suggests a routine`, body: `${name} (${short})`, level: "info" };
+  if (kind === "mention") return { title: notice.room ? tr("{name} addresses you in {room} (@{bot})", { name, room: notice.room_name ?? notice.room, bot }) : tr("{name} addresses you (@{bot})", { name, bot }), body: short, level: "info" };
+  if (kind === "draft") return { title: tr("@{bot} prepared a draft for you to send", { bot }), body: [name, short].filter(Boolean).join(": "), level: "info" };
+  if (kind === "proposed") return { title: tr("@{bot} suggests a routine", { bot }), body: `${name} (${short})`, level: "info" };
   // The failure after which the daemon turned it off.
-  if (kind === "paused") return { title: `${name} failed ${FAILURES} times in a row and is paused (@${bot})`, body: short, level: "error" };
-  return { title: `${name} ${kind === "failed" ? "failed" : "is done"} (@${bot})`, body: short, level: kind === "failed" ? "error" : "success" };
+  if (kind === "paused") return { title: tr("{name} failed {n} times in a row and is paused (@{bot})", { name, n: FAILURES, bot }), body: short, level: "error" };
+  return { title: kind === "failed" ? tr("{name} failed (@{bot})", { name, bot }) : tr("{name} is done (@{bot})", { name, bot }), body: short, level: kind === "failed" ? "error" : "success" };
 }
 
 export class RoutinesPage {
@@ -115,11 +115,11 @@ export class RoutinesPage {
     this.triggers = null; // what a routine can follow from outside, as the daemon says it for the bot of the form
     this.asked = 0;
     this.looks = 0;
-    this.name = ui.InputState.new({ placeholder: "Morning summary" });
-    this.prompt = ui.TextareaState.new({ placeholder: "What it does each time. Say all it needs.", rows: 3 });
+    this.name = ui.InputState.new({ placeholder: tr("Morning summary") });
+    this.prompt = ui.TextareaState.new({ placeholder: tr("What it does each time. Say all it needs."), rows: 3 });
     this.when = ui.InputState.new({ placeholder: "weekdays 09:00" });
-    this.check = ui.TextareaState.new({ placeholder: "A shell script that is asked first: exit code 0 goes on, 1 means nothing to do", rows: 2 });
-    this.most = ui.InputState.new({ placeholder: "No limit" });
+    this.check = ui.TextareaState.new({ placeholder: tr("A shell script that is asked first: exit code 0 goes on, 1 means nothing to do"), rows: 2 });
+    this.most = ui.InputState.new({ placeholder: tr("No limit") });
     this.until = ui.InputState.new({ placeholder: "2026-12-31 or 2026-12-31 18:00" });
     for (const field of [this.name, this.prompt, this.check, this.most, this.until]) field.on("change", (_e, cx) => cx.notify());
     this.when.on("change", (_e, cx) => this.preview(cx));
@@ -178,9 +178,9 @@ export class RoutinesPage {
     if (when) try {
       const { local = [], event, external, once, time_zone } = await this.host.botd(["routine", "preview", when]);
       next = {
-        text: external ? "Each time that happens outside. What comes together is one run, at most one a minute."
-          : event ? "Each time that happens. It starts at most every 5 minutes."
-            : once ? (local.length ? `Once: ${local[0]} (${time_zone})` : "Once. That time has passed.") : `Next: ${local.join(", ")} (${time_zone})`,
+        text: external ? tr("Each time that happens outside. What comes together is one run, at most one a minute.")
+          : event ? tr("Each time that happens. It starts at most every 5 minutes.")
+            : once ? (local.length ? tr("Once: {time} ({zone})", { time: local[0], zone: time_zone }) : tr("Once. That time has passed.")) : tr("Next: {times} ({zone})", { times: local.join(", "), zone: time_zone }),
       };
     } catch (e) {
       next = { text: e.message, bad: true };
@@ -284,8 +284,8 @@ export class RoutinesPage {
     const { state, trigger } = routine, failed = routine.consecutive_failures ?? 0;
     return [
       ...(trigger?.kind ? [this.tag(t, triggerSaid(trigger))] : []),
-      ...(state !== "active" && STATE_WORDS[state] ? [this.tag(t, state === "paused" && failed >= FAILURES ? "Paused after failures" : STATE_WORDS[state], state === "paused" && failed >= FAILURES ? t.blocked : t.muted)] : []),
-      ...(failed > 0 && state === "active" ? [this.tag(t, `Failed ${times(failed)}`, t.blocked)] : []),
+      ...(state !== "active" && STATE_WORDS[state] ? [this.tag(t, state === "paused" && failed >= FAILURES ? tr("Paused after failures") : tr(STATE_WORDS[state]), state === "paused" && failed >= FAILURES ? t.blocked : t.muted)] : []),
+      ...(failed > 0 && state === "active" ? [this.tag(t, failed === 1 ? tr("Failed {n} time", { n: failed }) : tr("Failed {n} times", { n: failed }), t.blocked)] : []),
     ];
   }
 
@@ -298,15 +298,15 @@ export class RoutinesPage {
         .child(v_flex().flex_1().min_w(0).gap(1).child(div().truncate().text_size(13).font_medium().text_color(t.foreground).child(routine.name))
           .child(div().truncate().text_size(12).text_color(t.muted).child(`${bot.name} · ${routine.when}`)))
         .children(this.tags(t, routine)))
-      .when(Boolean(routine.warning), (el) => el.child(div().text_size(12.5).text_color(t.blocked).child(`Look closely: ${routine.warning}`)))
+      .when(Boolean(routine.warning), (el) => el.child(div().text_size(12.5).text_color(t.blocked).child(tr("Look closely: {warning}", { warning: routine.warning }))))
       .children(host.body(t, `${routine.id}-prompt`, routine.prompt))
       .when(Boolean(routine.check), (el) => el
-        .child(div().text_size(12).text_color(t.blocked).child("It also runs this script on your machine, without asking again:"))
+        .child(div().text_size(12).text_color(t.blocked).child(tr("It also runs this script on your machine, without asking again:")))
         .child(this.script(t, routine.check)))
       .child(div().text_size(12).line_height("18px").text_color(t.muted).child(traits(routine, host.rooms)))
       .child(h_flex().gap(8)
-        .child(host.button(t, `bots-routine-accept-${routine.id}`, "Accept", tell("approve"), { primary: true, off: busy }))
-        .child(host.button(t, `bots-routine-decline-${routine.id}`, "Decline", tell("delete"), { off: busy })));
+        .child(host.button(t, `bots-routine-accept-${routine.id}`, tr("Accept"), tell("approve"), { primary: true, off: busy }))
+        .child(host.button(t, `bots-routine-decline-${routine.id}`, tr("Decline"), tell("delete"), { off: busy })));
   }
 
   script(t, text) { return this.ui.v_flex().rounded(9).bg(t.hover).child(this.host.lines(t, text ?? "").border_t(0)); }
@@ -314,7 +314,7 @@ export class RoutinesPage {
   row(t, routine) {
     const { div, h_flex, v_flex, svg } = this.ui, { host } = this, { id, last_run: last, state } = routine, unfolded = this.open.has(id);
     const going = ["due", "queued", "running"].includes(last?.state), failed = last?.state === "failed", off = state === "paused" || state === "completed";
-    const next = state === "paused" ? "paused" : state === "completed" ? "over" : routine.next_at ? `next ${clock(routine.next_at)}` : "waits for it";
+    const next = state === "paused" ? tr("paused") : state === "completed" ? tr("over") : routine.next_at ? tr("next {time}", { time: clock(routine.next_at) }) : tr("waits for it");
     return v_flex().flex_none()
       .child(entry(this.ui, t, `bots-routine-${id}`, {
         mark: h_flex().w(15).flex_none().justify_center().child(host.dot(t, going ? "working" : off ? "idle" : failed ? "blocked" : "done")), title: routine.name, note: `${routine.when} · ${outcome(last)}`, noteColor: failed ? t.blocked : t.muted,
@@ -334,22 +334,22 @@ export class RoutinesPage {
     const run = (one) => h_flex().id(`bots-run-${one.id}`).gap(8).text_size(12)
       .child(div().flex_none().w(110).text_color(t.dim).child(clock(one.started_at ?? one.due_at)))
       .child(div().flex_1().min_w(0).truncate().text_color(one.state === "failed" ? t.blocked : t.muted).child(ran(one, host.rooms)));
-    const waiting = routine.events_waiting > 0 ? ` · ${routine.events_waiting} gathered for its next run` : "";
+    const waiting = routine.events_waiting > 0 ? ` · ${tr("{n} gathered for its next run", { n: routine.events_waiting })}` : "";
     return [
       ...host.body(t, `${id}-prompt`, routine.prompt),
-      ...(routine.check ? [quiet("Asked first:"), this.script(t, routine.check)] : []),
-      ...(routine.trigger?.kind ? [quiet(`Follows ${triggerSaid(routine.trigger)}${waiting}`, t.muted, "follows")] : []),
+      ...(routine.check ? [quiet(tr("Asked first:")), this.script(t, routine.check)] : []),
+      ...(routine.trigger?.kind ? [quiet(`${tr("Follows {what}", { what: triggerSaid(routine.trigger) })}${waiting}`, t.muted, "follows")] : []),
       ...(wrong ? [quiet(wrong, t.blocked, "failing")] : []),
-      ...(over ? [quiet("It is over, and starts nothing more. More runs or a later end under Edit turn it on again.")] : []),
+      ...(over ? [quiet(tr("It is over, and starts nothing more. More runs or a later end under Edit turn it on again."))] : []),
       quiet(traits(routine, host.rooms)),
       // One that is over is neither paused nor resumed, and starts no run.
       h_flex().gap(6).flex_wrap()
-        .children(over ? [] : [going ? button("stop", "Stop", ["routine", "stop", id]) : button("run", "Run now", ["routine", "run", id]),
-          state === "paused" ? button("resume", "Resume", ["routine", "resume", id]) : button("pause", "Pause", ["routine", "pause", id])])
-        .child(host.button(t, `bots-routine-edit-${id}`, "Edit", (_e, cx) => this.edit(routine, cx), { off: busy }))
-        .child(this.sure === id ? button("sure", "Really delete?", ["routine", "delete", id])
-          : host.button(t, `bots-routine-delete-${id}`, "Delete", (_e, cx) => { this.sure = id; cx.notify(); })),
-      v_flex().gap(4).pt(10).border_t(1).border_color(edge(t)).children(!runs ? [quiet("Loading…")] : runs.length ? runs.map(run) : [quiet("It has not run yet.")]),
+        .children(over ? [] : [going ? button("stop", tr("Stop"), ["routine", "stop", id]) : button("run", tr("Run now"), ["routine", "run", id]),
+          state === "paused" ? button("resume", tr("Resume"), ["routine", "resume", id]) : button("pause", tr("Pause"), ["routine", "pause", id])])
+        .child(host.button(t, `bots-routine-edit-${id}`, tr("Edit"), (_e, cx) => this.edit(routine, cx), { off: busy }))
+        .child(this.sure === id ? button("sure", tr("Really delete?"), ["routine", "delete", id])
+          : host.button(t, `bots-routine-delete-${id}`, tr("Delete"), (_e, cx) => { this.sure = id; cx.notify(); })),
+      v_flex().gap(4).pt(10).border_t(1).border_color(edge(t)).children(!runs ? [quiet(tr("Loading…"))] : runs.length ? runs.map(run) : [quiet(tr("It has not run yet."))]),
     ];
   }
 
@@ -366,8 +366,8 @@ export class RoutinesPage {
     const links = this.links().map((link) => link.name), gone = channelOf(form.to);
     // One that is set and no longer linked stays a choice, so that it is seen and can be left.
     const channels = [...links, ...(gone && !links.includes(gone) ? [gone] : [])];
-    return [["dm", "Its chat"], ...(was?.origin || form.to === "origin" ? [["origin", "Where it was asked for"]] : []), ...rooms.map((room) => [`room:${room.id}`, room.name ?? room.id]),
-      ...channels.map((name) => [`channel:${name}`, `Channel ${name}`])];
+    return [["dm", tr("Its chat")], ...(was?.origin || form.to === "origin" ? [["origin", tr("Where it was asked for")]] : []), ...rooms.map((room) => [`room:${room.id}`, room.name ?? room.id]),
+      ...channels.map((name) => [`channel:${name}`, tr("Channel {name}", { name })])];
   }
 
   /** What is to know about a report that goes to a channel: whether it goes out by itself. Nothing for another target. */
@@ -375,16 +375,16 @@ export class RoutinesPage {
     const name = channelOf(this.form.to);
     if (!name) return "";
     const link = this.links().find((one) => one.name === name);
-    if (!link) return `No channel named ${name} is linked to this bot: its reports stay in its chat, with a line that says why.`;
-    return link.notices ? "People in that channel read each report: it goes out by itself."
-      : "Each report waits for your word before it goes out. Turn on \"Its routines report here\" for that link under Channels to let them go by themselves.";
+    if (!link) return tr("No channel named {name} is linked to this bot: its reports stay in its chat, with a line that says why.", { name });
+    return link.notices ? tr("People in that channel read each report: it goes out by itself.")
+      : tr("Each report waits for your word before it goes out. Turn on \"{label}\" for that link under Channels to let them go by themselves.", { label: tr("Its routines report here") });
   }
 
   /** What is said below the choices of what to follow: that the app it comes from is not there for this bot. */
   missing() {
     const when = this.when.value().trim().toLowerCase(), one = (this.triggers ?? []).find((trigger) => when.startsWith(`on ${trigger.name}`));
     if (!one?.app || (one.connected && one.enabled !== false)) return "";
-    return one.connected ? `${one.app} is connected, but not turned on for this bot: nothing comes from it yet.` : `${one.app} is not connected: nothing comes from it yet. Connect it under Connectors.`;
+    return one.connected ? tr("{app} is connected, but not turned on for this bot: nothing comes from it yet.", { app: one.app }) : tr("{app} is not connected: nothing comes from it yet. Connect it under Connectors.", { app: one.app });
   }
 
   formView(t) {
@@ -400,42 +400,42 @@ export class RoutinesPage {
     const examples = EXAMPLES.map((when, i) => fill(`bots-routine-example-${i}`, when, when));
     const sources = (this.triggers ?? []).map((one) => fill(`bots-routine-source-${one.name}`, one.name, one.example));
     return plate(this.ui, t).id("bots-routine-form")
-      .when(!this.id && !editing, (el) => el.child(row("Who does it", ...host.bots.map((bot) => host.chip(t, `bots-routine-by-${bot.id}`, bot.name, (_e, cx) => {
+      .when(!this.id && !editing, (el) => el.child(row(tr("Who does it"), ...host.bots.map((bot) => host.chip(t, `bots-routine-by-${bot.id}`, bot.name, (_e, cx) => {
         form.bot = bot.id;
         cx.notify();
         cx.spawn(async (cx) => { await this.sources(); cx.notify(); });
       }, form.bot === bot.id)))))
-      .child(row("What it does", text(Textarea.new(this.prompt).h(72).line_height("20px"))).items_start().py(12))
-      .child(row("When", field(this.when)))
+      .child(row(tr("What it does"), text(Textarea.new(this.prompt).h(72).line_height("20px"))).items_start().py(12))
+      .child(row(tr("When"), field(this.when)))
       .child(this.next ? says(this.next.text, this.next.bad) : h_flex().pl(114).pr(14).pb(12).gap(6).flex_wrap().children(examples))
       .when(Boolean(missing), (el) => el.child(says(missing, true)))
-      .child(row("Name", field(this.name)))
-      .child(row("Runs", choose("quiet", "Quiet when nothing is new"), choose("fresh", "New session each time"), choose("more", "More options")))
+      .child(row(tr("Name"), field(this.name)))
+      .child(row(tr("Runs#options"), choose("quiet", tr("Quiet when nothing is new")), choose("fresh", tr("New session each time")), choose("more", tr("More options"))))
       .when(Boolean(form.more), (el) => el
-        .when(sources.length > 0, (el) => el.child(row("Follows", h_flex().flex_1().min_w(0).py(6).gap(6).flex_wrap().children(sources)))
-          .child(says("An event from outside, with what narrows it down after it: repo=me/app, from=@bank.com, in #releases.")))
-        .child(row("Runs at most", field(this.most)))
-        .child(says(this.runs() === null ? "A number of runs, or nothing for no limit." : "After so many runs it is over. Nothing here: it goes on until you stop it.", this.runs() === null))
-        .child(row("Ends", field(this.until)))
-        .child(says("From then on it starts nothing more. Nothing here: it has no end."))
-        .child(row("Reports to", ...this.targets().map(([to, name]) => host.chip(t, `bots-routine-to-${to}`, name, (_e, cx) => { form.to = to; cx.notify(); }, form.to === to))))
+        .when(sources.length > 0, (el) => el.child(row(tr("Follows"), h_flex().flex_1().min_w(0).py(6).gap(6).flex_wrap().children(sources)))
+          .child(says(tr("An event from outside, with what narrows it down after it: repo=me/app, from=@bank.com, in #releases."))))
+        .child(row(tr("Runs at most"), field(this.most)))
+        .child(says(this.runs() === null ? tr("A number of runs, or nothing for no limit.") : tr("After so many runs it is over. Nothing here: it goes on until you stop it."), this.runs() === null))
+        .child(row(tr("Ends"), field(this.until)))
+        .child(says(tr("From then on it starts nothing more. Nothing here: it has no end.")))
+        .child(row(tr("Reports to"), ...this.targets().map(([to, name]) => host.chip(t, `bots-routine-to-${to}`, name, (_e, cx) => { form.to = to; cx.notify(); }, form.to === to))))
         .when(Boolean(channelOf(form.to)), (el) => el.child(says(this.reportSaid(), !this.links().some((one) => one.name === channelOf(form.to)))))
-        .child(row("Check first", text(Textarea.new(this.check).h(60).line_height("20px"))).items_start().py(12)))
+        .child(row(tr("Check first"), text(Textarea.new(this.check).h(60).line_height("20px"))).items_start().py(12)))
       .child(h_flex().px(14).pt(4).pb(13).gap(8).justify_end()
-        .child(host.button(t, "bots-routine-cancel", "Cancel", (_e, cx) => { this.form = null; cx.notify(); }))
-        .child(host.button(t, "bots-routine-create", editing ? (busy ? "Saving…" : "Save") : busy ? "Turning on…" : "Turn on", (_e, cx) => this.create(cx), { primary: true, off: busy || !this.ready() })));
+        .child(host.button(t, "bots-routine-cancel", tr("Cancel"), (_e, cx) => { this.form = null; cx.notify(); }))
+        .child(host.button(t, "bots-routine-create", editing ? (busy ? tr("Saving…") : tr("Save")) : busy ? tr("Turning on…") : tr("Turn on"), (_e, cx) => this.create(cx), { primary: true, off: busy || !this.ready() })));
   }
 
   view(t) {
     const { div, h_flex, v_flex } = this.ui, { host } = this;
     const proposed = (this.routines ?? []).filter((r) => r.state === "proposed"), own = (this.routines ?? []).filter((r) => r.state !== "proposed");
-    const make = host.button(t, "bots-routine-new", "New routine", (_e, cx) => { this.begin({}, cx); cx.notify(); });
+    const make = host.button(t, "bots-routine-new", tr("New routine"), (_e, cx) => { this.begin({}, cx); cx.notify(); });
     return v_flex().id(`bots-routines-${this.id}`).flex_1().min_h(0).overflow_y_scroll().px(14).pt(12).pb(28).gap(22)
-      .when(Boolean(this.error), (el) => el.child(div().px(11).text_size(12.5).text_color(t.blocked).child(`Couldn't load them: ${this.error}`)))
-      .when(proposed.length > 0, (el) => el.child(v_flex().flex_none().gap(8).child(label(this.ui, t, "The bot would like to")).children(proposed.map((r) => this.proposal(t, r)))))
-      .child(v_flex().flex_none().gap(8).child(label(this.ui, t, "Routines"))
-        .children(!this.routines ? (this.error ? [] : [this.quiet(t, "Loading…")]) : own.length ? [plate(this.ui, t).children(own.map((r) => this.row(t, r)))] : [this.quiet(t, "None yet.")])
-        .child(this.quiet(t, "What this bot does by itself, at a time or when something happens. It goes on while this window is closed.")))
+      .when(Boolean(this.error), (el) => el.child(div().px(11).text_size(12.5).text_color(t.blocked).child(tr("Couldn't load them: {error}", { error: this.error }))))
+      .when(proposed.length > 0, (el) => el.child(v_flex().flex_none().gap(8).child(label(this.ui, t, tr("The bot would like to"))).children(proposed.map((r) => this.proposal(t, r)))))
+      .child(v_flex().flex_none().gap(8).child(label(this.ui, t, tr("Routines")))
+        .children(!this.routines ? (this.error ? [] : [this.quiet(t, tr("Loading…"))]) : own.length ? [plate(this.ui, t).children(own.map((r) => this.row(t, r)))] : [this.quiet(t, tr("None yet."))])
+        .child(this.quiet(t, tr("What this bot does by itself, at a time or when something happens. It goes on while this window is closed."))))
       // One that is changed has the form where it is.
       .child(this.form && !this.form.edit ? this.formView(t) : h_flex().flex_none().px(11).child(make));
   }

@@ -2,6 +2,8 @@
 // card of a handover as the chat keeps it, and what the person does there
 // in the daemon's words. No UI and no calls here.
 
+import { tr } from "./i18n.js";
+
 const text = (value, most) => (typeof value === "string" ? value.trim().slice(0, most) : "");
 const BLOB = /^b-[0-9a-f]{64}$/;
 const blob = (value) => (typeof value === "string" && BLOB.test(value) ? value : null);
@@ -38,6 +40,21 @@ export function handoverNow(one, known) {
   return { ...one, state: "closed" };
 }
 
+/**
+ * The count of what happened to a bot's browser, after one thing more. It only grows: an answer to `browser status` is
+ * kept only when the count is still the one it was asked with (`sameEpoch`). Otherwise a look that began before a handover
+ * started, and came back after it, would say that the browser is not handed over, and take the card's buttons away while
+ * the person still has the browser.
+ */
+export function nextEpoch(epoch) {
+  return (Number.isSafeInteger(epoch) && epoch >= 0 ? epoch : 0) + 1;
+}
+
+/** Whether nothing happened to the browser between asking (`began`) and the answer (`now`). */
+export function sameEpoch(began, now) {
+  return (began ?? 0) === (now ?? 0);
+}
+
 /** A browser as `browser status` and the `browser` events tell it. One that does not run has only that to say. */
 export function browserOf(value) {
   const one = value && typeof value === "object" && !Array.isArray(value) ? value : {};
@@ -62,9 +79,9 @@ export function browserSaid(browser, downloads = []) {
   const one = browser ?? browserOf(null), files = downloads ?? [];
   const names = files.slice(0, 3).map((file) => file.name).join(", "), more = files.length - Math.min(files.length, 3);
   return {
-    key: one.key, badge: BROWSER_WORDS[one.key], shows: one.running || files.length > 0, waits: one.key === "waiting",
-    title: one.running ? one.title || one.domain || "A page" : "", domain: one.running ? one.domain : "", reason: one.handover?.reason ?? "",
-    files: files.length ? `${files.length} ${files.length === 1 ? "download" : "downloads"}: ${names}${more > 0 ? ` and ${more} more` : ""}` : "",
+    key: one.key, badge: tr(BROWSER_WORDS[one.key]), shows: one.running || files.length > 0, waits: one.key === "waiting",
+    title: one.running ? one.title || one.domain || tr("A page") : "", domain: one.running ? one.domain : "", reason: one.handover?.reason ?? "",
+    files: files.length ? `${files.length === 1 ? tr("1 download") : tr("{n} downloads", { n: files.length })}: ${more > 0 ? tr("{names} and {n} more", { names, n: more }) : names}` : "",
   };
 }
 

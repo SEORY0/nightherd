@@ -5,6 +5,7 @@
 
 import { HANDOVER_WORDS, QUICK_KEYS, USUAL, handoverNow, shotFile } from "./browser.js";
 import { fit } from "./composer.js";
+import { tr } from "./i18n.js";
 import { avatar, card as raised, edge, lit } from "./look.js";
 import { STATE_WORDS, delivery, triggerSaid } from "./routines.js";
 import { isOpen } from "./subagents.js";
@@ -30,7 +31,7 @@ export function cardOf(card) {
   switch (card.kind) {
     case "link": {
       const link = webLink(card.url);
-      return { kind: "link", title: title || link?.host || "A link", summary: text(card.summary, 1000), link };
+      return { kind: "link", title: title || link?.host || tr("A link"), summary: text(card.summary, 1000), link };
     }
     case "items": {
       const items = (Array.isArray(card.items) ? card.items : []).slice(0, 20).filter((one) => one && typeof one === "object")
@@ -64,7 +65,7 @@ export function routineOf(body) {
   if (!body || typeof body !== "object" || body.type !== "routine" || typeof body.routine !== "string" || !body.routine) return null;
   const count = (value) => (Number.isInteger(value) && value >= 0 ? value : null), trigger = body.trigger && typeof body.trigger === "object" && !Array.isArray(body.trigger) ? body.trigger : null;
   return {
-    id: body.routine, bot: text(body.bot, 64), name: text(body.name, 200) || "A routine", when: text(body.when, 300), state: text(body.state, 40) || "active",
+    id: body.routine, bot: text(body.bot, 64), name: text(body.name, 200) || tr("A routine"), when: text(body.when, 300), state: text(body.state, 40) || "active",
     quiet: Boolean(body.quiet), fresh: Boolean(body.fresh), to: text(body.deliver_to, 80) || "dm", next: text(body.next_at, 40) || null, until: text(body.expires_at, 40) || null,
     most: count(body.max_runs), left: count(body.runs_left), follows: triggerSaid(trigger ? { kind: text(trigger.kind, 80), filter: trigger.filter && typeof trigger.filter === "object" ? trigger.filter : {} } : null).slice(0, 300),
     // That it runs a script of its own is said. The script is on its page, where it is read before it is accepted.
@@ -75,31 +76,31 @@ export function routineOf(body) {
 
 /** A routine's card in words: its state beside its name, what it is, and what the buttons say. `rooms` are those the window knows, for their names. */
 export function routineSaid(one, rooms = []) {
-  const state = one.state === "deleted" ? "Deleted" : STATE_WORDS[one.state] ?? one.state, gone = one.state === "deleted", over = one.state === "completed";
-  const runs = one.most === null ? "" : over || one.left === 0 ? `had its ${one.most === 1 ? "one run" : `${one.most} runs`}` : one.most === 1 ? "runs once" : `${one.left ?? one.most} of ${one.most} runs left`;
+  const state = one.state === "deleted" ? tr("Deleted") : tr(STATE_WORDS[one.state] ?? one.state), gone = one.state === "deleted", over = one.state === "completed";
+  const runs = one.most === null ? "" : over || one.left === 0 ? (one.most === 1 ? tr("had its one run") : tr("had its {n} runs", { n: one.most })) : one.most === 1 ? tr("runs once") : tr("{left} of {most} runs left", { left: one.left ?? one.most, most: one.most });
   const lines = gone ? [] : [
-    [one.when, one.follows && !one.when.includes(one.follows.split(" · ")[0]) ? `follows ${one.follows}` : ""].filter(Boolean).join(" · "),
-    [runs, one.until ? `${over ? "ended" : "until"} ${one.until}` : "", !runs && !one.until ? "until you stop it" : "", one.fresh ? "new session each time" : "in the bot's own session",
-      one.quiet ? "quiet when nothing is new" : "reports every time", delivery(one.to, rooms) || "reports in its bot's chat"].filter(Boolean).join(" · "),
+    [one.when, one.follows && !one.when.includes(one.follows.split(" · ")[0]) ? tr("follows {what}", { what: one.follows }) : ""].filter(Boolean).join(" · "),
+    [runs, one.until ? (over ? tr("ended {when}", { when: one.until }) : tr("until {when}", { when: one.until })) : "", !runs && !one.until ? tr("until you stop it") : "", one.fresh ? tr("new session each time") : tr("in the bot's own session"),
+      one.quiet ? tr("quiet when nothing is new") : tr("reports every time"), delivery(one.to, rooms) || tr("reports in its bot's chat")].filter(Boolean).join(" · "),
   ].filter(Boolean);
   const buttons = one.actions.map((action) => ({
     action,
     // One with a script of its own is accepted where the script can be read.
-    label: action === "approve" && one.check ? "Review" : action === "delete" && one.state === "proposed" ? "Decline" : ROUTINE_ACTIONS[action],
+    label: action === "approve" && one.check ? tr("Review") : action === "delete" && one.state === "proposed" ? tr("Decline") : tr(ROUTINE_ACTIONS[action]),
     review: action === "approve" && one.check, primary: action === "approve",
   }));
-  const notes = gone ? [] : [one.state === "proposed" ? "It does nothing until you turn it on." : "", one.check ? "It also runs a shell script on your machine: read it before you turn it on." : "", one.warning ? `Look closely: ${one.warning}` : ""].filter(Boolean);
+  const notes = gone ? [] : [one.state === "proposed" ? tr("It does nothing until you turn it on.") : "", one.check ? tr("It also runs a shell script on your machine: read it before you turn it on.") : "", one.warning ? tr("Look closely: {warning}", { warning: one.warning }) : ""].filter(Boolean);
   return { state, lines, notes, buttons, gone, bad: Boolean(one.warning) };
 }
 
 /** A card in one line, for where only words fit and for what is copied. */
 export function cardSaid(card) {
   const one = cardOf(card);
-  if (!one) return "A card";
+  if (!one) return tr("A card");
   if (one.kind === "link") return [one.title, one.summary, one.link?.url].filter(Boolean).join("\n");
   if (one.kind === "items") return [one.title, ...one.items.map((item) => `${item.status === "done" ? "[x]" : "[ ]"} ${item.text}${item.link ? ` ${item.link.url}` : ""}`)].filter(Boolean).join("\n");
   if (one.kind === "progress") return `${one.label} · ${one.progress}%`;
-  if (one.kind === "handoff") return `Handed to ${one.to}: ${one.what}`;
+  if (one.kind === "handoff") return tr("Handed to {to}: {what}", { to: one.to, what: one.what });
   return [one.title, one.columns.join("\t"), ...one.rows.map((row) => row.join("\t"))].filter(Boolean).join("\n");
 }
 
@@ -119,7 +120,7 @@ function linkCard(host, ui, t, id, one) {
       .child(div().flex_1().min_w(0).truncate().text_size(13).font_medium().text_color(t.foreground).child(one.title))
       .children(one.link ? [svg(I("chevron-right")).size(13).flex_none().text_color(t.dim)] : []))
     .when(Boolean(one.summary), (el) => el.child(div().text_size(12.5).line_height("18px").text_color(t.muted).child(one.summary)))
-    .child(div().truncate().text_size(11.5).text_color(t.dim).child(one.link ? one.link.host : "Its link is not one of the web, and is not opened"));
+    .child(div().truncate().text_size(11.5).text_color(t.dim).child(one.link ? one.link.host : tr("Its link is not one of the web, and is not opened")));
 }
 
 function itemsCard(host, ui, t, id, one) {
@@ -129,7 +130,7 @@ function itemsCard(host, ui, t, id, one) {
       : status === "skipped" ? svg(I("minus")).size(13).flex_none().text_color(t.dim)
         : div().flex_none().size(13).child(div().mt(3).ml(3).size(7).rounded(4).border_1().border_color(status === "doing" ? t.working ?? t.accent : t.dim).when(status === "doing", (el) => el.bg(t.working ?? t.accent)));
   const row = (item, i) => h_flex().id(`bots-card-item-${id}-${i}`).min_h(26).px(8).py(3).gap(8).items_start().rounded(8)
-    .when(Boolean(item.status), (el) => el.tooltip(STATUS[item.status]))
+    .when(Boolean(item.status), (el) => el.tooltip(tr(STATUS[item.status])))
     .when(Boolean(item.link), (el) => el.cursor_pointer().hover((s) => s.bg(lit(t))).on_click(go(item.link)))
     .child(div().pt(3).child(mark(item.status)))
     .child(div().flex_1().min_w(0).text_size(12.5).line_height("19px").text_color(item.status === "skipped" ? t.dim : t.foreground).child(item.text))
@@ -143,9 +144,9 @@ function progressCard(host, ui, t, id, one, bot) {
   const { div, h_flex, v_flex } = ui, task = running(host, one, bot?.id), busy = task && host.doing.has(`stop:${task.id}`);
   return v_flex().px(13).py(11).gap(8)
     .child(h_flex().gap(10).items_center()
-      .child(div().flex_1().min_w(0).truncate().text_size(13).font_medium().text_color(t.foreground).child(one.label || "Progress"))
+      .child(div().flex_1().min_w(0).truncate().text_size(13).font_medium().text_color(t.foreground).child(one.label || tr("Progress")))
       .child(div().flex_none().text_size(12).text_color(t.muted).child(`${one.progress}%`))
-      .children(task ? [host.button(t, `bots-card-stop-${id}`, busy ? "Stopping…" : "Stop", (_e, cx) => host.stop(bot, task, cx), { off: busy })] : []))
+      .children(task ? [host.button(t, `bots-card-stop-${id}`, busy ? tr("Stopping…") : tr("Stop"), (_e, cx) => host.stop(bot, task, cx), { off: busy })] : []))
     .child(h_flex().w_full().h(6).rounded(3).bg(lit(t)).child(div().h(6).rounded(3).bg(t.accent ?? t.foreground).w(`${one.progress}%`)));
 }
 
@@ -153,7 +154,7 @@ function handoffCard(host, ui, t, id, one) {
   const { div, h_flex, v_flex, svg } = ui, to = host.bots.find((bot) => bot.id === one.to.replace(/^@/, ""));
   return v_flex().px(13).py(11).gap(4)
     .child(h_flex().gap(8).items_center().child(svg(I("chevron-right")).size(13).flex_none().text_color(t.muted))
-      .child(div().flex_1().min_w(0).truncate().text_size(13).font_medium().text_color(t.foreground).child(`Handed to ${to?.name ?? one.to}`)))
+      .child(div().flex_1().min_w(0).truncate().text_size(13).font_medium().text_color(t.foreground).child(tr("Handed to {name}", { name: to?.name ?? one.to }))))
     .when(Boolean(one.what), (el) => el.child(div().text_size(12.5).line_height("18px").text_color(t.muted).child(one.what)));
 }
 
@@ -171,18 +172,18 @@ const SHAPES = { link: linkCard, items: itemsCard, progress: progressCard, hando
 /** A card of a bot's in the chat, `most` wide. One of a shape this window does not know says so, and shows nothing of it. */
 export function richCard(host, ui, t, id, card, most, bot) {
   const one = cardOf(card), frame = ui.v_flex().id(`bots-card-${id}`).w(most).rounded(16).bg(raised(t)).border_1().border_color(edge(t));
-  if (!one) return frame.child(ui.div().px(13).py(11).text_size(12.5).text_color(t.dim).child("A card that this window cannot show."));
+  if (!one) return frame.child(ui.div().px(13).py(11).text_size(12.5).text_color(t.dim).child(tr("A card that this window cannot show.")));
   return frame.child(SHAPES[one.kind](host, ui, t, id, one, bot));
 }
 
 /** How a handover's card begins: that the person is needed, or what became of it. */
-export function handoverSaid(one, name = "The bot") {
+export function handoverSaid(one, name = tr("The bot")) {
   const waits = one.state === "waiting";
   return {
-    waits, state: HANDOVER_WORDS[one.state] ?? one.state,
-    title: waits ? "Browser needs you" : one.state === "done" ? `You gave ${name} its browser back` : "The browser was closed",
+    waits, state: tr(HANDOVER_WORDS[one.state] ?? one.state),
+    title: waits ? tr("Browser needs you") : one.state === "done" ? tr("You gave {name} its browser back", { name }) : tr("The browser was closed"),
     page: [one.title, one.domain || one.url].filter(Boolean).join(" · "),
-    note: waits ? `What you click and type here goes to the page alone: ${name} sees nothing of it, and goes on when you say you are done.` : "",
+    note: waits ? tr("What you click and type here goes to the page alone: {name} sees nothing of it, and goes on when you say you are done.", { name }) : "",
   };
 }
 
@@ -215,22 +216,22 @@ export function handoverCard(host, ui, t, id, card, most) {
   if (!said.waits) return frame.child(head).children(words).child(div().h(11));
   const shown = shotSize(host, one, wide), path = one.shot ? host.pictures.get(one.shot) : null;
   const shot = div().id(`bots-handover-shot-${id}`).relative().flex_none().w(shown.width).h(shown.height).rounded(10).overflow_hidden().bg(lit(t)).border_1().border_color(edge(t))
-    .cursor_pointer().tooltip("Click where you would click on the page").when(busy, (el) => el.opacity(0.7))
+    .cursor_pointer().tooltip(tr("Click where you would click on the page")).when(busy, (el) => el.opacity(0.7))
     // Where the press is within the picture is where the click is on the page.
     .on_mouse_down("left", (event, cx) => host.browserClick(one.bot, event.local_position, event.bounds?.width > 0 ? { width: event.bounds.width, height: event.bounds.height } : shown, cx))
-    .children(path ? [image(path).w(shown.width).h(shown.height)] : [h_flex().size_full().items_center().justify_center().text_size(12).text_color(t.dim).child(one.shot ? "Loading the page…" : "No picture of the page yet. Press Refresh.")]);
+    .children(path ? [image(path).w(shown.width).h(shown.height)] : [h_flex().size_full().items_center().justify_center().text_size(12).text_color(t.dim).child(one.shot ? tr("Loading the page…") : tr("No picture of the page yet. Press Refresh."))]);
   const hidden = host.browserMasked;
   const typing = h_flex().px(13).pt(9).gap(6).items_center()
     .child(h_flex().flex_1().min_w(0).h(30).px(9).items_center().rounded(9).border_1().border_color(t.input).bg(t.background)
       .child(Input.new(host.browserText).w_full().h(28).text_size(13).text_color(t.foreground)))
-    .child(host.chip(t, `bots-handover-mask-${id}`, hidden ? "Hidden" : "Shown", (_e, cx) => host.browserMask(!hidden, cx), hidden).tooltip(hidden ? "What you type is not shown. Press to show it." : "What you type is shown. Press to hide it."))
-    .child(host.button(t, `bots-handover-type-${id}`, "Type", (_e, cx) => host.browserType(one.bot, false, cx), { off: busy }));
+    .child(host.chip(t, `bots-handover-mask-${id}`, hidden ? tr("Hidden") : tr("Shown"), (_e, cx) => host.browserMask(!hidden, cx), hidden).tooltip(hidden ? tr("What you type is not shown. Press to show it.") : tr("What you type is shown. Press to hide it.")))
+    .child(host.button(t, `bots-handover-type-${id}`, tr("Type"), (_e, cx) => host.browserType(one.bot, false, cx), { off: busy }));
   const keys = h_flex().px(13).pt(7).gap(6).items_center().flex_wrap()
     .children(QUICK_KEYS.map((key) => host.button(t, `bots-handover-key-${key.toLowerCase()}-${id}`, key, (_e, cx) => host.browserAct(one.bot, { kind: "key", key }, cx), { off: busy })))
-    .child(host.button(t, `bots-handover-refresh-${id}`, busy ? "Working…" : "Refresh", (_e, cx) => host.browserAct(one.bot, { kind: "refresh" }, cx), { off: busy }))
+    .child(host.button(t, `bots-handover-refresh-${id}`, busy ? tr("Working…") : tr("Refresh"), (_e, cx) => host.browserAct(one.bot, { kind: "refresh" }, cx), { off: busy }))
     .child(div().flex_1())
-    .child(host.button(t, `bots-handover-close-${id}`, "Close browser", (_e, cx) => host.browserClose(one.bot, cx), { off: busy }))
-    .child(host.button(t, `bots-handover-done-${id}`, "I'm done", (_e, cx) => host.browserDone(one.bot, cx), { primary: true, off: busy }));
+    .child(host.button(t, `bots-handover-close-${id}`, tr("Close browser"), (_e, cx) => host.browserClose(one.bot, cx), { off: busy }))
+    .child(host.button(t, `bots-handover-done-${id}`, tr("I'm done"), (_e, cx) => host.browserDone(one.bot, cx), { primary: true, off: busy }));
   return frame.child(head).children(words)
     .child(div().px(13).pt(9).child(shot))
     .child(typing).child(keys)
