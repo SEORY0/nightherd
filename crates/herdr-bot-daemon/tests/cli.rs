@@ -308,7 +308,7 @@ fn the_library_from_the_command_line_and_over_mcp() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
     let list = text(home, &["library", "list"]);
-    assert!(list.contains("pstack\t56 skills\tLauren Tan (poteto) (MIT)\t") && list.lines().count() == 4 && list.starts_with("core\t11 skills\tNightherd (Apache-2.0)\t"), "{list}");
+    assert!(list.contains("pstack\t56 skills\tLauren Tan (poteto) (MIT)\t") && list.lines().count() == 4 && list.starts_with("core\t12 skills\tNightherd (Apache-2.0)\t"), "{list}");
     let shown = text(home, &["library", "show", "pstack"]);
     assert!(shown.contains("license: MIT\n") && shown.contains("\ninterrogate\t"), "{shown}");
     assert!(text(home, &["library", "show", "pstack", "--file", "LICENSE"]).contains("Lauren Tan"));

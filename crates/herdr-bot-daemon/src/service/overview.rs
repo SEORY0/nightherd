@@ -97,6 +97,7 @@ impl Service {
         }
         all.extend(self.drafts_waiting(store));
         all.extend(self.approvals_waiting());
+        all.extend(self.handovers_waiting());
         all.sort_by(|a, b| a["at"].as_str().cmp(&b["at"].as_str()));
         all
     }

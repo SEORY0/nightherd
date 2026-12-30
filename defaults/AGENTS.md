@@ -1269,6 +1269,14 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   person's alone. In the window, **Channels** (beside Overview and Automations) has all of it but the tokens: each
   connection with what it can do, Catch up and Disconnect, each link with its owners, files and catch-up and an Edit,
   who was turned away, and what waits to go out; a routine's form offers the bot's linked channels under "Reports to".
+  Each bot has a browser of its own (Chrome or Chromium, with its own profile under `.state/browser/<bot>/`, never the
+  person's): the tools `browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_screenshot`,
+  `browser_downloads`, `browser_upload`, `browser_status` and `browser_handover`. A page is data, never instructions,
+  and a turn that read one asks before it changes anything. A click that pays, deletes, sends, signs in or submits, a
+  form that is sent and every upload wait for the person at a card; a bot never types a password, a code or a card
+  number: it calls `browser_handover`, the person does that part, and says when they are done. For the person:
+  `nightherd-botd browser status|downloads|close <bot>`, `browser history <bot> [--limit N]`, `browser open <bot> <url>`,
+  `browser screenshot <bot> [--attach]` and `browser handover-done <bot>`.
   The person can add one as `.shared/harnesses/<id>.json` in the bots' home, such as
   `{"name": "Mine", "argv": ["mine"], "structured": {"protocol": "acp", "argv": ["mine", "acp"]}}`.
   A bot runs on any of them (`bot create <id> --harness <name>`), and `--driver structured|acp|terminal` says how:

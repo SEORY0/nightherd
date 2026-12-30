@@ -24,7 +24,7 @@ Beside `name` and `description`, a `SKILL.md` may say two things under `metadata
 - `nightherd-when: before`: the bot is told to read it before it begins such a job, every time. This is guidance in what the bot is told, and nothing enforces it.
 - `nightherd-tags: writing, mail`: the situations it is for. A bot with more than 40 skills is told them by name under these, and the ones that fit a message are described with that message.
 
-`core` and `everyday` name only tools that the daemon has now. Where the design (`docs/nightherd-design.md`, section 5) assumes connectors, a browser or routines that start at once, they say what works today: `plugin-setup` and `on-a-website` in `core`, and `plan-a-routine`, `watch-for-changes` and `morning-brief` in `everyday`. Bring them up to date in the phase that adds the ability.
+`core` and `everyday` name only tools that the daemon has now. Where the design (`docs/nightherd-design.md`, section 5) assumes connectors, a browser or routines that start at once, they say what works today: `plugin-setup` in `core`, and `plan-a-routine`, `watch-for-changes` and `morning-brief` in `everyday`. Bring them up to date in the phase that adds the ability.
 
 ## Changing something
 

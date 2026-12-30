@@ -54,6 +54,14 @@ pub const SERVICE_OPS: &[&str] = &[
     "know.history",
     "memory.show",
     "search",
+    // A bot's browser: how it is and what it downloaded, to look at, and
+    // what is the person's in a handover: acting on the page, saying that
+    // they are done, and closing it. Never what drives it for the bot.
+    "browser.status",
+    "browser.downloads",
+    "browser.handover_action",
+    "browser.handover_done",
+    "browser.close",
 ];
 
 /// The operations that only the gateway has: they are about the device
@@ -224,6 +232,15 @@ mod tests {
             "draft.create",
             "draft.done",
             "choice.ask",
+            // Driving a bot's browser is the bot's, by the daemon's own gates.
+            "browser.open",
+            "browser.read",
+            "browser.click",
+            "browser.type",
+            "browser.screenshot",
+            "browser.upload",
+            "browser.handover",
+            "browser.history",
             // And what is no operation at all.
             "",
             "pair",
@@ -259,6 +276,27 @@ mod tests {
                 assert!(!is_remote_op_allowed(&op), "{op}");
             }
         }
+    }
+
+    #[test]
+    fn a_device_watches_and_finishes_a_handover_and_drives_no_browser() {
+        let remote = [
+            "browser.status",
+            "browser.downloads",
+            "browser.handover_action",
+            "browser.handover_done",
+            "browser.close",
+        ];
+        for op in remote {
+            assert!(is_remote_op_allowed(op), "{op}");
+        }
+        // Whatever else is added to the browser later stays with the desktop.
+        for op in service_ops() {
+            if op.starts_with("browser.") && !remote.contains(&op.as_str()) {
+                assert!(!is_remote_op_allowed(&op), "{op}");
+            }
+        }
+        assert!(service_ops().iter().filter(|op| op.starts_with("browser.")).count() >= 13);
     }
 
     #[test]

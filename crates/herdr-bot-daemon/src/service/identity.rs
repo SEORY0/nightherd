@@ -28,7 +28,7 @@ use crate::ipc::{Peer, Request};
 /// What a bot may ask at the endpoint of its session, and the parameter that
 /// says who acts there: it is always the bot. Everything else is the person's,
 /// or the daemon's own.
-const BOT_OPS: [(&str, Option<&str>); 59] = [
+const BOT_OPS: [(&str, Option<&str>); 68] = [
     ("ping", None),
     ("whoami", None),
     // What it answered.
@@ -87,6 +87,18 @@ const BOT_OPS: [(&str, Option<&str>); 59] = [
     ("connector.find", Some("bot")),
     ("connector.ask", Some("bot")),
     ("connector.use", Some("bot")),
+    // Its browser (see `service::browser`): what a step there needs is
+    // decided where it arrives. What the person does in a handover, saying
+    // that they are done and closing the browser are the person's.
+    ("browser.status", Some("bot")),
+    ("browser.downloads", Some("bot")),
+    ("browser.open", Some("bot")),
+    ("browser.read", Some("bot")),
+    ("browser.click", Some("bot")),
+    ("browser.type", Some("bot")),
+    ("browser.screenshot", Some("bot")),
+    ("browser.upload", Some("bot")),
+    ("browser.handover", Some("bot")),
     // What it may know of itself, and what its instructions name beside the tools.
     ("bot.show", Some("id")),
     ("bot.status", Some("id")),
@@ -131,7 +143,7 @@ const JOB_OPS: [(&str, Option<&str>); 8] = [
 
 /// Operations in which a parameter says who acts. A bot or a subagent acts
 /// only as itself; the person may act for any of them, as they always could.
-const ACTS_AS: [(&str, &str); 18] = [
+const ACTS_AS: [(&str, &str); 27] = [
     ("dm", "from"),
     ("room.send", "from"),
     ("room.skip", "bot"),
@@ -150,6 +162,15 @@ const ACTS_AS: [(&str, &str); 18] = [
     ("connector.find", "bot"),
     ("connector.ask", "bot"),
     ("connector.use", "bot"),
+    ("browser.status", "bot"),
+    ("browser.downloads", "bot"),
+    ("browser.open", "bot"),
+    ("browser.read", "bot"),
+    ("browser.click", "bot"),
+    ("browser.type", "bot"),
+    ("browser.screenshot", "bot"),
+    ("browser.upload", "bot"),
+    ("browser.handover", "bot"),
 ];
 
 thread_local! {

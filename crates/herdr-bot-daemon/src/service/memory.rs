@@ -90,8 +90,13 @@ const OWN_TOOLS: &str = "mcp__herdr__";
 pub(super) fn reads_outside(name: &str, input: &Value) -> bool {
     // The daemon's own tools, by the one name its MCP server has in a
     // session: a server that only has that name in its own is somebody else's.
-    if name.strip_prefix(OWN_TOOLS).is_some_and(|tool| !tool.is_empty()) {
-        return false;
+    // Of those, only the browser takes in what a page says (see `service::browser`).
+    if let Some(tool) = name.strip_prefix(OWN_TOOLS).filter(|tool| !tool.is_empty()) {
+        return super::browser::reads_page(tool);
+    }
+    // As a bot in a terminal is noted to have used it.
+    if super::browser::reads_page(name) {
+        return true;
     }
     let name = name.to_lowercase();
     let web = ["webfetch", "websearch", "web_fetch", "web_search", "fetch", "browser", "web"];
@@ -316,7 +321,8 @@ impl Service {
             return false;
         };
         let tools = self.tools_of_turn(bot, began);
-        tools.iter().any(|(name, input)| reads_outside(name, input))
+        // Also a page that its browser showed it, which no line of the chat need tell.
+        tools.iter().any(|(name, input)| reads_outside(name, input)) || self.page_seen(bot)
     }
 
     /// A bot's settings, if it may write to memory at all.
@@ -1241,6 +1247,11 @@ mod tests {
         // The daemon's own tools, as a session names them.
         assert!(!reads_outside("mcp__herdr__remember", &json!({"fact": "likes tea"})));
         assert!(!reads_outside("mcp__herdr__search_past", &json!({"query": "tea"})));
+        // Its browser shows it what somebody else wrote.
+        for read in ["mcp__herdr__browser_open", "mcp__herdr__browser_read", "browser_click", "browser_type"] {
+            assert!(reads_outside(read, &json!({})), "{read}");
+        }
+        assert!(!reads_outside("mcp__herdr__browser_downloads", &json!({})));
         // Another server, also one that has the daemon's name in its own.
         for other in [
             "mcp__github__get_issue",

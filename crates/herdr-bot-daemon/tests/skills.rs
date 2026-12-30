@@ -713,7 +713,7 @@ fn a_bot_is_told_which_skills_to_read_first_and_many_by_situation() {
         );
         rig.ok("skill.shared.write", json!({"name": name, "text": text}));
     }
-    let more = MAX_LISTED_SKILLS - 11 - own.len();
+    let more = MAX_LISTED_SKILLS - 12 - own.len();
     for n in 0..more {
         let name = format!("chore-{n}");
         rig.ok(
@@ -736,7 +736,7 @@ fn a_bot_is_told_which_skills_to_read_first_and_many_by_situation() {
     let text = told(&rig, "a");
     assert!(
         text.contains("You have more skills than can be described here, so they are named by the situation they are for.")
-            && text.contains(" skill list a` describes all.\n- money: invoice, tax-return\n- kitchen: recipe-card\n- delegating: ")
+            && text.contains(" skill list a` describes all.\n- money: invoice, tax-return\n- kitchen: recipe-card\n- web: capture-page, looking-up, on-a-website\n- delegating: ")
             && text.contains("\n- other: chore-0, "),
         "{text}"
     );

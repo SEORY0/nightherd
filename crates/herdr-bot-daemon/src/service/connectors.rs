@@ -70,7 +70,7 @@ pub(super) const BROKERED: [&str; 3] = ["find_tool", "use_tool", "connect_app"];
 /// Whether `name`, a tool of the daemon's as a harness has it, is decided
 /// about by the broker.
 pub(super) fn brokered(name: &str) -> bool {
-    BROKERED.contains(&name) || split_name(name).is_some()
+    BROKERED.contains(&name) || split_name(name).is_some() || super::browser::is_tool(name)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -97,7 +97,12 @@ struct Waiting {
     args: Value,
     /// Why it was passed on to the person.
     review: Value,
+    /// For a call of a connected app: its plugin, its tool and the grade.
+    #[serde(skip_serializing_if = "Value::is_null")]
     connector: Value,
+    /// For a step in the bot's browser: the page and the element (see `browser`).
+    #[serde(skip_serializing_if = "Value::is_null")]
+    browser: Value,
     at: String,
     #[serde(skip)]
     at_ms: u64,
@@ -1047,7 +1052,7 @@ impl Service {
     }
 
     /// Who asks, for the record.
-    fn connector_actor(&self, params: &Params, bot: &str) -> String {
+    pub(super) fn connector_actor(&self, params: &Params, bot: &str) -> String {
         match self.owner(params) {
             Ok(Some((BOT_LABEL, id))) => format!("bot:{id}"),
             Ok(Some((TASK_LABEL, id))) => format!("task:{id}"),
@@ -1355,9 +1360,20 @@ impl Service {
             Some(job) => job.in_routine(),
             None => self.turn_now(bot).1,
         };
-        match self.connector_step(
+        let step = self.connector_step(
             &config, &plugin, tool, &args, grade, confirmed, outside, &turn, in_run,
-        ) {
+        );
+        // What a page said in this turn decides nothing in an app either:
+        // a change that would have run by itself waits for the person.
+        let step = match step {
+            Step::Run if job.is_none() && grade.changes() && self.page_seen(bot) => {
+                let reason = super::browser::PAGE_SEEN.to_owned();
+                self.audited(audit::DAEMON, Some(bot), "review", format!("{name}: {} (outside: {reason})", keys(&args)), "asked");
+                Step::Ask { by: "outside", reason, rule: None }
+            }
+            step => step,
+        };
+        match step {
             Step::Run => {}
             Step::Refuse(code, why) => return refuse(code, why),
             Step::Ask { by, reason, rule } => {
@@ -1617,6 +1633,28 @@ impl Service {
         review: Value,
         summary: &str,
     ) -> Result<(), ServiceError> {
+        let (plugin, tool) = split_name(name).unwrap_or_default();
+        let connector = json!({ "plugin": plugin, "tool": tool, "grade": grade });
+        self.call_wait(config, job, actor, name, args, turn, review, summary, ("connector", connector))
+    }
+
+    /// The same for any call that the daemon itself decides about: one of a
+    /// connected app (`about` is `connector` and what the card says of it),
+    /// or a step in the bot's browser (`browser`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn call_wait(
+        &self,
+        config: &BotConfig,
+        job: Option<&Task>,
+        actor: &str,
+        name: &str,
+        args: &Value,
+        turn: Option<String>,
+        review: Value,
+        summary: &str,
+        about: (&'static str, Value),
+    ) -> Result<(), ServiceError> {
+        let (kind, about) = about;
         let bot = config.id.as_str();
         // Who makes the call: what was refused or allowed is theirs alone.
         let who = job.map_or(bot, |job| job.id.as_str());
@@ -1636,7 +1674,7 @@ impl Service {
             self.audited(
                 actor,
                 Some(bot),
-                "connector",
+                kind,
                 format!("{summary}: refused before"),
                 "refused",
             );
@@ -1665,7 +1703,10 @@ impl Service {
                     one.id.clone()
                 }
                 None => {
-                    let (plugin, tool) = split_name(name).unwrap_or_default();
+                    let (connector, browser) = match kind {
+                        "browser" => (Value::Null, about),
+                        _ => (about, Value::Null),
+                    };
                     let one = Waiting {
                         id: new_id('a', now),
                         bot: bot.to_owned(),
@@ -1674,7 +1715,8 @@ impl Service {
                         tool: name.to_owned(),
                         args: args.clone(),
                         review: review.clone(),
-                        connector: json!({ "plugin": plugin, "tool": tool, "grade": grade }),
+                        connector,
+                        browser,
                         at: time::rfc3339(now),
                         at_ms: now,
                         turn: turn.clone(),
@@ -1684,7 +1726,11 @@ impl Service {
                         told: false,
                     };
                     let (shown_args, cut) = clip_value(args, MAX_APPROVAL_BYTES);
-                    let mut body = json!({ "tool": name, "args": shown_args, "reason": null, "state": "pending", "review": review, "connector": one.connector });
+                    let mut body = json!({ "tool": name, "args": shown_args, "reason": null, "state": "pending", "review": review });
+                    body[kind] = match kind {
+                        "browser" => one.browser.clone(),
+                        _ => one.connector.clone(),
+                    };
                     if cut {
                         body["args_clipped"] = json!(true);
                     }
@@ -1710,7 +1756,7 @@ impl Service {
                     if let Some(job) = job {
                         self.job_waits(&job.id);
                     }
-                    self.audited(actor, Some(bot), "connector", summary.to_owned(), "asked");
+                    self.audited(actor, Some(bot), kind, summary.to_owned(), "asked");
                     id
                 }
             }
