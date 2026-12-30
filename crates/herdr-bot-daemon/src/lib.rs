@@ -20,6 +20,7 @@ pub mod daemon;
 pub mod drafts;
 pub mod events;
 pub mod files;
+pub mod gateway;
 pub mod guard;
 pub mod harness;
 pub mod ipc;

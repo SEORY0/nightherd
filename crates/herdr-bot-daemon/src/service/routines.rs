@@ -1895,7 +1895,10 @@ fn begin_event_run(
     limit: Option<&str>,
     now: u64,
 ) -> std::io::Result<()> {
-    let before = routine.trigger.as_ref().and_then(|trigger| trigger.cursor.clone());
+    // Where it stands in the store now, not in `routine`: that was read
+    // before the store was held, and its place may have been changed since
+    // (turning it on again begins at the newest event).
+    let before = routines.get(&routine.id)?.trigger.as_ref().and_then(|trigger| trigger.cursor.clone());
     routines.set_cursor(&routine.id, newest, now)?;
     let begun = match limit {
         Some(why) => routines.skip(routine, Cause::Event, now, why, now),
@@ -1904,7 +1907,10 @@ fn begin_event_run(
     if begun.is_err() {
         // Nothing stands for them yet: back to where it was, as far as that
         // can still be written, so that they are gathered again.
-        if let Err(e) = routines.set_cursor(&routine.id, before.as_deref(), now) {
+        // One that is gone meanwhile has no place to go back to.
+        if routines.find(&routine.id).is_some()
+            && let Err(e) = routines.set_cursor(&routine.id, before.as_deref(), now)
+        {
             eprintln!("nightherd-botd: routine {}: cannot go back in its inbox: {e}", routine.id);
         }
     }
@@ -1969,4 +1975,49 @@ fn run_json(run: &Run) -> Reply {
         json.as_object_mut().map(|json| json.remove(key));
     }
     Ok(json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn going_back_in_the_inbox_keeps_a_place_that_changed_meanwhile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut routines = crate::routines::Routines::open(tmp.path().join("routines")).unwrap();
+        let new: Routine = serde_json::from_value(json!({
+            "id": "", "bot": "ada", "name": "Deploys", "prompt": "Say what was deployed", "when": "on webhook deploy",
+            "time_zone": "UTC", "grace_s": 3600, "retries": 0, "fresh": true, "quiet": true, "notify": true,
+            "cooldown_s": 60, "max_per_day": 10, "state": "active", "since_ms": 0, "created_at": "", "updated_at": "",
+        }))
+        .unwrap();
+        let (routine, _) = routines.add(new, 1_000).unwrap();
+        let cursor = |routines: &crate::routines::Routines| routines.get(&routine.id).unwrap().trigger.as_ref().unwrap().cursor.clone();
+
+        // What the loop read before it held the store: the place was `e1`.
+        let read = routines.set_cursor(&routine.id, Some("e1"), 2_000).unwrap();
+        // Meanwhile the person turned it on again, which begins anew.
+        routines.set_cursor(&routine.id, None, 3_000).unwrap();
+        // The run cannot be recorded: the log of this bot is no file.
+        let lost = Routine { bot: "ghost".into(), ..read.clone() };
+        std::fs::create_dir(tmp.path().join("routines/ghost.jsonl")).unwrap();
+        for limit in [None, Some("the limit of 10 runs a day is reached")] {
+            assert!(begin_event_run(&mut routines, &lost, Some("e9"), vec![json!({ "id": "e9" })], limit, 4_000).is_err());
+            // Back to the place of the store, not to the one read earlier.
+            assert_eq!(cursor(&routines), None);
+        }
+
+        // Without anything in between, it goes back to where it was.
+        routines.set_cursor(&routine.id, Some("e2"), 5_000).unwrap();
+        assert!(begin_event_run(&mut routines, &lost, Some("e9"), Vec::new(), None, 6_000).is_err());
+        assert_eq!(cursor(&routines), Some("e2".into()));
+        // And a run that is recorded keeps the new place.
+        begin_event_run(&mut routines, &read, Some("e9"), vec![json!({ "id": "e9" })], None, 7_000).unwrap();
+        assert_eq!(cursor(&routines), Some("e9".into()));
+        assert_eq!(routines.runs(&routine.id).len(), 1);
+
+        // One that is gone has no place to go back to, and that is no panic.
+        routines.delete(&routine.id, 8_000).unwrap();
+        assert!(begin_event_run(&mut routines, &read, Some("e10"), Vec::new(), None, 9_000).is_err());
+    }
 }

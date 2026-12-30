@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fs;
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use crate::config::Autonomy;
 use crate::files::write_atomic;
@@ -32,9 +34,144 @@ pub struct Settings {
     /// No summaries of conversations are written in the background.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub summaries_off: bool,
+    /// The gateway for the person's other devices (see `gateway`). Off
+    /// unless the person turns it on.
+    #[serde(default, skip_serializing_if = "RemoteSettings::is_default")]
+    pub remote: RemoteSettings,
     /// Fields this build doesn't know, kept when the file is rewritten.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// The port the gateway listens on unless the person says another.
+pub const DEFAULT_REMOTE_PORT: u16 = 7420;
+/// Says the address of this machine in a tailnet, in place of asking
+/// `tailscale`: for trying the gateway without one. It is checked like any other.
+pub const TAILSCALE_IP_VARIABLE: &str = "NIGHTHERD_TAILSCALE_IP";
+/// How long `tailscale ip` may take.
+const TAILSCALE_WAIT: Duration = Duration::from_secs(2);
+
+/// Where the person's other devices reach the daemon, and whether they can.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The address of this machine to listen on: itself, or one in a private
+    /// network or a tailnet. Never all of them, and never a public one.
+    #[serde(default = "loopback")]
+    pub bind: String,
+    #[serde(default = "remote_port")]
+    pub port: u16,
+    /// Whether `POST /hooks/<id>` takes signed calls. Nothing else of the
+    /// gateway answers without a paired device.
+    #[serde(default)]
+    pub hooks_enabled: bool,
+}
+
+fn loopback() -> String {
+    "127.0.0.1".into()
+}
+
+fn remote_port() -> u16 {
+    DEFAULT_REMOTE_PORT
+}
+
+impl Default for RemoteSettings {
+    fn default() -> Self {
+        Self { enabled: false, bind: loopback(), port: DEFAULT_REMOTE_PORT, hooks_enabled: false }
+    }
+}
+
+impl RemoteSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Refuses an address that would open the gateway to everybody.
+    pub fn validate(&self) -> io::Result<()> {
+        self.addr().map(drop)
+    }
+
+    /// Where to listen. Port 0 is any free one, for tests.
+    pub fn addr(&self) -> io::Result<SocketAddr> {
+        Ok(SocketAddr::new(private_bind(&self.bind)?, self.port))
+    }
+}
+
+/// The address to listen on that `bind` names, if only this machine, a
+/// private network or a tailnet can reach it: loopback, `10.0.0.0/8`,
+/// `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`, and what Tailscale gives
+/// out (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`). `0.0.0.0` and `::` are all
+/// addresses of the machine at once, the public ones among them, and are
+/// refused like any public one. A name other than `localhost` is refused
+/// too: what it stands for can change.
+pub fn private_bind(bind: &str) -> io::Result<IpAddr> {
+    let invalid = |why: &str| {
+        let error = format!("the gateway cannot listen on {bind:?}: {why}. Use 127.0.0.1, or the address of this machine in a private network or a tailnet");
+        Err(io::Error::new(io::ErrorKind::InvalidInput, error))
+    };
+    let text = bind.trim();
+    if text.eq_ignore_ascii_case("localhost") {
+        return Ok(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+    let text = text.strip_prefix('[').and_then(|text| text.strip_suffix(']')).unwrap_or(text);
+    let Ok(ip) = text.parse::<IpAddr>() else {
+        return invalid("it is no address");
+    };
+    if ip.is_unspecified() {
+        return invalid("that is every address of this machine, the public ones too");
+    }
+    if !is_private(ip) {
+        return invalid("it is a public address");
+    }
+    Ok(ip)
+}
+
+/// Whether only this machine, a private network or a tailnet reaches `ip`.
+pub fn is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => private_v4(ip),
+        // An IPv4 address written as IPv6 is judged as what it is.
+        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+            Some(ip) => private_v4(ip),
+            // `fc00::/7`, which the tailnet's `fd7a:115c:a1e0::/48` is in.
+            None => ip.is_loopback() || ip.segments()[0] & 0xfe00 == 0xfc00,
+        },
+    }
+}
+
+fn private_v4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.is_private() || is_tailnet_v4(ip)
+}
+
+/// `100.64.0.0/10`: the addresses that carriers share, which Tailscale
+/// gives to the machines of a tailnet.
+fn is_tailnet_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 100 && b & 0xc0 == 64
+}
+
+/// The address of this machine in its tailnet, if it is in one: what
+/// [`TAILSCALE_IP_VARIABLE`] says, else what `tailscale ip -4` prints.
+/// None when neither names an address that the gateway may listen on.
+pub fn tailscale_ip() -> Option<String> {
+    match std::env::var(TAILSCALE_IP_VARIABLE) {
+        Ok(said) if !said.trim().is_empty() => tailnet_address(&said),
+        _ => {
+            let mut command = std::process::Command::new("tailscale");
+            command.args(["ip", "-4"]);
+            let out = crate::process::run(&mut command, TAILSCALE_WAIT).ok()?;
+            out.success.then(|| tailnet_address(&out.stdout)).flatten()
+        }
+    }
+}
+
+/// The first line of `text`, if it is an address that [`private_bind`] takes
+/// and no loopback: that one is no way in from another device.
+fn tailnet_address(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let ip = line.parse::<IpAddr>().ok().filter(|ip| is_private(*ip) && !ip.is_loopback() && !ip.is_unspecified())?;
+    Some(ip.to_string())
 }
 
 /// Who does the coding work that bots hand over, and how far they go.
@@ -185,6 +322,74 @@ mod tests {
         settings.save(&home).unwrap();
         let saved = Settings::load(&home).unwrap();
         assert_eq!((saved.keep_awake, &saved.extra["later"]), (KeepAwake::Always, &Value::from(1)));
+    }
+
+    #[test]
+    fn the_gateway_is_off_and_old_settings_stay_as_they_are() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = BotHome::at(tmp.path()).unwrap();
+        fs::create_dir_all(home.state_dir()).unwrap();
+        fs::write(home.state_dir().join(FILE), r#"{"keep_awake":"working"}"#).unwrap();
+        let mut settings = Settings::load(&home).unwrap();
+        let remote = RemoteSettings { enabled: false, bind: "127.0.0.1".into(), port: 7420, hooks_enabled: false };
+        assert_eq!(settings.remote, remote);
+        // Nothing about it is written while it is as it began.
+        settings.save(&home).unwrap();
+        assert!(!fs::read_to_string(home.state_dir().join(FILE)).unwrap().contains("remote"));
+        settings.remote = RemoteSettings { enabled: true, bind: "100.64.1.2".into(), ..remote };
+        settings.save(&home).unwrap();
+        assert_eq!(Settings::load(&home).unwrap().remote.addr().unwrap().to_string(), "100.64.1.2:7420");
+        // What a file leaves out is the default.
+        fs::write(home.state_dir().join(FILE), r#"{"remote":{"enabled":true}}"#).unwrap();
+        let remote = Settings::load(&home).unwrap().remote;
+        assert_eq!((remote.enabled, remote.bind.as_str(), remote.port, remote.hooks_enabled), (true, "127.0.0.1", 7420, false));
+    }
+
+    #[test]
+    fn the_gateway_listens_only_where_no_stranger_reaches_it() {
+        for (bind, ip) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("localhost", "127.0.0.1"),
+            (" LOCALHOST ", "127.0.0.1"),
+            ("127.0.0.53", "127.0.0.53"),
+            ("::1", "::1"),
+            ("[::1]", "::1"),
+            ("100.64.1.2", "100.64.1.2"),
+            ("100.127.255.254", "100.127.255.254"),
+            ("fd7a:115c:a1e0::1", "fd7a:115c:a1e0::1"),
+            ("10.0.0.7", "10.0.0.7"),
+            ("172.16.0.1", "172.16.0.1"),
+            ("172.31.255.1", "172.31.255.1"),
+            ("192.168.1.5", "192.168.1.5"),
+            ("fc00::1", "fc00::1"),
+            ("fdab::2", "fdab::2"),
+            ("::ffff:192.168.1.5", "::ffff:192.168.1.5"),
+        ] {
+            assert_eq!(private_bind(bind).unwrap().to_string(), ip, "{bind}");
+        }
+        for bind in [
+            "0.0.0.0", "::", "[::]", "::ffff:0.0.0.0", "8.8.8.8", "1.1.1.1", "100.63.255.255", "100.128.0.1", "172.15.0.1", "172.32.0.1",
+            "192.169.0.1", "169.254.1.1", "fe80::1", "2001:4860:4860::8888", "::ffff:8.8.8.8", "fe00::1", "255.255.255.255", "", "example.com",
+            "my-laptop.tailnet.ts.net", "127.0.0.1:7420", "*",
+        ] {
+            let refused = private_bind(bind).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{bind}");
+            let remote = RemoteSettings { bind: bind.into(), ..RemoteSettings::default() };
+            assert!(remote.validate().is_err() && remote.addr().is_err(), "{bind}");
+        }
+        assert!(private_bind("0.0.0.0").unwrap_err().to_string().contains("every address"));
+        assert!(private_bind("8.8.8.8").unwrap_err().to_string().contains("public"));
+    }
+
+    #[test]
+    fn a_tailnet_address_is_one_that_the_gateway_may_listen_on() {
+        assert_eq!(tailnet_address("100.64.1.2\n"), Some("100.64.1.2".into()));
+        assert_eq!(tailnet_address("\n 100.101.102.103 \nfd7a:115c:a1e0::1\n"), Some("100.101.102.103".into()));
+        assert_eq!(tailnet_address("fd7a:115c:a1e0::1"), Some("fd7a:115c:a1e0::1".into()));
+        // A stand-in is checked like the real one: nothing public, not everything, not this machine alone.
+        for said in ["8.8.8.8", "0.0.0.0", "::", "127.0.0.1", "", "not logged in", "100.64.1.2:80"] {
+            assert_eq!(tailnet_address(said), None, "{said}");
+        }
     }
 
     #[test]
