@@ -837,6 +837,7 @@ fn what_began_outside_is_asked_about_whatever_else_would_let_it_through() {
             text: asking(uses),
             direct: false,
             mentions_us: false,
+            ..Default::default()
         };
         fakes.service().take("work", said).unwrap();
         let flushed = json!(fakes.service().flush_bot("a", true).unwrap());

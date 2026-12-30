@@ -665,6 +665,7 @@ fn outside_says(rig: &Rig, bot: &str, terminal: &str, text: &str) {
         text: text.into(),
         direct: false,
         mentions_us: false,
+        ..Default::default()
     };
     rig.service().take("work", said).unwrap();
     rig.deliver(bot, terminal);

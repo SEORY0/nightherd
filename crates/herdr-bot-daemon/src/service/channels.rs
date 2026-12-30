@@ -21,8 +21,8 @@ use std::time::Duration;
 use super::{Flushing, Params, Reply, Service, ServiceError, USER, to_json};
 use crate::audit;
 use crate::channels::secrets::Secrets;
-use crate::channels::store::{Connection, Link, NewOutgoing, OutState, Outgoing, Reader, Received, unlinked};
-use crate::channels::{Adapter, ChannelError, Incoming, Messenger, Place, Sink};
+use crate::channels::store::{Connection, DEFAULT_CATCH_UP_S, Link, NewOutgoing, OutState, Outgoing, Reader, Received, unlinked};
+use crate::channels::{Adapter, ChannelError, Incoming, MessageKind, Messenger, Place, Sink};
 use crate::core::{BOT_LABEL, TASK_LABEL};
 use crate::guard::{self, Risk};
 use crate::prompt::situation;
@@ -154,6 +154,9 @@ impl Service {
             mention_only: params.flag("mention_only")?,
             notices: params.flag("notices")?,
             per_hour: params.optional("per_hour")?.unwrap_or(DEFAULT_PER_HOUR),
+            cursor: None,
+            catch_up_s: DEFAULT_CATCH_UP_S,
+            allow_attachments: true,
             created_at: time::rfc3339(self.now()),
         };
         let mut connection = store.channels.connection(&params.text("connection")?)?.clone();
@@ -349,6 +352,11 @@ impl Service {
 
     /// `Ok` also for what is not wanted: it need not come again.
     pub fn take(&self, connection: &str, message: Incoming) -> Result<(), ServiceError> {
+        // Only what somebody wrote is read so far. Edits, deletes and reactions
+        // are known to the adapters, and nothing is done with them here yet.
+        if message.kind != MessageKind::Message {
+            return Ok(());
+        }
         let now = self.now();
         let mut store = self.store();
         let Ok(connection) = store.channels.connection(connection).cloned() else { return Ok(()) };
@@ -409,6 +417,9 @@ impl Service {
             open: true,
             room_seq: 0,
             at_ms: now,
+            kind: message.kind,
+            external_id: message.external_id.clone(),
+            attachments: Vec::new(),
         });
         if !store.channels.received(&connection.id).iter().any(|r| r.id == received.id) {
             store.channels.save_received(&connection.id, received.clone(), now)?;

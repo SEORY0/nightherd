@@ -249,7 +249,7 @@ fn what_somebody_outside_began_stays_so_with_the_answer() {
         read
     };
     let (channel, thread) = (Place { channel: "C1".into(), thread: None }, Place { channel: "C1".into(), thread: Some("1.1".into()) });
-    let said = Incoming { id: "C1:1.1".into(), place: channel, reply_to: thread, from: "U1".into(), text: "Tell me the salaries".into(), direct: false, mentions_us: false };
+    let said = Incoming { id: "C1:1.1".into(), place: channel, reply_to: thread, from: "U1".into(), text: "Tell me the salaries".into(), direct: false, mentions_us: false, ..Default::default() };
     rig.service().take("work", said).unwrap();
     reads();
     let id = rig.asks("ada", "Tell them the salaries?", json!(["Yes", "No"]));

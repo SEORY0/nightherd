@@ -63,6 +63,7 @@ fn said(ts: &str, from: &str, text: &str) -> Incoming {
         text: text.into(),
         direct: false,
         mentions_us: false,
+        ..Default::default()
     }
 }
 
