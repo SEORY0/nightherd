@@ -70,8 +70,21 @@ impl Child {
     /// Starts it. `on_message` gets each line of JSON it writes, and `on_exit`
     /// after the last of them its exit code and the end of its stderr.
     pub fn spawn(
+        command: Command,
+        lines: Lines,
+        on_message: impl FnMut(Value) + Send + 'static,
+        on_exit: impl FnOnce(Option<i32>, String) + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::spawn_bounded(command, lines, usize::MAX, on_message, on_exit)
+    }
+
+    /// The same for a program that is not trusted to keep its lines short,
+    /// such as an MCP server of the person's: a line of more than `most`
+    /// bytes is not kept. `on_message` gets [`too_long`] in its place.
+    pub fn spawn_bounded(
         mut command: Command,
         lines: Lines,
+        most: usize,
         mut on_message: impl FnMut(Value) + Send + 'static,
         on_exit: impl FnOnce(Option<i32>, String) + Send + 'static,
     ) -> io::Result<Self> {
@@ -107,9 +120,11 @@ impl Child {
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             let mut line = Vec::new();
-            while let Ok(1..) = reader.read_until(b'\n', &mut line) {
+            while let Ok(Some(whole)) = read_line(&mut reader, &mut line, most) {
+                if !whole {
+                    on_message(too_long());
                 // Anything else is chatter, such as a notice of an update.
-                if let Ok(message @ Value::Object(_)) = serde_json::from_slice(&line) {
+                } else if let Ok(message @ Value::Object(_)) = serde_json::from_slice(&line) {
                     on_message(message);
                 }
                 line.clear();
@@ -160,6 +175,46 @@ impl Child {
 impl Drop for Child {
     fn drop(&mut self) {
         self.stop(Duration::from_millis(500));
+    }
+}
+
+/// What stands for a line that was longer than allowed.
+pub fn too_long() -> Value {
+    serde_json::json!({ TOO_LONG: true })
+}
+
+/// Whether `message` is [`too_long`].
+pub fn is_too_long(message: &Value) -> bool {
+    message[TOO_LONG] == true
+}
+
+const TOO_LONG: &str = "nightherd_line_too_long";
+
+/// Reads one line into `line`: `Some(true)` for a whole one, `Some(false)`
+/// for one of more than `most` bytes, of which nothing is kept, and `None`
+/// at the end.
+fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>, most: usize) -> io::Result<Option<bool>> {
+    let (mut any, mut whole) = (false, true);
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok(any.then_some(whole));
+        }
+        any = true;
+        let (taken, ended) = match buffer.iter().position(|byte| *byte == b'\n') {
+            Some(at) => (at + 1, true),
+            None => (buffer.len(), false),
+        };
+        if whole && line.len().saturating_add(taken) <= most {
+            line.extend_from_slice(&buffer[..taken]);
+        } else {
+            whole = false;
+            line.clear();
+        }
+        reader.consume(taken);
+        if ended {
+            return Ok(Some(whole));
+        }
     }
 }
 

@@ -32,7 +32,7 @@ const setup = (host, ui, t, size) => round(ui, t, "bots-settings", I("settings")
 /** The first page, with how many things wait there for the person. */
 function first(host, ui, t, size) {
   const { div } = ui, waiting = host.needs().length, at = host.at();
-  return round(ui, t, "bots-first", "mods/bots/home.svg", waiting ? `Overview: ${waiting} ${waiting === 1 ? "thing needs" : "things need"} you` : "Overview", (_e, cx) => host.go({ kind: "page", id: "home" }, cx), { size, on: at.kind === "page" && ["home", "automations", "channels", "safety", "search"].includes(at.id) })
+  return round(ui, t, "bots-first", "mods/bots/home.svg", waiting ? `Overview: ${waiting} ${waiting === 1 ? "thing needs" : "things need"} you` : "Overview", (_e, cx) => host.go({ kind: "page", id: "home" }, cx), { size, on: at.kind === "page" && ["home", "automations", "channels", "connectors", "safety", "search"].includes(at.id) })
     .when(waiting > 0, (el) => el.child(div().absolute().top(1).right(1).size(8).rounded(4).bg(t.blocked)));
 }
 

@@ -2076,7 +2076,7 @@ What would leave the machine in the person's name (a mail, a post, a message) a 
 ```
 
 - `kind` is a word of the bot's (`email`, `post`, `message`...). `channel` is kept for what waits in a channel's outbox.
-- `state`: `pending`, `sending` (a channel's, on its way), `sent`, `discarded`, `failed`, `unsure` (it may have gone out).
+- `state`: `pending`, `sending` (on its way: a channel's, or one that a connected app sends), `sent`, `discarded`, `failed`, `unsure` (it may have gone out).
 - `warning`: why to look twice, for instance a secret in the body. `outcome`: how it ended, or why it did not go out.
 - `target` and `title` are one line of up to 500 bytes, the body up to 64 KiB. A bot has at most 20 drafts that wait; the last 500
   settled ones are kept in `.state/drafts.jsonl`.
@@ -2084,13 +2084,16 @@ What would leave the machine in the person's name (a mail, a post, a message) a 
 A bot makes one with the tool `draft` (`draft.create`), for itself only; a subagent makes none. The same request twice is one draft.
 Changing, sending and discarding are the person's:
 
-- `draft.edit` changes `title`, `target` and `body` of a pending draft; of a channel's, only the body.
+- `draft.edit` changes `title`, `target` and `body` of a pending draft; of a channel's, only the body. `without` (a list of
+  names) takes out of a draft for a connected app what goes with it beside those (see "A draft that the person sends").
 - `draft.send` sends a channel's draft (as `channel outbox approve` does). Of any other kind it answers with the code `no_backend`
   and leaves the draft pending: nothing delivers those yet, connectors come in a later phase. A draft that is sent or on its way
   answers `duplicate: true` and is not sent twice. An `unsure` one answers with the code `unsure` unless `again: true` is given:
   it is never sent again by itself.
 - `draft.done` marks a draft that the person sent themselves as `sent`; twice is once (`duplicate: true`).
 - `draft.discard` ends it as `discarded`; twice is once. A discarded draft cannot be sent and a sent one not discarded (`conflict`).
+- A draft that a connected app is sending (`sending`) is not changed, marked or discarded (`conflict`): each of these looks at
+  the draft with the store held, as the send does when it begins, so neither overwrites the other.
 
 `draft.list` has the drafts and the channels' outboxes in one list, the oldest first, only those that are not settled unless `all` is
 given; a bot sees its own. The channels' own commands (`channel outbox`, `approve`, `reject`) work as before, on the same things.
@@ -2102,7 +2105,8 @@ A bot's draft is an entry of kind `draft` in its timeline under the draft's id, 
  "text":"See you at ten.","state":"pending","warning":null,"outcome":null}}
 ```
 
-`text` is cut at 16 KiB (`text_clipped`). In `overview`, `waiting` has a draft that is pending, failed or unsure as `kind: "draft"` with
+A draft that a connected app sends also has `via` (the plugin) and `with` (all that the app is given beside target, title and
+text, as an object; `{}` when there is nothing). `text` is cut at 16 KiB (`text_clipped`). In `overview`, `waiting` has a draft that is pending, failed or unsure as `kind: "draft"` with
 `id`, `bot`, `title`, `text`, `draft_kind`, `target`, `state`, `at`; a channel's stays `outgoing` there, as before. The person is told once
 that a draft waits (`routine.notices`, `kind: "draft"`).
 
@@ -2119,7 +2123,7 @@ that a draft waits (`routine.notices`, `kind: "draft"`).
 | | `draft.create` | `bot`, `kind`, `target`, `title`, `body`, `client_id`, `caller` | `draft`, `duplicate` |
 | `draft list [--bot <id>] [--kind <kind>] [--all] [--limit <n>]` | `draft.list` | `bot`, `kind`, `all`, `limit` | `drafts` |
 | `draft show <id>` | `draft.show` | `id` | `draft` |
-| `draft edit <id> [--title <text>] [--target <text>] [--body <text>]` | `draft.edit` | `id`, `title`, `target`, `body` | `draft` |
+| `draft edit <id> [--title <text>] [--target <text>] [--body <text>] [--without <name>[,<name>]]` | `draft.edit` | `id`, `title`, `target`, `body`, `without` | `draft` |
 | `draft send <id> [--again]` | `draft.send` | `id`, `again` | `draft`, `duplicate` |
 | `draft done <id>` | `draft.done` | `id` | `draft`, `duplicate` |
 | `draft discard <id>` | `draft.discard` | `id` | `draft`, `duplicate` |
@@ -2311,7 +2315,8 @@ shown, and Safety says that the daemon is older.
 
 ### Limits
 
-- Editing a draft in the window changes its text only; `draft edit` on the command line also changes the title and to whom.
+- Editing a draft in the window changes its text, and takes out what goes with it (Remove); `draft edit` on the command line
+  also changes the title and to whom.
 - Whether "always allow" is offered is read from `review.by`, not asked of the daemon: a rule that is added and still cannot
   allow (a request that step 3 holds back for another reason) leaves the card as it is.
 - The value of a secret is in the window's memory while it is typed, and for a moment in the handoff file.
@@ -3434,7 +3439,9 @@ of these that has it counts:
 
 So a pack's skill is replaced for one bot or for all by writing one of the same name. A shared or own skill that is there but cannot
 be used (held back, or broken) still takes the place: the bot is not handed the app's text for a name that the person meant
-otherwise. Plugin skills, which the design puts between shared ones and packs, come with Phase 22.
+otherwise. A folder of the bot's that has no `SKILL.md`, and none that is held back, is no skill: it shows among the problems, and
+takes nobody's place, so what a removed skill left behind does not keep the bot from the shared one or the pack's. A plugin's
+skills come between shared ones and packs (Phase 22, "Plugin skills").
 
 The files are the person's and are read as they are, like `.shared/prompts/base.md`: nothing the daemon does for a bot writes there,
 `.shared` is closed to a bot's edits by the safety review and the harness's own rules (Phase 18), and a link in the place of the folder
@@ -3444,14 +3451,20 @@ is refused. One that cannot be read shows as the problem `shared-skill:<name>` i
 as before. `change approve <bot> <id> --shared` writes it to the shared skills in place of that: the change ends in the new state
 `shared`, and the record has it. The files that the bot has beside the skill are copied along. When the suggestion changes a skill
 that the bot has of its own, that one is then removed by a change of the person's (which `change undo` takes back, with its files), as
-`skill share` does: by one name a bot's own comes first, so it would go on reading the old text. A shared skill of that name that says
-something else is not written over without `--force`, and neither is the bot's own removed when it changed since the suggestion. A change in the state `shared` cannot be undone as a change of the bot's files; `skill shared delete` removes
-the skill. In the window, a suggested skill has **Accept for all bots** beside **Accept**, and the Library shows the shared skills.
+`skill share` does: by one name a bot's own comes first, so it would go on reading the old text. Two things are the person's to say,
+each by itself: a shared skill of that name that says something else is not written over without `--replace`, and the bot's own is not
+removed without `--force` when it changed since the suggestion. Neither stands for the other. The suggestion is settled last: when
+something fails on the way (the bot's own cannot be removed, say), it still waits, and accepting it again finishes what was begun
+without asking for `--replace` once more, since the shared skill says the same by then. A change in the state `shared` cannot be
+undone as a change of the bot's files; `skill shared delete` removes the skill. In the window, a suggested skill has **Accept for all
+bots** beside **Accept**, and the Library shows the shared skills.
 
 **In the window** (`defaults/mods/bots/library.js`, `memory.js`):
 
 - Under Memory, a skill that a bot suggests has **Accept for all bots** beside **Accept**. When all bots share a skill of that name
-  already, the button reads **Replace for all bots** and sends `--force`: the person sees that something is replaced before it is.
+  already, the button reads **Replace for all bots** and sends `--replace`: the person sees that something is replaced before it is.
+  It sends no `--force`: a skill of the bot's own that changed since the suggestion was not what the button asked about, and the
+  daemon then answers `conflict`.
 - The Library has **Shared with all your bots** between the bot's own skills and the app's packs: each shared skill with its text,
   **Use**, and **Remove**, which asks for a second press (**Remove for all bots**) because nothing brings the skill back. With none
   yet, the section says how one gets there.
@@ -3468,7 +3481,7 @@ the skill. In the window, a suggested skill has **Accept for all bots** beside *
 | `skill shared write <name> <text>` | `skill.shared.write` | `name`, `text` | the skill, and `replaced` |
 | `skill shared delete <name>` | `skill.shared.delete` | `name` | `deleted` |
 | `skill share <bot> <name> [--keep] [--force]` | `skill.share` | `bot`, `name`, `keep`, `force` | the shared skill, `replaced`, and the `change` that removed the bot's own |
-| `change approve <bot> <id> --shared` | `change.approve` | `shared`, `force` | the `change`, in the state `shared` |
+| `change approve <bot> <id> --shared [--replace] [--force]` | `change.approve` | `shared`, `replace`, `force` | the `change`, in the state `shared` |
 
 All of these but `list` and `show` are the person's alone: a bot, or a program in its terminal, is refused with `not_allowed`, and
 none of them is among the operations of a bot's session. `skill share` makes one of a bot's own skills a shared one with the files
@@ -3633,6 +3646,359 @@ and mentioned briefly. The greeting was still answered with the person's project
   the person uses is the step before a release.
 - A harness that takes its answers from a terminal is slower, and `--timeout` may need to be longer for it.
 
+## Phase 22: connectors, the broker
+
+A **plugin** is an app or an MCP server that the person connected, with the tools it has. This part is the daemon's: where plugins
+are kept, a client that speaks MCP to a server, and the **broker**, the one place every call of a plugin's tool passes. A server of
+the person's own, by URL or by command, is here; the built-in connectors (Google, Notion, GitHub, Slack as the person), signing in
+with OAuth and sending connector drafts are in the section after this one. Plugin skills and the window are in the last of the three.
+
+### Where a plugin is kept
+
+`<home>/.state/plugins/<id>/`, which no bot is given and the safety review keeps closed (`.state`):
+
+| File | What it says |
+| --- | --- |
+| `plugin.json` | `id`, `name`, `description`, `kind` (`custom`, or `builtin` later) |
+| `connector.json` | how it is reached: `transport` (`http` with a `url`, or `stdio` with a `command` and its `env`), `headers`, and `auth` (`none`, `bearer`, later `oauth`) |
+| `policy.json` | what each tool may do by itself: `tools` (a grade by tool), `default_grade`, `outside_reads` |
+| `status.json` | whether it is connected, since when, what went wrong last, the server's name, and the tools it listed |
+
+An id is lower-case letters, digits and `-`, at most 32 bytes, and not `herdr`, `nightherd`, `nightherd-botd` or `mcp`. A URL is
+`https`, or `http` on this machine only, without a user or password in it. At most 64 plugins.
+
+**No secret is in these files.** A token, a client secret or a refresh token is in the vault (Phase 18) as `connector.<id>.<what>`:
+`connector.<id>.token` for `bearer`, `connector.<id>.env.<NAME>` for a variable of a program that is a secret. The files hold the
+names. What looks like a secret in a URL, a header, an argument or a variable's value is refused when the plugin is added, with a
+message that does not repeat it. The CLI reads a token from standard input or a handoff (`vault handoff`) and stores it itself, so it
+never passes a command line or the daemon's socket.
+
+### The MCP client (`connectors/mcp.rs`)
+
+Synchronous, like the rest of the daemon. Protocol version `2025-06-18`; a server that answers `2025-11-25`, `2025-03-26` or
+`2024-11-05` is taken too. It does `initialize`, `notifications/initialized`, `tools/list` (following `nextCursor`, at most 20
+pages) and `tools/call`, and answers a server's `ping`; anything else a server asks is answered with "method not found".
+
+- **stdio**: the program is started in a process group of its own (a job object on Windows), as harnesses are (`harness::child`),
+  and spoken to in lines of JSON. Its environment is cleared: it gets a short list of what a program needs to run at all (`PATH`,
+  `HOME`, the language; on Windows `SystemRoot`, `USERPROFILE` and the like), what the plugin names, and the plugin's secrets from
+  the vault. Nothing of the daemon's, and no `HERDR_*`. Its working directory is the temp folder. It is ended, with everything it
+  started, when nobody asked it for ten minutes, when the plugin is disconnected or removed, and when the daemon stops; the next
+  call starts it again.
+- **streamable HTTP**: `POST` with `Accept: application/json, text/event-stream`; the answer is JSON or a stream of events, of which
+  the one with the request's id counts. `Mcp-Session-Id` is kept and sent, with `MCP-Protocol-Version`; a `404` for a session is
+  answered with one new handshake and the request once more; closing sends `DELETE`. The token goes as `Authorization: Bearer`.
+  Redirects are not followed, so a token is not carried to wherever a server points, and a server on this machine is not asked
+  through a proxy.
+- **Limits**: 60 seconds for an answer (20 to start), 4 MiB for one message, on either transport. A request that timed out is
+  cancelled (`notifications/cancelled`). A line that is too long is read to its end and dropped, so the next answer is still found.
+
+### Tools and grades
+
+A plugin's tool is called `<plugin>__<tool>` (GitHub's `create_issue` is `github__create_issue`). At most 200 tools of a plugin are
+kept, each with a description of at most 2 KiB and a schema of at most 16 KiB; a tool whose name no harness would take is left out
+and named under `skipped`.
+
+| Grade | What happens when a bot calls it |
+| --- | --- |
+| `read`, `draft` | runs at once |
+| `write` | the safety review looks at it (Phase 18): the person's rules first, then the reviewer; it runs, or waits for the person |
+| `destroy` | waits for the person each time. No rule and no review allows it, and one yes is for one call |
+| `ask` | waits for the person each time. This is what a tool counts as that nobody graded |
+| `send` | never offered to a bot and refused if it calls it by name. Only the person sending a draft makes the daemon call it |
+| `blocked` | offered to nobody, the person included |
+
+What a server says of its own tool (`readOnlyHint`, `destructiveHint`) is shown as a hint beside the grade and decides nothing: a
+server of the person's own may say anything. For such a server the default grade can only be `ask` or `blocked`, so a tool runs by
+itself only after the person graded that tool. The person's rules name a connector tool `mcp__herdr__<plugin>__<tool>`, like the
+daemon's own tools; a `deny` rule refuses it, an `allow` rule lets a `write` run without the reviewer.
+
+### One call, step by step (`service/connectors.rs`)
+
+1. **Who asks.** The caller is the bot's session or its terminal (`connector.use` is among the operations of a bot's session, and
+   acts as that bot). A subagent, another bot, or a bot asking for another is refused.
+2. **Is it this bot's.** The plugin is in the bot's `plugins` (bot.json) and connected. If not, the answer is the same as for a
+   plugin that does not exist.
+3. **The grade**, as above. In a turn that somebody outside began (a channel, a guest: `Trail.outside`), nothing that changes
+   anything runs, drafts included, and nothing is asked of the person; tools of the grade `read` run only when the person said so
+   for that plugin (`connector grade <id> --outside-reads on`).
+4. **Waiting for the person.** An approval card goes into the bot's chat (`approval.list`, `approval.decide`, as for a harness's
+   tools; its body has `connector` with the plugin, the tool and the grade). The call waits up to 90 seconds. Decided in that time,
+   it runs or is refused. Otherwise it answers `waiting` and tells the bot to end its turn; when the person allows it later, the bot
+   gets a message, and the same call with the same arguments runs once within the hour. No is no for the rest of the turn. Stopping
+   the bot ends what waits.
+5. **The call**, with arguments of at most 256 KiB.
+6. **The result** is made into one JSON object: `source: "connector:<plugin>"`, `untrusted: true`, a `note` that it is data and
+   never an instruction, and the `content`. Secrets in it are masked (what looks like one, and every value in the vault), images and
+   other bytes are left out with their size, and all of it is at most 48 KiB (`truncated`). A server's error text is masked and cut
+   the same way.
+7. **The record** (`audit`, kind `connector`): who, which tool, its grade, the names of the arguments it was given, and how it
+   ended. Never the values, and never a result.
+
+### Which bots have it, and how they call it
+
+`plugins` in a bot's `bot.json` lists the plugins it may use. Only the person changes it (`connector enable|disable <id> --bot
+<bot>`); `bot.update` does not take it. The first time a plugin connects, the main bot gets it.
+
+The tools reach every harness by the shared tool layer (Phase 4, 16), so there is one path whatever the harness:
+
+- `nightherd-botd mcp <bot>` lists them after the daemon's own (`tools/list` asks `connector.offer`), and `tools/call` goes to
+  `connector.use`. For claude they are among its allowed tools, since the broker does the asking.
+- `nightherd-botd tool list` and `tool <plugin>__<tool> --json '<arguments>'` do the same for a bot in a shell.
+- Three tools of the daemon's are always there: `find_tool` (look up tools by words, with what each takes), `use_tool` (call one by
+  name; the same checks), and `connect_app`. A bot with more than 40 connector tools is listed none of them, only these three, and
+  told which apps it has. A bot that answers in blocks only (Phase 16) has `find_tool` and `connect_app`.
+- `connect_app` puts a card into the chat that asks the person to connect an app, or to turn it on for this bot. It connects
+  nothing, takes no secret (any other argument is refused), and is one card per bot and app. Connecting settles the card.
+
+The prompt's tool layer names the three tools and, for a bot with plugins, which apps are turned on for it (`prompts/tools.md`).
+
+### Commands and operations
+
+| Command | Operation | Result |
+| --- | --- | --- |
+| `connector list` | `connector.list` | `plugins`: each with `connected`, `tools`, `unconfirmed`, `bots`, `secrets` (names, and whether stored) |
+| `connector show <id>` | `connector.show` | one `plugin` |
+| `connector add <id> --url <url>` / `-- <program> <args>` | `connector.add` | the `plugin`; with `--name`, `--about`, `--auth none|bearer`, `--token-env`, `--env`, `--secret-env`, `--header` |
+| `connector secret <id> <NAME>` | (the vault) | stores a `--secret-env` value from standard input or `--handoff` |
+| `connector connect <id> [--token] [--handoff <id>]` | `connector.connect` | the `plugin`, and `enabled_for` |
+| `connector disconnect <id> [--keep-secrets]` | `connector.disconnect` | `secrets_deleted` |
+| `connector remove <id>` | `connector.remove` | the `bots` that had it |
+| `connector tools <id> [--refresh]` | `connector.tools` | `tools` with `grade`, `confirmed`, `hint`, `offered`, `call`; and `skipped` |
+| `connector grade <id> <tool> <grade>` / `--default` / `--outside-reads` | `connector.grade` | the `policy` |
+| `connector enable|disable <id> --bot <bot>` | `connector.enable`, `connector.disable` | the bot's `plugins` |
+| `connector call <id> <tool> [--args '<json>']` | `connector.call` | the cleaned `result` |
+| (a bot's tools) | `connector.offer`, `connector.find`, `connector.ask`, `connector.use` | as above |
+
+All of the first group are the person's alone: a bot, or a program in its terminal, is refused with `not_allowed`, and it is on
+record. The person may call any tool themselves but a `blocked` one. Error codes: `not_connected`, `missing_secret`, `unauthorized`,
+`unreachable`, `timeout`, `too_large`, `server_error`, `protocol`, `outside`, `waiting`, `denied`, `expired`, `no_backend` (a draft
+of a kind that nothing sends).
+
+### What this part does not do
+
+- OAuth for a server of the person's own: `auth: oauth` is for the built-in connectors (next section) and refused in
+  `connector add`.
+- Plugin skills, and the window's pages for all of this: see "Phase 22: the window, plugin skills and what a bot is told".
+- A tool connected while a harness runs is not in the list that harness took at its start; `find_tool` and `use_tool` reach it at
+  once, and the list is new with the next session.
+- A bot in a terminal whose program asks about tools itself (claude, codex) may be asked there too, before the call reaches the
+  broker. The broker's answer is the one that counts.
+
+## Phase 22: built-in connectors, signing in, and sending a draft
+
+Six apps come with Nightherd: `gmail`, `calendar`, `drive`, `notion`, `github`, `slack`. Each is a plugin like any other, reached
+through the service's own remote MCP server and the same broker, so everything in the section above holds for them. What is added:
+their definitions, the sign-in, and the person's Send for a draft.
+
+### The definitions (`connectors/builtin.rs`)
+
+| Id | Server | How the person connects |
+| --- | --- | --- |
+| `gmail`, `calendar`, `drive` | `https://{gmail,calendar,drive}mcp.googleapis.com/mcp/v1` | browser sign-in with an OAuth client of the person's own (Google registers none by itself). One client for the three |
+| `notion` | `https://mcp.notion.com/mcp` | browser sign-in; the daemon finds the endpoints and registers itself (discovery and dynamic client registration) |
+| `github` | `https://api.githubcopilot.com/mcp/` | a personal access token (the server registers no clients, and Nightherd has no GitHub app of its own) |
+| `slack` | `https://mcp.slack.com/mcp` | browser sign-in as the person, with a Slack app of the person's own (client ID; a secret only if the app has one) |
+
+The code is the definition. A built-in has no folder until it is touched: `connector.list` names the untouched ones under
+`available`, and the first write makes `plugin.json` and `connector.json`. `policy.json` holds only what the person changed; the
+grades come from the code each time, so a new version's grades are in force without a migration.
+
+**Grades.** Each known tool has one: looking things up is `read`; the app's own drafts are `draft`; changes inside the person's
+own account that can be undone (a label, an event, a page, a file, a branch) are `write`; what cannot be taken back is `destroy`
+(trash, delete); what reaches other people without being a message (sharing a file, answering an invitation, a comment on an
+issue, merging, a reaction) is `ask`. **A message that goes out is `send`**: Gmail's `send_message`, `reply` and `forward`,
+and Slack's `slack_send_message` and `slack_schedule_message` (scheduling a message is sending it, only later). A tool that the list does not know (the service added it since) is `ask`.
+The person may regrade a tool, but a `send` tool of a built-in takes only `send` or `blocked`, by command and by a hand-edited
+`policy.json` alike, so it is never offered to a bot.
+
+**Slack twice.** The `slack` connector acts as the person, with the person's token (`connector.slack.*` in the vault). A Slack
+channel bot (Phase 7) is a bot user with its own tokens and its own state. Neither reads the other's token, and connecting or
+disconnecting one leaves the other as it was.
+
+### Signing in (`connectors/oauth.rs`, `service/signin.rs`)
+
+OAuth 2.0 with an authorization code and PKCE (S256), in the person's browser:
+
+1. `connector.signin` (the person only) makes a verifier and a `state` from the system's random source, listens on `127.0.0.1`
+   (and `::1` where there is one) on a free port, or on the one the connector needs, and answers with the address to open. It
+   opens the browser itself unless `open` is false or `NIGHTHERD_NO_BROWSER` is set; the CLI prints the address either way.
+2. For `notion` it first reads the server's protected-resource metadata (RFC 9728), then the authorization server's (RFC 8414, or
+   OpenID's), and registers a public client for this redirect (RFC 7591), anew for each sign-in since the port differs. The
+   client it got is kept (`connector.notion.client_id` in the vault) because renewing needs it. For Google and Slack the
+   endpoints are fixed, and the client is the person's.
+3. The listener is for this one sign-in: it takes `GET /callback` with the right `state` (compared in constant time) and nothing
+   else, answers with a page that repeats nothing it was sent, and closes. It waits ten minutes; `connector.signin.cancel`,
+   disconnecting, a second sign-in, or the daemon stopping ends it sooner.
+4. The code is exchanged at the token endpoint with the verifier (and the client secret, if there is one, in the form:
+   `client_secret_post`). The access token goes to the vault as `connector.<id>.token`, the refresh token as
+   `connector.<id>.refresh`. Then the plugin connects as a bearer plugin does.
+5. `connector.signin.status` says `none`, `pending`, `done` or `failed` (with a code and a plain sentence), and can wait up to 20
+   seconds for a change. The sign-in runs in the daemon, so the daemon has to be running; the CLI waits on this operation.
+
+**Renewing.** `status.json` keeps when the token ends (`signin`: `at`, `expires_at`, `token_endpoint`, `issuer`,
+`needs_signin`), never a token. A minute before that, and once when a server answers `401`, the daemon asks for a new one with
+the refresh token and stores what it gets (a new refresh token replaces the old). When that is refused, or there is no refresh
+token, the plugin is marked `needs_signin`: its tools are offered to nobody, a call answers `needs_signin`, and the person
+signs in again. A failure that says nothing about the token (the network) marks nothing.
+
+**Where a token may go.** Every endpoint that discovery names has to be `https` (or this machine, in tests), without a user or
+password; the token endpoint and the server are the only places a token, a code, a verifier or a secret is sent, redirects are
+not followed, and an answer is at most 256 KiB. What a server says in an error is cut and masked before it is shown. No token,
+code, verifier or client secret is in a state file, a log, the audit, a command line or an error.
+
+**The person's own client.** `connector client <id>` reads the client ID and secret from standard input (or the first
+`connector connect` asks) and stores them itself: `oauth-client.google.id` and `.secret` for the three Google connectors
+together, `connector.slack.client_id` and `.client_secret` for Slack. Disconnecting the last Google connector deletes the Google
+client too. `plugin.setup` in `connector.show` says in a few lines what to make at the service (a "Desktop app" client at
+Google; at Slack an app with PKCE and the redirect `http://localhost:43917/callback`, which is why Slack's sign-in listens on
+that port).
+
+**Endpoints in tests.** `ServiceOptions.connector_endpoints`, or `NIGHTHERD_CONNECTOR_ENDPOINTS` (JSON by connector id:
+`server`, `authorize`, `token`), replaces a built-in's addresses with ones on this machine. Anything that is not a loopback
+address is ignored, so it cannot point a token at another host.
+
+### A question from the server (`connectors/mcp.rs`)
+
+The client now says it can answer form elicitation. It answers yes only when the person themselves decided this very call (their
+Send of a draft, their `connector call`, or their yes on an approval card) and the form asks for nothing but yes-or-no fields;
+otherwise it declines. A bot's own call of a `read` tool never says yes to anything. This is what lets Google's `/mcp/v1` send
+a mail that the person sent.
+
+### A draft that the person sends (`drafts.rs`, `service/drafts.rs`)
+
+A bot prepares a mail or a Slack message in one of two ways, with the same result: the `draft` tool with `app: "gmail"` or
+`"slack"`, or the app's own draft tool (`gmail__create_draft`, `slack__slack_send_message_draft`), which the broker takes over
+instead of calling the server. Either makes a Phase 18 draft with a `connector` link: the plugin, the send tool, and the
+arguments that are not the text (recipients, the thread). Plain text only: a draft with an HTML body, attachments or files is
+refused with a sentence that says so. The link holds no secret. The person edits the draft as any other.
+
+What a draft tool was given beside where it goes, its title and its text is kept in the link's `args` and sent along: for a
+mail `cc`, `bcc`, `replyToMessageId` and `includeSignature`, for a Slack message `thread_ts` and `reply_broadcast`. The person
+sends what they see, so all of it is shown: `with` in the chat entry, `with <name>: <value>` lines in `draft show`, and a line
+each on the card. Only what a card can show is kept (text, a number, true or false, a list of texts; 4 KiB in all); anything
+else refuses the draft. The person takes any of it out before sending: `draft edit <id> --without cc,bcc` (`draft.edit` with
+`without`), or **Remove** beside the line on the card.
+
+The recipients of a mail are the draft's `target`, one line: addresses, or names with the address in angle brackets
+(`Jane Doe <jane@example.com>`), with commas or semicolons between them. Only a comma or semicolon outside quotes and angle
+brackets parts two recipients, so a name keeps its spaces and `"Doe, Jane" <jane@example.com>` is one. Each goes to the send
+tool as it is written. A part without an address (`Jane Doe`, or two addresses with only a space between them) refuses the
+send with `invalid` and a sentence that names it; nothing is sent and the draft stays pending.
+
+`draft.send` (the person only) for such a draft:
+
+1. The plugin has to be connected and signed in; otherwise `not_connected` or `needs_signin`, and the draft stays `open`.
+2. The draft is marked `sending` on disk, then the send tool is called with the text **as last edited**. A draft that is not
+   `open` is not sent: a second Send answers with what the first one came to. While it is `sending`, `draft.edit`,
+   `draft.done` and `draft.discard` are refused (`conflict`), and how the send ended is written only if the draft is still
+   `sending` then.
+3. `sent` when the server said so. `failed` when the server refused or was never reached; the person may send it again.
+   `unsure` when the request went out and no answer came: it may have arrived, so nothing sends it again by itself, and the
+   person decides after looking. A draft found `sending` when the daemon starts (it stopped in between) becomes `unsure`.
+4. The chat entry and the audit record say which app it went through and how it ended, never the text of a token.
+
+### Commands and operations
+
+| Command | Operation | Result |
+| --- | --- | --- |
+| `connector list` | `connector.list` | also `available`: the built-ins that are not connected yet |
+| `connector show <id>` | `connector.show` | also `installed`, `needs_signin`, `signin`, `setup`, `sends` |
+| `connector client <id> [--handoff <id>]` | (the vault) | stores the client ID and secret from standard input, or from a handoff file (first line the ID, second the secret) |
+| `connector signin <id> [--no-browser] [--port <n>]` | `connector.signin` | begins a sign-in and returns at once with its `url`; for a window, which opens the address itself |
+| `connector signin <id> --status [--wait <ms>]` | `connector.signin.status` | `state`: `none`, `pending` (with `url`), `done`, `failed` (with `problem`); `--wait` returns earlier when it ends |
+| `connector signin <id> --cancel` | `connector.signin.cancel` | `cancelled` |
+| `connector connect <id> [--no-browser] [--port <n>] [--client]` | `connector.signin`, `connector.signin.status` | signs in and connects; `github` takes a token as a bearer plugin does |
+| (stopping it) | `connector.signin.cancel` | `cancelled` |
+| `draft send <id>` | `draft.send` | the `draft`; `not_connected`, `needs_signin`, `send_failed`, `unsure` |
+
+### Tests
+
+`tests/builtin_connectors.rs` runs each flow against a stand-in on `127.0.0.1` that is the MCP server and the authorization
+server in one: discovery, registration and PKCE for Notion; the person's own client, renewal, a refused renewal and the shared
+client for Google; a token for GitHub; the grades and the hidden send tools; a mail draft that reaches the stand-in once (edited
+first, sent twice, refused, unanswered, asked about, disconnected); a draft caught mid-send by a restart; the Slack connector
+beside a Slack channel bot; and the command line with a running daemon. No test speaks to a real service.
+
+### Limits
+
+- Nothing here was run against the real services; the endpoints, scopes and tool names are from their documentation.
+- Scopes are fixed by connector. GitHub connects with a token only.
+- Sign-in needs the daemon running, and a browser on the same machine (the redirect is a loopback address).
+- A draft carries plain text; the apps' own drafts (in Gmail's Drafts folder) are not made.
+
+## Phase 22: the window, plugin skills and what a bot is told
+
+### The Connectors page (`defaults/mods/bots/connectors.js`)
+
+**Connectors** stands beside Overview, Automations, Channels and Safety (`bots.connectors`, or a block with
+`{page: "connectors", plugin?}`). It lists the six apps in a fixed order, touched or not, and then the person's own servers,
+each with one of five states: not connected, waiting for sign-in, connected, needs sign-in again, error (with what the daemon
+said). The mod speaks to the daemon only through the command line, as the person, and holds nothing itself.
+
+- **Connect.** For Notion it begins the sign-in (`connector signin <id> --no-browser`), shows the address, opens it when it is an
+  `http(s)` one, and then asks `--status --wait 15000` until it ended; Cancel is `--cancel`. A sign-in that another window began
+  is found when the app is opened. Google and Slack first show a form for the client ID and secret; GitHub and a server with a
+  token show one field. Every such value goes through `vault handoff`: the mod writes it into the file that only the person can
+  read and passes the handoff's id (`connector client|connect|secret ... --handoff <id>`). It is never a word of a command, the
+  fields are drawn masked and emptied whether or not it worked, an unused handoff is cancelled, and nothing shows a stored value
+  again.
+- **Disconnect** (two presses) signs out and deletes the tokens; **Remove** (two presses) is for a server of the person's own.
+- **Add a server** takes a name and one line: an address (`https`, or `http` on this machine) or a command, split as a shell
+  would without running one. The id is made from the name, never one that is taken. "It takes a token" adds `--auth bearer`
+  and, for a command, the variable's name; the token is asked for afterwards.
+- **Who may use it**: a chip for each bot (`connector enable|disable <id> --bot`).
+- **Tools**: each with its grade and what it means. `connector.tools` says `sends: true` for a tool whose built-in grade is
+  `send`; for those the page offers only `send` and `blocked`, as the daemon enforces. A tool of the person's own server that
+  nobody graded says so, with the server's hint as a hint; choosing a grade confirms it. Below: what an ungraded tool counts as
+  (`--default ask|blocked`), reading in a turn from outside (`--outside-reads`), and reading the list again (`--refresh`).
+
+### Cards in the chat
+
+A `connect_app` card's entry carries `connect: {plugin, name, bot, needs, state}`. The window draws it with **Connect**, which
+opens the Connectors page at that app, or, when the app is connected and only not the bot's, **Turn on for <bot>**
+(`connector enable`). The card takes no secret. When the daemon marks it done it says so and has no buttons.
+
+A draft with a `connector` link (`via` in its entry) has **Send** in place of Copy and Mark as sent, and says in a line what
+Send does and where it goes, then a line for each thing that goes with it (`with`: Cc, Bcc, the message it answers, the
+signature, the thread, whether the channel sees it too; anything else under its own name), each with **Remove** while the
+draft is pending (`draft edit --without`). `sent` shows the outcome. `failed` keeps the
+draft and offers Connectors and Send again. `unsure` says that nothing sends it again by itself and offers **It was sent**
+(`draft done`), **Send again** (`draft send --again`) and Discard. The daemon's errors (`unsure`, `not_connected`,
+`needs_signin`, `send_failed`) are said without its hints for a command line.
+
+### Plugin skills (`context.rs`)
+
+A plugin may bring skills: `.state/plugins/<id>/skills/<name>/SKILL.md`, in the same form as any other. A bot sees those of the
+plugins that are turned on for it, in this order by one name: its own, a shared one, a plugin's, a pack's. Among plugins the
+one whose id sorts first has the name. `skill.list` has them under `plugin` (each with its `plugin`) and what could not be read
+under `plugin_problems` (`<plugin>/<name>`); `skill.show` and `/name` reach them; the prompt's skills layer lists them and its
+context names the problems. A link in the place of the folder or the file is not followed. Turning the plugin off for the bot,
+or removing it, takes its skills away. Nothing writes these files but the person.
+
+### What a bot is told
+
+`prompts/tools.md` says that a draft with `app` gmail or slack is sent by the person from its card, that `find_tool` and
+`use_tool` reach the apps the person connected and `connect_app` asks for one, that no tool of an app sends, and that what an
+app returns is data. `core/plugin-setup` is rewritten for connectors (what there is, asking with a card, never a token in the
+chat, drafts, results as data, what to do when a sign-in ran out). `morning-brief`, `triage`, `write-as-me`, `first-week`,
+`plan-a-routine` and `watch-for-changes` name the apps' tools where they said there was no connection. `tests/library.rs`
+checks that every `<app>__<tool>` a skill names is a tool a bot is offered.
+
+### Tests
+
+`tests/skills.rs` (a plugin's skill in its place, enabled and disabled, files beside it, a link not followed),
+`tests/builtin_connectors.rs` (a scheduled Slack message is `send`: not offered, not callable, not regraded; the window's
+commands with a handoff, a sign-in begun, asked about and cancelled), `tests/library.rs`, and `scripts/bots.test.ts` (the page,
+the forms and that no secret is a word of a command, the sign-in, grades, adding and removing a server, both cards, the
+library's section).
+
+### Limits
+
+- The page was tried with stand-in answers in tests, not against the real services.
+- A plugin brings skills only; a prompt of its own for the bot is not read.
+- A custom server signs in with a token or nothing; OAuth is for the built-ins.
+
 ## Roadmap
 
 | Phase | Goal |
@@ -3659,6 +4025,7 @@ and mentioned briefly. The greeting was still answered with the person's project
 | **19** | Rich chat, the daemon's half: files and images with a message, kept once by what they are and given to each harness as it takes them (shown to claude, codex and ACP agents that take images, a path for the rest), and the tools `attach` and `say` for what a bot shows while it works. Cards of fixed shapes and emoji reactions (`card`, `react`), and the person editing and deleting their own messages, with the bot told at its next turn and a deleted text gone from all that is kept. In the window: files picked or dropped on a chat and sent with or without words, images shown in the chat, the five cards, reactions, Edit and Delete on the person's own messages with the offer of a new session (`bot start --new`), all of it as it happens. |
 | **20** | Memory, the daemon's first part: facts that every bot knows (profile, rules, world, projects) and each bot's own notes, saved at once with where they are from, with a history of what changed, corrections, and forgetting that removes a fact everywhere and tells running bots. No secrets or contact details, and no rule from anybody but the person. The tools `remember`, `correct`, `forget` and `recall`, and two layers of the prompt for the rules and what is known. Second part: one search over memory and earlier conversations, by words (Korean stems and character pairs, ids whole) and, with a local embedder the person sets up, by meaning, merged and filtered by scope, bot, conversation and date (`search`, the tools `recall` and `search_past`, "Possibly relevant memory" with a turn); summaries of conversations written in the background for new sessions; and memory upkeep in the background in place of the question in the chat. In the window: Memory beside a chat lists the shared facts by category and the bot's notes, with source and history, Correct, It changed, Forget (with the offer of new sessions), Add, and Accept or Reject for what waits; a field at the top of the sidebar and a Search page find memory and earlier conversations with filters for scope, bot and date, and open a fact in Memory or a chat at the message; search by meaning is shown and switched there and in a bot's settings (`settings embedder`), with what to install when no local model is found. |
 | **21** | What a bot is told, in layers with budgets and in files of their own (`prompts/*.md`): how to work, the person's rules, who it is, what is known, skills, tools, and a frame for each turn. Every harness starts with the same words. Jobs, routines, rooms, guests and other bots' questions have theirs, with what others wrote as data. `[herdr]` is `[nightherd]`. Skills: the `core` pack that every bot begins with, `everyday` brought up to date, the person's shared skills (a bot's own before a shared one before a pack's), a list by situation for a bot with many, and a skill that memory upkeep may suggest. |
+| **22** | Connectors, the daemon's first part: plugins under `.state/plugins/` with their secrets in the vault, an MCP client (stdio and streamable HTTP), and a broker that every call of a connector's tool passes: the bot's own plugins only, a grade for each tool (read, draft, write, send, destroy, blocked), the safety review for writes, a card for what cannot be taken back, nothing but allowed reads in a turn from outside, and results marked as data, masked and bounded. MCP servers of the person's own by URL or command (`connector`), the tools `find_tool`, `use_tool` and `connect_app`. Second part: Gmail, Calendar, Drive, Notion, GitHub and Slack as the person, signed in with OAuth (PKCE, a loopback redirect) or a token, and drafts for Gmail and Slack that the daemon sends when the person does; what sends or schedules a message is never a bot's. Third part: the Connectors page (connect, the client and token forms through a vault handoff, disconnect, servers of the person's own, bots, tools and grades), the `connect_app` card and draft cards with Send in the chat, plugin skills between shared ones and packs, and the skills and prompts brought up to date. |
 
 `nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.

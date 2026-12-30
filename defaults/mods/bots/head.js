@@ -5,7 +5,7 @@
 import { avatar, card, edge, herd, lit, round } from "./look.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
-const PAGES = { home: "Overview", automations: "Automations", channels: "Channels", safety: "Safety", search: "Search" };
+const PAGES = { home: "Overview", automations: "Automations", channels: "Channels", connectors: "Connectors", safety: "Safety", search: "Search" };
 const TITLES = { "new-bot": "New bot", "new-room": "New room" };
 /** From here on there is room for a panel beside a chat, unless the person said otherwise. */
 const ROOMY = 800;

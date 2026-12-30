@@ -9,8 +9,11 @@
 //!
 //! What waits in a channel's outbox (see `channels::store`) is a draft too, of
 //! kind `channel`: [`of_outgoing`] shows it as one, and the same commands
-//! settle it. Other kinds have nothing that delivers them yet: the person
-//! sends such a draft themselves and marks it as done. Connectors come later.
+//! settle it. A draft that names a connected app ([`Link`]: a mail for Gmail,
+//! a message for Slack) is sent by the daemon with that app's tool when the
+//! person sends it, as they last changed it. Other drafts have nothing that
+//! delivers them: the person sends such a draft themselves and marks it as
+//! done.
 //!
 //! Every draft of a bot is an entry of kind `draft` in that bot's timeline,
 //! under the draft's own id, and is updated there as it changes.
@@ -42,7 +45,8 @@ const KEPT: usize = 500;
 pub enum DraftState {
     /// For the person to send, change or discard.
     Pending,
-    /// On its way. Only a channel's.
+    /// On its way. A draft that is found so when the file is opened was
+    /// on its way when the daemon ended: it is `unsure` then.
     Sending,
     Sent,
     Discarded,
@@ -99,8 +103,22 @@ pub struct Draft {
     /// The person was told that it waits for them.
     #[serde(default)]
     pub told: bool,
+    /// The connected app that sends it, if one does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector: Option<Link>,
     pub created: String,
     pub updated: String,
+}
+
+/// How a draft goes out through a connected app: which plugin, which of its
+/// tools, and what that tool is given beside the draft's own target, title
+/// and body. Never a secret: the app's token is in the vault.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Link {
+    pub plugin: String,
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub args: Map<String, Value>,
 }
 
 /// What somebody asks to be drafted.
@@ -114,6 +132,7 @@ pub struct NewDraft {
     pub body: String,
     pub warning: Option<String>,
     pub turn: Option<String>,
+    pub connector: Option<Link>,
 }
 
 pub struct Drafts {
@@ -139,6 +158,15 @@ impl Drafts {
             timeline,
         };
         all.compact(lines)?;
+        // What was on its way when the daemon ended may have gone out.
+        let on_the_way = |draft: &&Draft| draft.state == DraftState::Sending;
+        let stuck: Vec<String> = all.drafts.values().filter(on_the_way).map(|draft| draft.id.clone()).collect();
+        for id in stuck {
+            all.change(&id, time::now_ms(), |draft| {
+                draft.state = DraftState::Unsure;
+                draft.outcome = Some("Nightherd ended while it was being sent".into());
+            })?;
+        }
         Ok(all)
     }
 
@@ -213,6 +241,7 @@ impl Drafts {
             outcome: None,
             turn: new.turn,
             told: false,
+            connector: new.connector,
             created: at.clone(),
             updated: at.clone(),
         };
@@ -235,6 +264,26 @@ impl Drafts {
         self.write(draft.clone())?;
         show(&self.timeline, Some(&before), &draft, &draft.updated);
         Ok(draft)
+    }
+
+    /// How a send ended. Only a draft that is still on its way takes it:
+    /// whatever else became of it meanwhile stays, and `false` says so.
+    pub fn arrived(
+        &mut self,
+        id: &str,
+        now: u64,
+        state: DraftState,
+        outcome: &str,
+    ) -> io::Result<(Draft, bool)> {
+        let known = self.get(id)?;
+        if known.state != DraftState::Sending {
+            return Ok((known.clone(), false));
+        }
+        let draft = self.change(id, now, |draft| {
+            draft.state = state;
+            draft.outcome = Some(outcome.to_owned());
+        })?;
+        Ok((draft, true))
     }
 
     /// A bot is gone, and a new one of that name is another.
@@ -316,6 +365,7 @@ pub fn of_outgoing(out: &Outgoing) -> Draft {
         outcome: out.error.clone(),
         turn: None,
         told: out.told,
+        connector: None,
         created: out.created_at.clone(),
         updated: out.updated_at.clone(),
     }
@@ -331,6 +381,13 @@ pub fn entry_body(draft: &Draft) -> Map<String, Value> {
     let mut body = body.as_object().cloned().unwrap_or_default();
     if cut {
         body.insert("text_clipped".into(), json!(true));
+    }
+    // The app that sends it when the person does, and all that the app is
+    // given beside the target, the title and the text: the card shows what
+    // goes out, not a part of it.
+    if let Some(link) = &draft.connector {
+        body.insert("via".into(), json!(link.plugin));
+        body.insert("with".into(), Value::Object(link.args.clone()));
     }
     body
 }
@@ -435,6 +492,62 @@ mod tests {
         assert_eq!(entry.body["text"], "See you at eleven.");
         assert_eq!(entry.body["draft_kind"], "email");
         assert_eq!(entry.body["outcome"], "marked as sent");
+    }
+
+    #[test]
+    fn the_card_has_all_that_goes_with_a_draft_and_loses_what_is_taken_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut all = drafts(tmp.path());
+        let args = json!({"cc": ["lee@example.com"], "bcc": ["boss@example.com"], "replyToMessageId": "m-1"});
+        let link = Link {
+            plugin: "gmail".into(),
+            tool: "send_message".into(),
+            args: args.as_object().cloned().unwrap(),
+        };
+        let new = NewDraft {
+            connector: Some(link),
+            ..mail("ada", "See you at ten.")
+        };
+        let (draft, _) = all.create(new, 1_000).unwrap();
+        let card = |all: &Drafts| all.timeline.entries("bot:ada").unwrap()[0].body.clone();
+        assert_eq!((&card(&all)["via"], &card(&all)["with"]), (&json!("gmail"), &args));
+        // Taken out of the draft, it is gone from the card too.
+        all.change(&draft.id, 2_000, |draft| {
+            let link = draft.connector.as_mut().unwrap();
+            link.args.remove("bcc");
+            link.args.remove("replyToMessageId");
+        })
+        .unwrap();
+        assert_eq!(card(&all)["with"], json!({"cc": ["lee@example.com"]}));
+        all.change(&draft.id, 3_000, |draft| draft.connector.as_mut().unwrap().args.clear()).unwrap();
+        assert_eq!(card(&all)["with"], json!({}));
+        // A draft that no app sends has neither.
+        let (plain, _) = all.create(mail("bo", "text"), 4_000).unwrap();
+        let body = entry_body(&plain);
+        assert!(!body.contains_key("via") && !body.contains_key("with"));
+    }
+
+    #[test]
+    fn how_a_send_ended_is_kept_only_while_the_draft_is_on_its_way() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut all = drafts(tmp.path());
+        let (draft, _) = all.create(mail("ada", "text"), 1_000).unwrap();
+        all.change(&draft.id, 2_000, |draft| draft.state = DraftState::Sending).unwrap();
+        let (sent, applied) = all.arrived(&draft.id, 3_000, DraftState::Sent, "sent with Gmail").unwrap();
+        assert!(applied);
+        assert_eq!((sent.state, sent.outcome.as_deref()), (DraftState::Sent, Some("sent with Gmail")));
+        // Not on its way: what it is stays, whatever the send says.
+        let (other, _) = all.create(mail("ada", "more"), 4_000).unwrap();
+        all.change(&other.id, 5_000, |draft| {
+            draft.state = DraftState::Discarded;
+            draft.outcome = Some("discarded by the person".into());
+        })
+        .unwrap();
+        let (kept, applied) = all.arrived(&other.id, 6_000, DraftState::Failed, "not sent").unwrap();
+        assert!(!applied);
+        assert_eq!((kept.state, kept.outcome.as_deref()), (DraftState::Discarded, Some("discarded by the person")));
+        assert_eq!(all.get(&other.id).unwrap().updated, time::rfc3339(5_000));
+        assert!(all.arrived("d-none", 7_000, DraftState::Sent, "x").is_err());
     }
 
     #[test]

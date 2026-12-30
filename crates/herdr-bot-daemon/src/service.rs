@@ -47,6 +47,8 @@ mod channels;
 mod chat;
 mod choices;
 mod cloud;
+mod connectors;
+mod signin;
 mod drafts;
 mod identity;
 mod knowledge;
@@ -193,6 +195,17 @@ pub struct ServiceOptions {
     /// The model for the search by meaning, in place of the one in the
     /// person's settings. Tests put a stand-in here.
     pub embedder: Option<Arc<dyn crate::search::embed::Embedder>>,
+    /// How long a call of a connector's tool waits for the person's word
+    /// before the bot is told that it still waits. Shorter than harnesses
+    /// and shells wait for a tool.
+    pub connector_wait: Duration,
+    /// The time and size limits for the servers of connectors.
+    pub connector_limits: crate::connectors::mcp::Limits,
+    /// After how long without a call the server of a connector is ended.
+    pub connector_idle: Duration,
+    /// Other places for the built-in connectors than the real ones: stand-ins
+    /// on this machine, for tests (see `connectors::builtin`).
+    pub connector_endpoints: Arc<crate::connectors::builtin::Overrides>,
 }
 
 pub type Harnesses = Box<
@@ -229,6 +242,10 @@ impl Default for ServiceOptions {
             reviewer: Arc::new(crate::review::AskOnly),
             scribe: Arc::new(crate::summaries::Nobody),
             embedder: None,
+            connector_wait: Duration::from_secs(90),
+            connector_limits: crate::connectors::mcp::Limits::default(),
+            connector_idle: Duration::from_secs(10 * 60),
+            connector_endpoints: Arc::new(crate::connectors::builtin::overrides_from_env()),
         }
     }
 }
@@ -396,6 +413,8 @@ pub struct Service {
     forgets: AtomicU64,
     /// Held while `upkeep.json` is read, changed and written.
     upkeep_marks: Mutex<()>,
+    /// The servers of the connectors, and the calls that wait for the person.
+    connectors: connectors::Connectors,
 }
 
 impl Service {
@@ -462,6 +481,7 @@ impl Service {
             background_looked_ms: AtomicU64::new(0),
             forgets: AtomicU64::new(0),
             upkeep_marks: Mutex::default(),
+            connectors: connectors::Connectors::default(),
         };
         // Deliveries of room messages that a crash kept from being queued.
         {
@@ -641,6 +661,24 @@ impl Service {
             "review.rules" => self.review_rules(params),
             "review.add" => self.review_add(params),
             "review.remove" => self.review_remove(params),
+            "connector.list" => self.connector_list(params),
+            "connector.show" => self.connector_show(params),
+            "connector.add" => self.connector_add(params),
+            "connector.remove" => self.connector_remove(params),
+            "connector.connect" => self.connector_connect(params),
+            "connector.disconnect" => self.connector_disconnect(params),
+            "connector.tools" => self.connector_tools(params),
+            "connector.grade" => self.connector_grade(params),
+            "connector.enable" => self.connector_enable(params, true),
+            "connector.disable" => self.connector_enable(params, false),
+            "connector.call" => self.connector_call(params),
+            "connector.signin" => self.connector_signin(params),
+            "connector.signin.status" => self.connector_signin_status(params),
+            "connector.signin.cancel" => self.connector_signin_cancel(params),
+            "connector.offer" => self.connector_offer(params),
+            "connector.find" => self.connector_find(params),
+            "connector.ask" => self.connector_ask(params),
+            "connector.use" => self.connector_use(params),
             "queue.list" => self.queue_list(params),
             "queue.flush" => self.queue_flush(params),
             "history.list" => self.history_list(params),
@@ -2232,6 +2270,7 @@ impl Service {
             }
             self.tend_all();
             self.sessions_tend();
+            self.connectors_tend();
             self.terminals_tend();
             self.stay_awake();
             self.routines_all(stop);
@@ -2256,6 +2295,7 @@ impl Service {
         }
         self.hang_up_all();
         self.close_sessions();
+        self.close_connectors();
         if let Some(hold) = &self.options.awake {
             let _ = hold(false);
         }

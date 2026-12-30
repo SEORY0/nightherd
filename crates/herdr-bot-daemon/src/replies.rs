@@ -25,9 +25,11 @@ pub const MAX_REPLY_BYTES: usize = 100_000;
 
 /// Tools of ours that no harness need ask for: they only look, ask another bot, or suggest what the person then
 /// decides about. Without this, a bot stands still at its first look into a skill while nobody is there.
-const HARMLESS: [&str; 22] = [
+const HARMLESS: [&str; 25] = [
     "ask_bot", "ask_person", "attach", "card", "check_subagent", "correct", "draft", "forget", "list_bots", "list_channels", "list_routines", "post_to_channel",
     "propose_routine", "propose_skill", "react", "read_skill", "recall", "remember", "reply", "say", "search_past", STOP_ALL,
+    // The apps the person connected: whether a call runs is decided where it arrives (see `service::connectors`).
+    "connect_app", "find_tool", "use_tool",
 ];
 /// Ends the bot's own work, and nothing else: no harness need ask for it.
 const STOP_ALL: &str = "stop_all";
@@ -40,10 +42,27 @@ pub fn unasked(coding: bool) -> impl Iterator<Item = &'static str> {
     HARMLESS.into_iter().chain(coding.then_some(CODING))
 }
 
+/// The tools of the apps that are connected and turned on for `bot`, as
+/// claude names them. It need not ask before it calls one: whether the call
+/// runs is decided by the daemon, where it arrives (see `service::connectors`).
+fn connector_tools(home: &BotHome, bot: &str) -> Vec<String> {
+    let Ok(config) = crate::registry::load(home, bot) else {
+        return Vec::new();
+    };
+    let plugins = crate::connectors::Plugins::new(home);
+    let known = config.plugins.iter().filter_map(|id| plugins.load(id).ok());
+    let mut tools = Vec::new();
+    for plugin in known.filter(|plugin| plugin.usable()) {
+        tools.extend(plugin.offered().map(|(tool, _, _)| format!("mcp__herdr__{}", crate::connectors::tool_name(plugin.id(), &tool.name))));
+    }
+    tools
+}
+
 /// Whether a bot may call this tool from a block in its answer: what needs
 /// no question anywhere, and is no answer itself.
 pub fn in_blocks(tool: &str) -> bool {
-    tool != "reply" && HARMLESS.contains(&tool)
+    // A connected app's tool may wait for the person: nothing waits where blocks are run.
+    !["reply", "use_tool"].contains(&tool) && HARMLESS.contains(&tool)
 }
 
 /// Where the daemon puts messages that are too long to type, for `bot` to read.
@@ -95,6 +114,9 @@ pub fn launch_args(home: &BotHome, harness: &str, bot: &str, program: &str, runs
         CLAUDE => {
             let run = json!([{ "hooks": [{ "type": "command", "command": program, "args": hook, "timeout": 30 }] }]);
             let mut allow: Vec<_> = unasked(runs == Runs::Bot { coding: true }).map(|tool| format!("mcp__herdr__{tool}")).collect();
+            if runs != Runs::Job {
+                allow.extend(connector_tools(home, bot));
+            }
             // What it is told to read, outside of its folder: the skills of the app, and its own context.
             create_private_dir(&home.state_dir())?;
             allow.extend(may_read(&home.state_dir(), "library/**"));
@@ -150,6 +172,7 @@ pub fn session_args(
     let mut allow: Vec<_> = unasked(coding)
         .map(|tool| format!("mcp__herdr__{tool}"))
         .collect();
+    allow.extend(connector_tools(home, bot));
     create_private_dir(&home.state_dir())?;
     allow.extend(may_read(&home.state_dir(), "library/**"));
     allow.extend(may_read(&home.state_dir(), &format!("context/{bot}.md")));
@@ -194,9 +217,9 @@ fn rules(tool: &str, dir: &Path, what: &str) -> Vec<String> {
 /// whose they are.
 /// Not among them, since a bot is told to read there: `context`, `library`
 /// and `inbox`.
-pub const KEPT_FOLDERS: [&str; 18] = [
+pub const KEPT_FOLDERS: [&str; 19] = [
     "vault", "secrets", "ep", "channels", "sessions", "harness", "messages", "rooms", "timeline", "changes", "tasks", "routines",
-    "terminals", "blobs", "since", "memory", "summaries", "search",
+    "terminals", "blobs", "since", "memory", "summaries", "search", "plugins",
 ];
 /// And its own files there.
 pub const KEPT_FILES: [&str; 8] =

@@ -224,6 +224,8 @@ fn tools(config: &BotConfig, command: &str, reach: Reach) -> (String, bool) {
         (true, false) => part("tools", "screen").to_owned(),
         (false, _) => String::new(),
     };
+    // The apps the person turned on for this bot, by their ids.
+    let apps = (!config.plugins.is_empty() && has(catalog::FIND_TOOL)).then(|| fill(part("tools", "apps"), &[("apps", &config.plugins.join(", "))]));
     let render = |short: bool| {
         let mut lines = Vec::new();
         let mut named = Vec::new();
@@ -237,7 +239,9 @@ fn tools(config: &BotConfig, command: &str, reach: Reach) -> (String, bool) {
                 continue;
             }
             if !short {
+                let apps = apps.clone().filter(|_| names.contains(&catalog::FIND_TOOL));
                 lines.push(format!("- {}: {about}", names.join(" / ")));
+                lines.extend(apps);
             } else if named.is_empty() {
                 named = names;
                 // Where the first of them stood.
@@ -249,7 +253,10 @@ fn tools(config: &BotConfig, command: &str, reach: Reach) -> (String, bool) {
         if short {
             let names = fill(part("tools", "short"), &[("names", &named.join(", ")), ("command", command)]);
             if let Some(line) = lines.iter_mut().find(|line| line.is_empty() && !named.is_empty()) {
-                *line = names;
+                *line = match &apps {
+                    Some(apps) => format!("{names}\n{apps}"),
+                    None => names,
+                };
             }
         }
         fill(&lines.join("\n"), &[("how", &how), ("reply", &reply), ("last", &last)])
@@ -290,8 +297,8 @@ pub struct Described {
 }
 
 /// The skills that a bot is told with their descriptions, in the order it
-/// reads them: its own, the person's shared ones, then those of its packs
-/// that nothing before takes the place of. Not the ones that are only for
+/// reads them: its own, the person's shared ones, those of its plugins, then
+/// those of its packs that nothing before takes the place of. Not the ones that are only for
 /// when somebody asks, nor what a pack keeps apart (see `Pack::apart`).
 pub fn described(config: &BotConfig, list: &context::SkillList) -> Vec<Described> {
     let told = list.told().filter(|skill| !skill.on_request).map(|skill| Described {
@@ -375,12 +382,12 @@ pub fn fitting_skills(skills: &[Described], message: &str) -> Option<String> {
     (!line.is_empty()).then_some(line)
 }
 
-/// The bot's skills, the person's shared ones and those of its packs. What
+/// The bot's skills, the person's shared ones, its plugins' and those of its packs. What
 /// does not fit with its description is told with a shorter one, and then
 /// by name alone. More than [`MAX_LISTED_SKILLS`] are told by situation.
 fn skills(home: &BotHome, config: &BotConfig, list: &context::SkillList, command: &str, reach: Reach) -> Option<(String, bool)> {
     let packs: Vec<_> = library::chosen(&config.packs).collect();
-    if list.skills.is_empty() && list.shared.is_empty() && packs.is_empty() {
+    if list.skills.is_empty() && list.shared.is_empty() && list.plugin.is_empty() && packs.is_empty() {
         return None;
     }
     let bot = config.id.as_str();
@@ -467,6 +474,7 @@ pub fn compose(
     context.held.extend(list.held.into_iter().map(Subject::Skill));
     context.problems.extend(list.problems.into_iter().map(|p| Problem { id: format!("skill:{}", p.id), ..p }));
     context.problems.extend(list.shared_problems.into_iter().map(|p| Problem { id: format!("shared-skill:{}", p.id), ..p }));
+    context.problems.extend(list.plugin_problems.into_iter().map(|p| Problem { id: format!("plugin-skill:{}", p.id), ..p }));
     let (base, problem) = base(home);
     context.problems.extend(problem);
 
@@ -696,20 +704,20 @@ mod tests {
     }
 
     /// No text names a tool that the daemon does not have, or an ability
-    /// of a later phase.
+    /// of a later phase. Apps that the person connected are there since
+    /// Phase 22, by that word: "connector" is the daemon's, and no bot's.
     #[test]
     fn the_prompts_name_only_what_there_is() {
+        assert!(template::file("tools").contains("apps the person connected"));
         for name in template::names() {
             let text = template::file(name);
             for later in [
                 "create_routine",
                 "change_routine",
                 "hand_off",
-                "connect_app",
                 "skip_reply",
                 "ask_person_via_parent",
                 "connector",
-                "Connected apps",
                 "browser",
             ] {
                 assert!(!text.contains(later), "{name}: {later}");

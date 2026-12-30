@@ -414,9 +414,10 @@ export class MemoryPage {
     // A skill that a bot suggests can be every bot's instead of its own: that is the person's choice.
     // Not with a daemon from before, which would not know what is asked of it.
     const shareable = !outside && change.subject.startsWith("skill:") && change.after !== null && Boolean(this.data.shared);
-    // A shared one of that name is replaced only when the person says so.
+    // A shared one of that name is replaced only when the person says so, and that is all the button says:
+    // it does not also stand for removing the bot's own skill that changed since (--force), which nobody was asked about.
     const replaces = shareable && this.data.shared.includes(change.subject.slice("skill:".length));
-    const share = (_e, cx) => this.act(cx, `change:${change.id}`, "change", "approve", this.id, change.id, "--shared", ...(replaces ? ["--force"] : []));
+    const share = (_e, cx) => this.act(cx, `change:${change.id}`, "change", "approve", this.id, change.id, "--shared", ...(replaces ? ["--replace"] : []));
     const title = outside ? `An edit outside Nightherd ${what} ${subjectName(change.subject)}` : `${bot.name} suggests this: it ${what} ${subjectName(change.subject)}`;
     return plate(this.ui, t).id(`bots-change-${change.id}`).p(13).gap(9).when(wrong.length > 0, (el) => el.border_color(t.blocked))
       .child(div().text_size(13).line_height("19px").font_medium().text_color(t.foreground).child(title))

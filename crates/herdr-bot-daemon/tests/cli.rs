@@ -1107,6 +1107,35 @@ fn a_bot_hands_in_the_answer_of_its_turn() {
 }
 
 /// A command that reads `input` from standard input.
+#[test]
+fn a_draft_for_an_app_shows_all_that_goes_with_it_and_loses_what_is_taken_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    assert!(text(home, &["--help"]).contains("[--without <name>[,<name>]]"));
+    text(home, &["bot", "create", "ada"]);
+    let made = tools(home, "ada", &[("draft", json!({"kind": "email", "target": "Jane Doe <jane@example.com>", "title": "Friday", "body": "See you at ten."}))]);
+    assert!(!made[0].1, "{made:?}");
+    // As a draft is that a bot made with Gmail's own tool for drafts.
+    let path = home.join(".state/drafts.jsonl");
+    let lines = std::fs::read_to_string(&path).unwrap();
+    let mut draft: Value = serde_json::from_str(lines.lines().last().unwrap()).unwrap();
+    let id = draft["id"].as_str().unwrap().to_owned();
+    draft["connector"] = json!({"plugin": "gmail", "tool": "send_message", "args": {"cc": ["lee@example.com", "kim@example.com"], "bcc": "boss@example.com", "replyToMessageId": "m-17", "includeSignature": false}});
+    std::fs::write(&path, format!("{lines}{draft}\n")).unwrap();
+
+    let shown = text(home, &["draft", "show", &id]);
+    for line in ["via: gmail", "with cc: lee@example.com, kim@example.com", "with bcc: boss@example.com", "with replyToMessageId: m-17", "with includeSignature: false"] {
+        assert!(shown.lines().any(|one| one == line), "{line}: {shown}");
+    }
+    assert!(shown.ends_with("\nSee you at ten.\n"), "{shown}");
+    let refused = json(home, &["draft", "edit", &id, "--without", "attachments"]);
+    assert_eq!((&refused["ok"], &refused["code"]), (&json!(false), &json!("invalid")));
+    let edited = json(home, &["draft", "edit", &id, "--without", "bcc, replyToMessageId"]);
+    assert_eq!(edited["draft"]["connector"]["args"], json!({"cc": ["lee@example.com", "kim@example.com"], "includeSignature": false}));
+    let shown = text(home, &["draft", "show", &id]);
+    assert!(shown.contains("with cc: ") && !shown.contains("bcc") && !shown.contains("m-17"), "{shown}");
+}
+
 fn fed(home: &Path, args: &[&str], input: &str) -> Output {
     let mut child = bin(home).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();

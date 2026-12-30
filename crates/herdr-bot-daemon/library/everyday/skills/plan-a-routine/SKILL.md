@@ -21,7 +21,7 @@ A routine runs while nobody watches. So everything the person would otherwise cl
 2. **Choose what starts it** (`when`):
    - **Something that happens**, if that is what the person waits for: `on done of <bot>`, also `blocked`, `error` and `exited`, or `on label <key>=<value>`. Today these are what another assistant or terminal on this machine does.
    - **A time**, for everything else: `weekdays 09:00`, `mon,wed 18:00`, `every 30m`, or cron. Give `time_zone` if the person travels or the source is elsewhere.
-   - What happens outside this machine, such as a new mail or a price, cannot start a routine yet. Use a time, with a `check` that says whether there is anything to do (see `watch-for-changes`).
+   - What happens outside this machine, such as a new mail or a price, cannot start a routine yet, also when its app is connected. Use a time, with a `check` that says whether there is anything to do (see `watch-for-changes`).
 3. **Make it quiet by default**: `quiet` keeps you from writing when nothing is new. Leave it out only when the person wants to hear every time, as with a morning brief.
 4. **Use `check`** whenever a command can tell that there is nothing to do: a small script that runs first and costs nothing. Exit code 1 means nothing to do.
 5. **Use `fresh`** when a run needs nothing from this conversation. Each run then has a conversation of its own.

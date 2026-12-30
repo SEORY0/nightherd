@@ -13,11 +13,12 @@ use std::io;
 use std::path::PathBuf;
 
 use crate::changes::Subject;
+use crate::connectors::Plugins;
 use crate::files::write_atomic;
 use crate::paths::{BotHome, validate_bot_id};
 use crate::prompt::template::{fill, part};
 use crate::prompt::Layer;
-use crate::registry::Problem;
+use crate::registry::{self, Problem};
 use crate::replies::{CLAUDE, CODEX, GROK, toml_string};
 use crate::skills::{self, Skill};
 use crate::store::{Store, create_private_dir};
@@ -41,9 +42,19 @@ pub struct Context {
     pub problems: Vec<Problem>,
 }
 
+/// A skill that a plugin brings (`skills/<name>/SKILL.md` in the plugin's
+/// folder), and which plugin that is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PluginSkill {
+    pub plugin: String,
+    #[serde(flatten)]
+    pub skill: Skill,
+}
+
 /// One bot's skills that can be used, those held back, and those that are
-/// broken; and the person's shared skills, which every bot has, but for
-/// those that the bot has one of its own for.
+/// broken; the person's shared skills, which every bot has, but for those
+/// that the bot has one of its own for; and the skills of the plugins that
+/// are turned on for it, but for those that one of the former stands for.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct SkillList {
     pub skills: Vec<Skill>,
@@ -54,27 +65,50 @@ pub struct SkillList {
     /// Shared skills that cannot be used, by name.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub shared_problems: Vec<Problem>,
+    /// What the bot's plugins bring, in the order of the plugins' ids.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plugin: Vec<PluginSkill>,
+    /// Plugin skills that cannot be used, as `<plugin>/<name>`. They take
+    /// nobody's place.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plugin_problems: Vec<Problem>,
+    /// Folders of the bot's that have no SKILL.md and none that is held back:
+    /// what is left of a skill, and not one. They are among the problems, and
+    /// take nobody's place.
+    #[serde(skip)]
+    pub leftover: Vec<String>,
 }
 
 impl SkillList {
     /// Whether the bot has one of its own by this name, in whatever state.
+    /// A folder without a SKILL.md is none: a shared skill of that name, or
+    /// a pack's, is not kept from the bot by what a removed one left behind.
     pub fn own(&self, name: &str) -> bool {
         self.skills.iter().any(|skill| skill.name == name)
             || self.held.iter().any(|held| held == name)
-            || self.problems.iter().any(|problem| problem.id == name)
+            || self.problems.iter().any(|problem| problem.id == name && !self.leftover.contains(&problem.id))
     }
 
-    /// Whether there is one of this name before the app's: the bot's own, or
-    /// a shared one, in whatever state. It then takes the place of the app's.
-    pub fn has(&self, name: &str) -> bool {
+    /// Whether there is one of this name before a plugin's: the bot's own,
+    /// or a shared one, in whatever state.
+    fn before_plugins(&self, name: &str) -> bool {
         self.own(name)
             || self.shared.iter().any(|skill| skill.name == name)
             || self.shared_problems.iter().any(|problem| problem.id == name)
     }
 
-    /// Its own and the shared ones, as they are told: its own first.
+    /// Whether there is one of this name before the app's: the bot's own, a
+    /// shared one (in whatever state), or one of a plugin that is turned on
+    /// for it. It then takes the place of the app's.
+    pub fn has(&self, name: &str) -> bool {
+        self.before_plugins(name) || self.plugin.iter().any(|one| one.skill.name == name)
+    }
+
+    /// Its own, the shared ones and its plugins', as they are told: its own
+    /// first, a plugin's last.
     pub fn told(&self) -> impl Iterator<Item = &Skill> {
-        self.skills.iter().chain(&self.shared)
+        let plugin = self.plugin.iter().map(|one| &one.skill);
+        self.skills.iter().chain(&self.shared).chain(plugin)
     }
 }
 
@@ -96,6 +130,56 @@ pub fn shared_skills(home: &BotHome) -> io::Result<(Vec<Skill>, Vec<Problem>)> {
     Ok((shared, problems))
 }
 
+/// Whether something at `path` is there without being a link: what a plugin
+/// brings is read from its own folder and from nowhere a link leads.
+fn plain_dir(path: &std::path::Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+/// The skills of the plugins `plugins` (a bot's, by id), each plugin's by
+/// name, and those that cannot be used. A plugin that is not there brings
+/// none. The first plugin that has a name keeps it.
+pub fn plugin_skills(home: &BotHome, plugins: &[String]) -> (Vec<PluginSkill>, Vec<Problem>) {
+    let known = Plugins::new(home);
+    let (mut all, mut problems): (Vec<PluginSkill>, Vec<Problem>) = (Vec::new(), Vec::new());
+    let mut ids: Vec<&String> = plugins.iter().collect();
+    ids.sort();
+    ids.dedup();
+    for id in ids {
+        if !known.exists(id) {
+            continue;
+        }
+        let dir = known.dir().join(id).join("skills");
+        if !plain_dir(&dir) {
+            continue;
+        }
+        let (names, unnamed) = match skills::folders(&dir) {
+            Ok(found) => found,
+            Err(e) => {
+                problems.push(Problem { id: format!("{id}/*"), error: e.to_string() });
+                continue;
+            }
+        };
+        problems.extend(unnamed.into_iter().map(|p| Problem { id: format!("{id}/{}", p.id), ..p }));
+        for name in names {
+            if all.iter().any(|one| one.skill.name == name) {
+                continue;
+            }
+            let folder = dir.join(&name);
+            let path = folder.join(skills::FILE);
+            let read = match plain_dir(&folder) {
+                true => skills::read_text(&path).and_then(|text| Skill::read(&name, &text, path)),
+                false => Err(io::Error::new(io::ErrorKind::InvalidInput, "the skill's folder is a link")),
+            };
+            match read {
+                Ok(skill) => all.push(PluginSkill { plugin: id.clone(), skill }),
+                Err(e) => problems.push(Problem { id: format!("{id}/{name}"), error: e.to_string() }),
+            }
+        }
+    }
+    (all, problems)
+}
+
 pub fn skill_list(home: &BotHome, store: &mut Store, bot: &str, now: u64) -> io::Result<SkillList> {
     let dir = home.bot(bot)?.skills;
     let (names, problems) = skills::folders(&dir)?;
@@ -109,7 +193,10 @@ pub fn skill_list(home: &BotHome, store: &mut Store, bot: &str, now: u64) -> io:
             match text {
                 Some(text) => Ok(Some(Skill::read(&name, &text, path)?)),
                 None if held => Ok(None),
-                None => Err(io::Error::new(io::ErrorKind::NotFound, format!("no {}", skills::FILE))),
+                None => {
+                    list.leftover.push(name.clone());
+                    Err(io::Error::new(io::ErrorKind::NotFound, format!("no {}", skills::FILE)))
+                }
             }
         });
         match used {
@@ -126,6 +213,12 @@ pub fn skill_list(home: &BotHome, store: &mut Store, bot: &str, now: u64) -> io:
         }
         Err(e) => list.shared_problems.push(Problem { id: "*".into(), error: e.to_string() }),
     }
+    // What the plugins bring that are turned on for it. A bot that cannot
+    // be read has none.
+    let plugins = registry::load(home, bot).map(|config| config.plugins).unwrap_or_default();
+    let (plugin, problems) = plugin_skills(home, &plugins);
+    list.plugin = plugin.into_iter().filter(|one| !list.before_plugins(&one.skill.name)).collect();
+    list.plugin_problems = problems;
     Ok(list)
 }
 

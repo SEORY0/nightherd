@@ -13,8 +13,9 @@ Memory and skills
   memory propose <bot> --add <line>
                             one note of its own, as the bot saves it (the tool
                             remember does the same, and files it too)
-  skill list <bot>          its own, your shared ones, and those of its packs. By
-                            one name, its own comes first, then a shared one
+  skill list <bot>          its own, your shared ones, those of its connected
+                            apps, and those of its packs. By one name, its own
+                            comes first, then a shared one, then an app's
   skill show <bot> <name> [--file <path>]
                             one SKILL.md, to read before using it, or a file beside it
   skill write|propose <bot> <name> <text>
@@ -41,6 +42,8 @@ Memory and skills
   change approve|reject <bot> <id>
       [--shared]            approve a skill that a bot suggested as a shared one
                             of all your bots, in place of that bot's own
+      [--replace]           with --shared: replace a shared one of that name
+                            that says something else
   change undo <bot> <id>|soul|memory|skill:<name>
                             one change, or the newest to that file
       [--force]             approve or undo although the file changed since
@@ -85,10 +88,12 @@ pub(super) fn run(context: &mut Context, group: &str, action: &str, args: Vec<St
                 let skills = items(&body["skills"]).map(|s| line(s, None));
                 let shared = items(&body["shared"]).map(|s| line(s, Some("shared".into())));
                 let unusable = items(&body["shared_problems"]).map(|p| format!("{}\tshared, broken: {}", word(&p["id"]), word(&p["error"])));
+                let brought = items(&body["plugin"]).map(|s| line(s, Some(format!("from the app {}", word(&s["plugin"])))));
+                let unread = items(&body["plugin_problems"]).map(|p| format!("{}\tof an app, broken: {}", word(&p["id"]), word(&p["error"])));
                 let packs = items(&body["packs"]).flat_map(|pack| items(&pack["skills"]).map(move |s| line(s, Some(format!("from {}", word(&pack["id"]))))));
                 let held = items(&body["held"]).map(|name| format!("{}\theld back until the person looks at it", word(name)));
                 let broken = items(&body["problems"]).map(|p| format!("{}\tbroken: {}", word(&p["id"]), word(&p["error"])));
-                or_else(skills.chain(held).chain(broken).chain(shared).chain(unusable).chain(packs).collect(), "no skills")
+                or_else(skills.chain(held).chain(broken).chain(shared).chain(unusable).chain(brought).chain(unread).chain(packs).collect(), "no skills")
             })
         }
         ("skill", "show") => {
@@ -132,10 +137,10 @@ pub(super) fn run(context: &mut Context, group: &str, action: &str, args: Vec<St
             })
         }
         ("change", "approve" | "reject") => {
-            let switches: &[&str] = if action == "approve" { &["force", "shared"] } else { &[] };
+            let switches: &[&str] = if action == "approve" { &["force", "replace", "shared"] } else { &[] };
             let ([bot, id], args) = plain(context, args, ["bot", "id"], &[], switches)?;
             let mut request = Request::new(format!("change.{action}")).with("bot", bot).with("id", id);
-            for switch in ["force", "shared"] {
+            for switch in ["force", "replace", "shared"] {
                 if args.switch(switch) {
                     request = request.with(switch, true);
                 }

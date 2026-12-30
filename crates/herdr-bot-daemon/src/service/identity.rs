@@ -28,7 +28,7 @@ use crate::ipc::{Peer, Request};
 /// What a bot may ask at the endpoint of its session, and the parameter that
 /// says who acts there: it is always the bot. Everything else is the person's,
 /// or the daemon's own.
-const BOT_OPS: [(&str, Option<&str>); 51] = [
+const BOT_OPS: [(&str, Option<&str>); 55] = [
     ("ping", None),
     ("whoami", None),
     // What it answered.
@@ -75,6 +75,13 @@ const BOT_OPS: [(&str, Option<&str>); 51] = [
     ("draft.create", Some("bot")),
     ("draft.list", Some("bot")),
     ("draft.show", None),
+    // The tools of the apps that the person connected and turned on for it,
+    // `find_tool`, `use_tool` and `connect_app` (see `service::connectors`).
+    // Connecting, grading and turning on are the person's.
+    ("connector.offer", Some("bot")),
+    ("connector.find", Some("bot")),
+    ("connector.ask", Some("bot")),
+    ("connector.use", Some("bot")),
     // What it may know of itself, and what its instructions name beside the tools.
     ("bot.show", Some("id")),
     ("bot.status", Some("id")),
@@ -101,7 +108,7 @@ const BOT_OPS: [(&str, Option<&str>); 51] = [
 
 /// Operations in which a parameter says who acts. A bot or a subagent acts
 /// only as itself; the person may act for any of them, as they always could.
-const ACTS_AS: [(&str, &str); 13] = [
+const ACTS_AS: [(&str, &str); 17] = [
     ("dm", "from"),
     ("room.send", "from"),
     ("bot.reply", "bot"),
@@ -115,6 +122,10 @@ const ACTS_AS: [(&str, &str); 13] = [
     ("chat.say", "bot"),
     ("chat.card", "bot"),
     ("chat.react", "bot"),
+    ("connector.offer", "bot"),
+    ("connector.find", "bot"),
+    ("connector.ask", "bot"),
+    ("connector.use", "bot"),
 ];
 
 thread_local! {

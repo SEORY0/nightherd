@@ -119,6 +119,8 @@ impl Request {
                 | "message.send"
                 | "room.member.stop"
                 | "core.status"
+                // A draft for a connected app is sent by a call to that app's server.
+                | "draft.send"
                 // Whose terminal asks.
                 | "task.start"
                 | "task.stop"
@@ -141,6 +143,12 @@ impl Request {
                 | "choice.answer"
                 | "choice.skip"
         );
+        // A connector's server may take a while to start and to answer, and a
+        // call may wait for the person at a card (see `service::connectors`).
+        if self.op.starts_with("connector.") {
+            let waits = matches!(self.op.as_str(), "connector.use" | "connector.call" | "connector.connect" | "connector.tools" | "connector.signin" | "connector.signin.status");
+            return Duration::from_secs(if waits { 300 } else { 30 });
+        }
         if self.op == "events.since" {
             // It answers when something happens, or after the wait it was asked for.
             let wait = self.params.get("wait_ms").and_then(Value::as_u64);
