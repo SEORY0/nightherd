@@ -16,7 +16,6 @@ use crate::prompt::{budget, situation};
 use crate::registry;
 use crate::settings::Settings;
 use crate::store::{Event, Kind, Message, NewMessage, State, Store, Trail, preview};
-use crate::tasks::MAX_CHAIN;
 use crate::time;
 use crate::work;
 
@@ -52,6 +51,10 @@ impl Service {
         let ask = how(
             "ask_bot",
             format!("dm <bot> '<question>' --from {id} --ask"),
+        );
+        let hand = how(
+            "hand_off",
+            format!("dm <bot> '<job>' --from {id} --hand-off"),
         );
         let start = how(
             "start_coding",
@@ -94,7 +97,7 @@ impl Service {
                     fill(part("role", "bots"), &[("lines", &lines.join("\n"))])
                 }
             };
-            let values = [("bots", bots.as_str()), ("ask", &ask), ("create", &create), ("start", &start), ("projects", &projects), ("cloud", &cloud)];
+            let values = [("bots", bots.as_str()), ("ask", &ask), ("hand", &hand), ("create", &create), ("start", &start), ("projects", &projects), ("cloud", &cloud)];
             let text = fill(part("role", ""), &values);
             if text.len() <= budget::ROLE || shown == 0 {
                 // Folders and commands with long names may still be too much.
@@ -107,10 +110,7 @@ impl Service {
     /// Whether the bot may ask another one now. Without an end, two bots could
     /// keep each other busy forever.
     pub(super) fn may_ask(&self, store: &Store, from: &str) -> Result<(), ServiceError> {
-        if store.trail(from).chain >= MAX_CHAIN {
-            let error = format!("{MAX_CHAIN} questions and jobs in a row came from the answers to others; the person has to say how to go on");
-            return Err(ServiceError::new("refused", error));
-        }
+        self.may_pass(store, from)?;
         if store.questions().filter(|m| m.from == from).count() >= MAX_ASKED {
             return Err(ServiceError::new("busy", format!("{from} already waits for {MAX_ASKED} answers")));
         }
@@ -139,7 +139,12 @@ impl Service {
             Some((question.clone(), end))
         });
         for (question, end) in over.collect::<Vec<_>>() {
-            if let Err(e) = self.bring_answer(store, &question, end) {
+            // A whole job that was handed over: its result is the person's.
+            let brought = match question.hand_off {
+                true => self.bring_result(store, &question, end),
+                false => self.bring_answer(store, &question, end),
+            };
+            if let Err(e) = brought {
                 eprintln!("nightherd-botd: cannot tell {} what {} answered: {}", question.from, question.bot, e.message);
             }
         }
@@ -166,6 +171,7 @@ impl Service {
             trail: Some(Trail { outside: asked.outside || store.outside(&question.bot), ..asked }),
             // The answer goes back to where the question's work began, as part of the same tree.
             origin: question.origin_conv.clone().zip(question.work_tree.clone()).map(|(origin_conv, work_tree)| work::Origin { origin_conv, work_tree }),
+            hand_off: false,
         };
         // Whoever asked was stopped, and wants nothing from it any more: the
         // answer is on record as told, and goes nowhere.
@@ -184,6 +190,17 @@ impl Service {
             store.work.add(&work::turn(&answer.bot, &answer.message_id), work::Kind::Turn, &answer.bot, Some(asked_in), now)?;
         }
         Ok(())
+    }
+
+    /// What the bot reads when another one hands it a whole job. Like a
+    /// question, it is another bot's words: JSON, not the text around it.
+    pub(super) fn handed_over(&self, message: &Message, config: &BotConfig) -> String {
+        let command = self.command();
+        let back = match config.integrated() {
+            true => situation::Back::Last,
+            false => situation::Back::Command { command: &command, bot: &message.bot, id: &message.message_id },
+        };
+        situation::handoff(&message.from, &situation::block(&json!(message.text)), &back)
     }
 
     /// What the bot reads when another one asks it something. The question

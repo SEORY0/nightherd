@@ -382,6 +382,7 @@ impl Service {
             trail: None,
             // The result goes back to where the work began, as part of the same tree.
             origin: task.origin(),
+            hand_off: false,
         };
         let (message, _) = store.enqueue(new, self.now())?;
         // What the bot does with the report goes on from the job.

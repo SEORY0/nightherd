@@ -614,10 +614,11 @@ impl Service {
             screen: true,
             shows: Default::default(),
             via: Some("screen"),
+            room: None,
         };
         let mut store = self.store();
-        store.reply(&config.id, new, self.now())?;
-        self.bring_answers(&mut store);
+        // What a screen showed goes to nobody but the person, also in a room's turn.
+        self.answered(&mut store, &config.id, new, false)?;
         Ok(())
     }
 
@@ -1042,6 +1043,7 @@ impl Service {
                 client_id: None,
                 trail: Some(trail),
                 origin: None,
+                hand_off: false,
             };
             store.enqueue(new, self.now())
         };

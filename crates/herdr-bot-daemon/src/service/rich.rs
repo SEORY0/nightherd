@@ -133,6 +133,23 @@ impl Service {
                     clipped(&text)
                 ))
             }
+            since::What::HandedBack => {
+                let id = note.entry.strip_prefix("m-")?;
+                let store = self.store();
+                let result = store.get(bot, id).filter(|m| m.hand_off)?;
+                let shown = match result.origin_conv.as_deref() {
+                    Some(conv) if conv != note.conv => match conv.strip_prefix("room:") {
+                        Some(room) => format!("in the room {room}"),
+                        None => format!("in the chat of {}", conv.trim_start_matches("bot:")),
+                    },
+                    _ => "in this chat".to_owned(),
+                };
+                Some(format!(
+                    "{} is done with the job you handed over, and the person was shown this result {shown}: {}",
+                    result.from,
+                    clipped(&result.text)
+                ))
+            }
             since::What::Disliked => {
                 let entry = self.timeline.get(&note.conv, &note.entry).ok()??;
                 let reactions = entry.body["reactions"].as_array()?;
@@ -162,6 +179,8 @@ impl Service {
     /// is told again with a later message until one with it was delivered.
     /// Never called with the store held.
     pub(super) fn since_told(&self, bot: &str, message_id: &str) -> Option<String> {
+        // What came of jobs that bots handed over meanwhile.
+        self.handed_notes();
         let _notes = self.rich.notes.lock().unwrap();
         let mut notes = since::load(&self.home, bot);
         if notes.is_empty() {
@@ -407,8 +426,13 @@ impl Service {
         }
     }
 
-    /// What a member runs to answer a message of a room.
+    /// What a member runs to answer a message of a room. Nothing for a bot
+    /// whose answers reach the daemon by themselves: what it says last in
+    /// its turn is posted to the room (see `collab`).
     pub(super) fn room_reply(&self, room: &str, bot: &str, message: &RoomMessage) -> String {
+        if registry::load(&self.home, bot).is_ok_and(|config| config.integrated()) {
+            return String::new();
+        }
         let home = self.home.root().to_string_lossy().into_owned();
         let hop = message.hop.saturating_add(1).to_string();
         let reply = [

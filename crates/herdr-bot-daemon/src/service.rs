@@ -47,6 +47,7 @@ mod channels;
 mod chat;
 mod choices;
 mod cloud;
+mod collab;
 mod connectors;
 mod signin;
 mod drafts;
@@ -418,6 +419,9 @@ pub struct Service {
     upkeep_marks: Mutex<()>,
     /// The servers of the connectors, and the calls that wait for the person.
     connectors: connectors::Connectors,
+    /// What bots do together: rooms they skip, mentions of the person, and
+    /// questions that show where the work began.
+    collab: collab::Collab,
 }
 
 impl Service {
@@ -486,6 +490,7 @@ impl Service {
             forgets: AtomicU64::new(0),
             upkeep_marks: Mutex::default(),
             connectors: connectors::Connectors::default(),
+            collab: collab::Collab::default(),
         };
         // Deliveries of room messages that a crash kept from being queued.
         {
@@ -712,6 +717,7 @@ impl Service {
             "room.member.remove" => self.room_member_remove(params),
             "room.member.stop" => self.room_member_stop(params),
             "room.send" => self.room_send(params),
+            "room.skip" => self.room_skip(params),
             "room.history" => self.room_history(params),
             "core.status" => Ok(json!({ "core": self.probe_core() })),
             other => Err(ServiceError::new("unknown_op", format!("unknown op {other:?}"))),
@@ -1403,15 +1409,17 @@ impl Service {
         Err(ServiceError::new("secret_found", error))
     }
 
-    /// With `ask`, the answer comes back to the sender as a message.
+    /// With `ask`, the answer comes back to the sender as a message. With
+    /// `hand_off`, the other bot takes the whole job, and what comes of it is
+    /// shown in the conversation the work began in (see `collab`).
     fn dm(&self, params: Params) -> Reply {
-        params.only(&["from", "to", "text", "message_id", "client_id", "deliver", "ask"])?;
+        params.only(&["from", "to", "text", "message_id", "client_id", "deliver", "ask", "hand_off"])?;
         let (from, to) = (params.text("from")?, params.text("to")?);
         registry::load(&self.home, &from)?;
         if from == to {
             return Err(ServiceError::new("invalid", "a bot cannot dm itself"));
         }
-        let ask = params.flag("ask")?;
+        let ask = params.flag("ask")? || params.flag("hand_off")?;
         let trail = {
             let store = self.store();
             self.may_tell(&store, &from, &registry::load(&self.home, &to)?)?;
@@ -1419,6 +1427,9 @@ impl Service {
             let known = params.optional::<String>("message_id")?.is_some_and(|id| store.get(&to, &id).is_some());
             if ask && !known {
                 self.may_ask(&store, &from)?;
+            } else if !known {
+                // A plain dm has no answer to wait for, but it is one more in the row.
+                self.may_pass(&store, &from)?;
             }
             let trail = store.trail(&from);
             Trail { chain: trail.chain + 1, ..trail }
@@ -1473,9 +1484,8 @@ impl Service {
             turn = store.turn_now(&bot);
         }
         let via = Some(if current { "reply" } else { "hook" });
-        let new = NewReply { id, text, failed, turn, by_routine: false, screen: false, shows: Default::default(), via };
-        let (id, new) = store.reply(&bot, new, self.now())?;
-        self.bring_answers(&mut store);
+        let new = NewReply { id, text, failed, turn, by_routine: false, screen: false, shows: Default::default(), via, room: None };
+        let (id, new) = self.answered(&mut store, &bot, new, true)?;
         Ok(json!({ "bot": bot, "message_id": id, "duplicate": !new }))
     }
 
@@ -1520,6 +1530,8 @@ impl Service {
             client_id: params.optional("client_id")?,
             trail,
             origin: None,
+            // Only `dm` takes the word for it.
+            hand_off: kind == Kind::Question && params.flag("hand_off")?,
         };
         // What one bot hands to another belongs to the turn it is at.
         let hands = matches!(kind, Kind::Dm | Kind::Question).then(|| new.from.clone());
@@ -1855,6 +1867,12 @@ impl Service {
 
     /// `true` for one that was there already.
     fn post(&self, store: &mut Store, id: &str, new: NewRoomMessage) -> Result<(RoomMessage, bool), ServiceError> {
+        self.post_at(store, id, new, None)
+    }
+
+    /// The same for what a bot said in the turn that `at` began, which may
+    /// be over by now: what it reaches belongs to that turn's work.
+    fn post_at(&self, store: &mut Store, id: &str, new: NewRoomMessage, at: Option<&str>) -> Result<(RoomMessage, bool), ServiceError> {
         let known = store.rooms.known(id, &new)?.cloned();
         let duplicate = known.is_some();
         let message = match known {
@@ -1865,17 +1883,28 @@ impl Service {
                 if let Err(e) = store.timeline.mirror_room(id, &message) {
                     eprintln!("nightherd-botd: cannot add to the timeline of the room {id}: {e}");
                 }
+                // A bot addresses the person: they are told.
+                if message.mentions.user && message.from != USER {
+                    let entry = crate::timeline::message_entry(&message.message_id);
+                    self.mentioned(&message.from, Some(id), &message.text, Some(entry));
+                }
                 message
             }
         };
         for target in message.targets.iter().filter(|t| t.missing()) {
-            self.route(store, id, &message.message_id, &target.bot)?;
+            self.route_at(store, id, &message.message_id, &target.bot, at)?;
         }
         Ok((message, duplicate))
     }
 
     /// Queues one target's delivery, under a key that makes doing it twice harmless.
     fn route(&self, store: &mut Store, room: &str, message_id: &str, bot: &str) -> io::Result<()> {
+        self.route_at(store, room, message_id, bot, None)
+    }
+
+    /// `at`: the message that began the turn in which the sender said it, if
+    /// that is known better than by what the sender is at now.
+    fn route_at(&self, store: &mut Store, room: &str, message_id: &str, bot: &str, at: Option<&str>) -> io::Result<()> {
         let now = self.now();
         let known = store.rooms.messages(room)?.iter().rfind(|m| m.message_id == message_id);
         let Some(message) = known.cloned() else {
@@ -1903,9 +1932,13 @@ impl Service {
                 client_id: Some(delivery_key(&definition, message_id, bot)),
                 trail: None,
                 origin: None,
+                hand_off: false,
             };
             // What a bot says in a room belongs to the turn it is at.
-            let parent = sender.as_ref().and_then(|from| self.started_from(store, from, self.active_turn(from)).ok().flatten());
+            let parent = sender.as_ref().and_then(|from| {
+                let at = at.map(str::to_owned).or_else(|| self.active_turn(from));
+                self.started_from(store, from, at).ok().flatten()
+            });
             // And to the work that turn belongs to; else it begins in the room.
             let origin = match (&parent, &sender) {
                 (Some(parent), _) => self.origin_of(store, parent),
@@ -2217,6 +2250,7 @@ impl Service {
     fn prompt(&self, message: &Message, config: &BotConfig) -> String {
         match message.kind {
             Kind::Dm => format!("[dm from {}] {}", message.from, message.text),
+            Kind::Question if message.hand_off => self.handed_over(message, config),
             Kind::Question => self.question(message, config),
             Kind::Message => self.started(&message.text, config).unwrap_or_else(|| message.text.clone()),
             Kind::Choice => self.answer(message),

@@ -89,6 +89,9 @@ export class Chat {
     if (m.kind === "task") return { ...one, card: { icon: I("terminal"), title: m.title || "A job", note: m.cloud ? "Claude in the cloud" : m.coding ? "Coding agent" : "Subagent" } };
     if (m.kind === "routine") return { ...one, card: { icon: I("clock"), title: m.title || "A routine", note: "Routine" } };
     if (m.kind === "channel") return { ...one, whole: true, card: { icon: "mods/bots/chat.svg", title: `${m.from} from outside`, note: `in ${m.title}` } };
+    if (m.kind === "handoff") return { ...one, card: { bot: from, title: `${this.name(m.from)} ${m.handed?.failed ? "could not finish a job" : "finished a job"}`, note: [m.handed?.by ? `Handed over by ${this.name(m.handed.by)}` : "Handed over", m.handed?.job].filter(Boolean).join(": "), bad: Boolean(m.handed?.failed) } };
+    if (m.kind === "answer" && m.handOff) return { ...one, card: { bot: from, title: `${this.name(m.from)} is done with the job`, note: "Handed over" } };
+    if (m.handOff) return { ...one, card: { bot: m.outgoing ? to : from, title: m.outgoing ? `Handed a job to ${this.name(m.to)}` : `${this.name(m.from)} hands over a job`, note: "" } };
     if (m.kind === "answer") return { ...one, card: { bot: from, title: `${this.name(m.from)} answered`, note: m.title } };
     if (m.outgoing && m.to !== "user") return { ...one, card: { bot: to, title: `${m.kind === "question" ? "Asked" : "Told"} ${this.name(m.to)}`, note: "" } };
     if (!m.outgoing && m.from !== "user") return { ...one, card: { bot: from, title: m.kind === "question" ? `${this.name(m.from)} asks` : `${this.name(m.from)}`, note: "" } };
@@ -104,7 +107,7 @@ export class Chat {
       id: m.message_id, at: m.created_at, text: m.text ?? "", who: m.via ? `${m.via.messenger}:${m.via.from}` : m.from, mine: m.from === "user" && !m.via,
       // With the room's timeline: who reacted, and what a bot showed there in its turn. Only the person's own are changed and taken back.
       entry: m.entry ?? null, files: m.deleted ? [] : m.attachments ?? [], reactions: m.reactions ?? [], reacts: Boolean(m.entry) && !m.deleted, own: Boolean(m.entry) && m.from === "user" && !m.via && !m.deleted, rich: m.card,
-      notes: m.edited && !m.deleted ? ["Edited"] : [], quiet: m.deleted ? `${m.from === "user" && !m.via ? "You" : this.name(m.from)} deleted a message` : null,
+      notes: [m.edited && !m.deleted ? "Edited" : "", m.mentions_user && !m.deleted ? "Addressed to you" : ""].filter(Boolean), quiet: m.deleted ? `${m.from === "user" && !m.via ? "You" : this.name(m.from)} deleted a message` : null,
       // Somebody outside wrote it, and not the person whose room it is.
       label: m.via ? `${m.via.from} from outside, in ${m.via.link} on ${m.via.messenger}` : null,
       late: late.map(says), bad: late.some((x) => x.state === "failed" || x.state === "lost"), warns: notices(m, room), about: about.filter(Boolean),

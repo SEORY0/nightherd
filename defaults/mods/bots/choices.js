@@ -16,11 +16,13 @@ export class Choices {
     this.ui = ui;
     this.marked = new Map(); // of a question with several answers: the places chosen so far
     this.given = new Map(); // what was answered here and may not be in the log yet
+    this.askers = new Map(); // of a question that another bot asks here: that bot, whose question it is
   }
 
   /** One of a bot's messages that is a question, as the chat takes it. An answer shows from the click on. */
   of(m) {
     const { id, picked } = m.choice, sent = picked ? null : this.given.get(id), choice = sent ? { ...m.choice, picked: sent } : m.choice;
+    if (choice.asker?.id) this.askers.set(id, choice.asker.id);
     const shown = choice.options.map((option, place) => [place, option.label]).filter(([place]) => !choice.picked?.length || choice.picked.includes(place));
     return {
       id: m.id, at: m.at, choice, steps: m.steps, error: m.error, state: picked ? m.state : sent ? "sending" : null,
@@ -29,11 +31,12 @@ export class Choices {
   }
 
   /** Whether one of a bot's messages still waits for an answer. */
-  any(list) { return list.some((m) => m.choice && waits(this.of(m))); }
+  any(list) { return list.some((m) => m.choice && !m.choice.asker && waits(this.of(m))); }
 
   /** Answers a question, or passes it over with nothing picked. */
   give(id, picked, cx) {
-    const { host } = this, bot = host.selected?.id;
+    // One that a bot asks while it works for this one is answered to that bot.
+    const { host } = this, bot = this.askers.get(id) ?? host.selected?.id;
     if (this.given.has(id) || !bot) return;
     this.given.set(id, picked);
     host.act(cx, `choice:${id}`, async () => {
@@ -72,9 +75,13 @@ export class Choices {
   card(t, one, most) {
     const { div, h_flex, v_flex } = this.ui, { host } = this, { choice, question } = one, { id, options, several, picked } = choice;
     const open = waits(one), marked = this.marked.get(id) ?? new Set(), note = (text) => div().px(8).text_size(12.5).line_height("18px").text_color(t.muted).child(text);
-    const frame = v_flex().id(`bots-choice-${id}`).w(most).px(6).pt(12).pb(8).rounded(20).bg(card(t)).border_1().border_color(edge(t))
+    let frame = v_flex().id(`bots-choice-${id}`).w(most).px(6).pt(12).pb(8).rounded(20).bg(card(t)).border_1().border_color(edge(t))
       // What is settled steps back behind the answer.
       .child(v_flex().px(8).pb(open ? 8 : 11).gap(7).when(!open, (el) => el.opacity(0.6)).children(host.body(t, one.id, question)));
+    const other = (id) => host.bots.find((bot) => bot.id === id)?.name ?? `@${id}`;
+    const whose = choice.asker ? `${choice.asker.name || other(choice.asker.id)} asks, at work on what this bot handed over. Your answer goes to it.`
+      : choice.shownIn?.startsWith("bot:") ? `Also in your chat with ${other(choice.shownIn.slice(4))}, where this work began.` : "";
+    if (whose) frame = frame.child(note(whose).pb(6));
     if (!open) return picked?.length ? frame.children(picked.map((place) => this.option(t, id, place, options[place] ?? { label: "" }, { on: true }))) : frame.child(note(picked ? "Skipped" : "Answered in your own words").pb(6));
     return frame
       .when(Boolean(choice.outside), (el) => el.child(note("Asked after a message from outside: look twice at what you agree to.").pb(6)))

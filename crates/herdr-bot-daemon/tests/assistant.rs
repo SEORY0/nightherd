@@ -238,9 +238,11 @@ fn bots_do_not_keep_each_other_busy_forever() {
         rig.turn("a", &a, "Hm");
     }
     assert_eq!(rig.asks("a", "b", "And?"), Err("refused".into()));
-    // Nor can it have another one do it, or a job. A plain dm still goes through.
+    // Nor can it have another one do it, or a job. Since Phase 23 a plain dm
+    // is one more in the row too, and so is a whole job handed over.
     assert_eq!(rig.ask("task.start", json!({"bot": "a", "text": "x"})), Err("refused".into()));
-    rig.ok("dm", json!({"from": "a", "to": "b", "text": "And?"}));
+    assert_eq!(rig.ask("dm", json!({"from": "a", "to": "b", "text": "And?"})), Err("refused".into()));
+    assert_eq!(rig.ask("dm", json!({"from": "a", "to": "b", "text": "And?", "hand_off": true})), Err("refused".into()));
     assert_eq!(rig.ask("dm", json!({"from": "a", "to": "a", "text": "And?", "ask": true})), Err("invalid".into()));
     // The person typed something in its terminal.
     rig.advance(1_000);
@@ -250,7 +252,7 @@ fn bots_do_not_keep_each_other_busy_forever() {
     }
     assert_eq!(rig.asks("a", "b", "And?"), Err("busy".into()));
     // Nobody typed them in yet.
-    assert_eq!(rig.queued("b").len(), 9);
+    assert_eq!(rig.queued("b").len(), 8);
 }
 
 #[test]

@@ -1266,6 +1266,14 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   does not report it. Both act for the bot that runs them; `--bot <id>` is for the person. The daemon knows a bot by
   its process, so what is the person's (settings, approvals, another bot's files, writing as the person) is refused
   to it and noted in the audit record (`nightherd-botd audit`).
+  Bots work together: `ask_bot` asks another bot a question whose answer comes back to the one that asked, and
+  `hand_off` (`nightherd-botd dm <from> <to> <text> --hand-off`) gives it a whole job. The other bot does that job
+  in its own chat, and the result shows in the conversation where the work began, under its name; stopping the bot
+  that handed it over stops the job too. What such a bot, or a subagent, asks the person (`ask_person`) shows in
+  the chat where the work began, and the answer goes to the one that asked; no bot answers for the person. In a
+  room, what a bot says last in its turn is posted there by itself (`skip_reply` when it has nothing to add), and
+  a bot that writes `@user` gets the person a notification and marks the message. Messages between bots, also
+  plain ones, end after a few passes without the person.
   Secrets (tokens, passwords) belong in the vault: `nightherd-botd vault set <name>` reads the value from standard
   input, `vault list` has the names and `vault delete <name>` removes one. No command prints a secret, and never
   put one on a command line or into a message: `send` and `room send` refuse a message that has one in it (code

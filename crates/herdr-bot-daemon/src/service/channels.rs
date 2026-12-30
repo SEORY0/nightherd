@@ -448,6 +448,7 @@ impl Service {
                     client_id: None,
                     trail: None,
                     origin: None,
+                    hand_off: false,
                 };
                 store.enqueue(new, now).map(drop).map_err(ServiceError::from)
             }

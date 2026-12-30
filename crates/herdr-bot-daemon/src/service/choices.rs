@@ -64,6 +64,9 @@ impl Service {
             }
             return self.job_asks(&task, asked, id);
         }
+        // While it works for another bot, the person sees the question where
+        // that work began, too. It stays this bot's own, and so does the answer.
+        let relay = self.works_for(&bot);
         let mut store = self.store();
         registry::load(&self.home, &bot)?;
         // Asked once more, it is not one more.
@@ -75,11 +78,28 @@ impl Service {
         }
         let (mut choices, mut new) = (Vec::new(), false);
         for (n, (question, choice)) in asked.into_iter().enumerate() {
-            let (id, recorded) = store.ask(&bot, id(n), &question, choice, self.now())?;
+            let (id, recorded) = match &relay {
+                Some(conv) => store.ask_relayed(&bot, conv, id(n), &question, choice, self.now())?,
+                None => store.ask(&bot, id(n), &question, choice, self.now())?,
+            };
             new |= recorded;
             choices.push(id);
         }
-        Ok(json!({ "bot": bot, "choices": choices, "duplicate": !new }))
+        let shown: Vec<Message> = match &relay {
+            Some(_) => store.open(&bot).filter(|m| choices.contains(&m.message_id)).cloned().collect(),
+            None => Vec::new(),
+        };
+        drop(store);
+        for asked in &shown {
+            if let Some(conv) = &asked.relayed_to {
+                self.relay_shown(&bot, conv, asked);
+            }
+        }
+        let mut answer = json!({ "bot": bot, "choices": choices, "duplicate": !new });
+        if let Some(conv) = relay {
+            answer["shown_in"] = json!(conv);
+        }
+        Ok(answer)
     }
 
     /// Those that wait for the person, the oldest first.
@@ -96,6 +116,10 @@ impl Service {
                 "outside": asked.trail.is_some_and(|trail| trail.outside), "at": asked.created_at,
             });
             // Asked by a subagent of that bot, which gets the answer.
+            // Asked while it works for another bot: where the person sees it too.
+            if let Some(conv) = &asked.relayed_to {
+                open["relayed_to"] = json!(conv);
+            }
             if let Some(task) = &asked.task {
                 open["task"] = json!(task);
                 if let Some(job) = store.tasks.find(task) {
@@ -156,6 +180,8 @@ impl Service {
                 return Ok(json!({ "message": answer, "duplicate": false, "task": task }));
             }
         }
+        // Where the work began, its card says so at once.
+        self.relayed_tend();
         Ok(json!({ "message": message, "duplicate": false }))
     }
 
@@ -190,7 +216,10 @@ impl Service {
         let mut notices = Vec::new();
         for asked in store.open_untold() {
             let Ok(bot) = registry::load(&self.home, &asked.from) else { continue };
-            let notice = json!({ "kind": "asks", "bot": bot.id, "name": bot.name, "text": plain(&asked.text), "choice": asked.message_id });
+            let mut notice = json!({ "kind": "asks", "bot": bot.id, "name": bot.name, "text": plain(&asked.text), "choice": asked.message_id });
+            if let Some(conv) = &asked.relayed_to {
+                notice["shown_in"] = json!(conv);
+            }
             notices.push((format!("{CHOICE}{}", asked.message_id), notice));
         }
         notices

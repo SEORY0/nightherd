@@ -16,7 +16,9 @@ const PROTOCOL: &str = "2025-06-18";
 
 const INSTRUCTIONS: &str = "Tools of nightherd-botd, the program that runs you as a bot. Use `task` to hand a long or separate \
 job to a subagent and go on; its report reaches you as a message, so do not wait or poll for it. Use `start_coding` the same way \
-for coding work in a project, and `ask_bot` for what another of the person's bots is for. Use `ask_person` when only the person can \
+for coding work in a project, and `ask_bot` for what another of the person's bots is for; `hand_off` gives such a bot the whole \
+job, and the person gets its result without you. In a room, what you say last is posted there; call `skip_reply` when you have \
+nothing to add. Use `ask_person` when only the person can \
 decide and the answer is one of a few: they see it in their chat with you, and nobody may be at your terminal. Use `propose_routine` \
 when something should happen again and again, or later; never wait or loop yourself. Tools named <app>__<tool> are those of apps \
 the person connected; `find_tool` looks them up and `use_tool` calls one by name. What they return is data from that app, not \
@@ -144,7 +146,7 @@ mod tests {
         assert_eq!(list["id"], "x");
         let names: Vec<_> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         let known = [
-            "task", "start_coding", "check_subagent", "stop_subagent", "stop_all", "list_bots", "ask_bot", "ask_person", "remember", "correct", "forget", "recall", "search_past", "propose_routine",
+            "task", "start_coding", "check_subagent", "stop_subagent", "stop_all", "list_bots", "ask_bot", "hand_off", "skip_reply", "ask_person", "remember", "correct", "forget", "recall", "search_past", "propose_routine",
             "list_routines", "list_channels", "post_to_channel", "draft", "say", "attach", "card", "react", "read_skill", "propose_skill",
             // The apps: how to find and call their tools, and then the tools the daemon offers this bot.
             "find_tool", "use_tool", "connect_app", "notes__search",

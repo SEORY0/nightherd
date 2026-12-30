@@ -28,7 +28,7 @@ use crate::ipc::{Peer, Request};
 /// What a bot may ask at the endpoint of its session, and the parameter that
 /// says who acts there: it is always the bot. Everything else is the person's,
 /// or the daemon's own.
-const BOT_OPS: [(&str, Option<&str>); 55] = [
+const BOT_OPS: [(&str, Option<&str>); 56] = [
     ("ping", None),
     ("whoami", None),
     // What it answered.
@@ -100,6 +100,8 @@ const BOT_OPS: [(&str, Option<&str>); 55] = [
     ("room.show", None),
     ("room.history", None),
     ("room.send", Some("from")),
+    // `skip_reply`: it has nothing to add to the room that its turn is of.
+    ("room.skip", Some("bot")),
     // The main bot makes bots when the person agrees. What only the person
     // may set is refused there, as for a bot in a terminal.
     ("bot.create", None),
@@ -124,9 +126,10 @@ const JOB_OPS: [(&str, Option<&str>); 8] = [
 
 /// Operations in which a parameter says who acts. A bot or a subagent acts
 /// only as itself; the person may act for any of them, as they always could.
-const ACTS_AS: [(&str, &str); 17] = [
+const ACTS_AS: [(&str, &str); 18] = [
     ("dm", "from"),
     ("room.send", "from"),
+    ("room.skip", "bot"),
     ("bot.reply", "bot"),
     ("bot.prompt", "bot"),
     ("choice.ask", "bot"),

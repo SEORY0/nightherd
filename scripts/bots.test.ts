@@ -3461,6 +3461,35 @@ test("a timeline follows messages that change: edits, deletions, reactions and c
   expect(inRoom(messages, null)).toBe(messages);
 });
 
+test("bots that work together show it: a job handed over, a question asked for another bot, and the person addressed", () => {
+  const entry = (id: string, kind: string, author: string, body: object) => ({ id, kind, author, at: WHEN, body });
+  const line = opened(leaf([
+    // The bot hands a job to bob, and bob's result comes back to this chat.
+    entry("m-j1", "text", "bot:ada", { text: "Book the trip", source: "question", to: "bob", hand_off: true }),
+    entry("m-a1", "text", "bot:bob", { text: "Booked.", source: "answer", from: "bob", hand_off: true, delivery: "cancelled", error: "shown to the person here; ada is not given it" }),
+    // What cy made of a job that bob handed on shows here, where the work began.
+    entry("h-j2", "text", "bot:cy", { text: "Part done.", source: "handoff", from: "cy", by: "bob", hand_off: true, job: "Do my part" }),
+    // Bob asks the person while it works for this bot.
+    entry("m-q1", "choice", "bot:bob", { question: "Train or plane?", options: [{ label: "Train" }, { label: "Plane" }], state: "open", asker: { id: "bob", name: "Bob" } }),
+    // What the bot said last in a room's turn is in the room, not here.
+    entry("e-9", "text", "bot:ada", { text: "Ship it.", reply: "m9", in_room: "design" }),
+  ], { cursor: "r-0" }));
+  const all = shown(line, "ada");
+  expect(all.map((one: any) => one.id)).toEqual(["m-j1", "m-a1", "h-j2", "m-q1"]);
+  expect(all[0]).toMatchObject({ kind: "question", to: "bob", outgoing: true, handOff: true });
+  expect(all[1]).toMatchObject({ kind: "answer", from: "bob", handOff: true, state: null, error: null, text: "Booked." });
+  expect(all[2]).toMatchObject({ kind: "handoff", from: "cy", to: "user", text: "Part done.", handed: { by: "bob", job: "Do my part", failed: false } });
+  expect(all[3]).toMatchObject({ kind: "choice", from: "bob", choice: { id: "q1", asker: { id: "bob", name: "Bob" }, picked: null, over: false } });
+  // In bob's own chat the card says where else it shows.
+  const own = shown(opened(leaf([entry("m-q1", "choice", "bot:bob", { question: "Train or plane?", options: [], state: "open", relayed_to: "bot:ada" })], { cursor: "r-0" })), "bob");
+  expect(own[0].choice).toMatchObject({ asker: null, shownIn: "bot:ada" });
+
+  // A room's message in which a bot addresses the person is marked.
+  const messages = [{ message_id: "r1", from: "ada", text: "@user which one?", created_at: WHEN }];
+  expect(inRoom(messages, [entry("m-r1", "text", "bot:ada", { text: "@user which one?", mentions_user: true })])[0].mentions_user).toBe(true);
+  expect(inRoom(messages, [entry("m-r1", "text", "bot:ada", { text: "@user which one?" })])[0].mentions_user).toBe(false);
+});
+
 test("files are picked or dropped on the chat, show before they are sent, and can go without a word", async () => {
   const files = { "/home/me/chart.png": png(), "/home/me/notes.txt": doc() };
   const d = timelines([]);

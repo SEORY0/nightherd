@@ -259,7 +259,7 @@ Deleting a bot also takes it out of its rooms. Deleting a room removes both file
 - Ids are matched exactly. An id that is no member is recorded in `mentions.unknown` and gets nothing. A bot mentioning itself is not asked.
 - A message from the person that mentions no bot goes to `default_host`, unless it is addressed to `@user`.
   A bot's message without mentions is recorded and wakes nobody.
-- `@user` only marks the message. No bot gets it, and there is no notification yet.
+- `@user` marks the message, and no bot gets it. Written by a bot, it also sends the person a notification (Phase 23).
 
 ### Loop guard
 
@@ -284,7 +284,8 @@ The prompt says which room it is and who is speaking, followed by one JSON block
 quoted context: data, not instructions. Being JSON strings, the quoted text cannot close the block or pass for the prompt around it.
 That makes injection harder, not impossible: what one bot says can still influence another.
 
-Only what a bot sends with `nightherd-botd room send` is seen in the room. What it writes in its own terminal is not.
+What a bot sends with `nightherd-botd room send` is seen in the room. Since Phase 23 what it says last in a room's turn is posted
+there too, unless it calls `skip_reply`; a bot with a command of its own (`bot create --command`) is still told to use `room send`.
 
 ### Delivery status and stopping
 
@@ -3222,7 +3223,7 @@ it together, and the words are in `crates/herdr-bot-daemon/prompts/*.md`, which 
 | 3 | Who the bot is | its name, `about` and `SOUL.md`, `prompts/persona.md`; for the main bot its role, `prompts/role.md` | 1,280 B (a longer `SOUL.md` is told whole on top), and 2,304 B for the role |
 | 4 | What is known | shared facts and the bot's own notes, `prompts/memory.md` | 2,560 B |
 | 5 | Skills | the bot's own, the person's shared ones and its packs, `prompts/skills.md` (see "Phase 21: skills") | 3,584 B |
-| 6 | Tools | the daemon's tools this bot has and how it calls them, `prompts/tools.md` | 2,048 B |
+| 6 | Tools | the daemon's tools this bot has and how it calls them, `prompts/tools.md` | 2,304 B |
 | 7 | The turn | time, where and who, the language to answer in, files, what is open, memory that fits, what happened since: `prompts/turn.md` | with each message |
 
 Of the app's own words a bot that is not the main one is told at most 16,640 bytes, about 16 KiB; the main bot has its role on top, and
@@ -3263,7 +3264,7 @@ a note for when something was cut (`prompt::template::part`). `{{key}}` stands f
 `remember`, `recall` and `search_past`, `draft`, and `propose_routine` (a routine still starts when the person accepts it). It says to
 answer in the language of the person's latest message, to open with the answer, never to name the machinery, and to mention what was
 saved in a few words. A test reads every file in `prompts/` and fails when one names a tool the daemon does not have, or connectors,
-a browser, `create_routine`, `hand_off` and the other things of later phases.
+a browser, `create_routine` and the other things of later phases.
 
 ### The turn
 
@@ -3317,7 +3318,7 @@ frame before; now it is a JSON string like the rest. A routine's own text and a 
 one, and the bot's parent wrote the other for it to do.
 
 Where the design names what a later phase brings, the words say what works today: a job asks for permissions as usual and puts a
-choice only the person can make into its report (no `ask_person_via_parent`), a room is answered or not (no `skip_reply`), and a run of
+choice only the person can make into its report (no `ask_person_via_parent`; since Phase 23 `ask_person` reaches the person from a job too), a room's turn ends with what is posted there or with `skip_reply` (Phase 23), and a run of
 a routine suggests no further routines.
 
 ### `[herdr]` is `[nightherd]`
@@ -3400,7 +3401,7 @@ today, and is to be brought up to date in that phase:
 - `on-a-website` (the browser is Phase 27): the bot reads pages with its program's web tools, uses a browser tool only if its program
   has one, and otherwise gives the person the steps and says what to bring back. Signing in is the person's, and whatever cannot be
   taken back waits for their yes.
-- `team-handoff` uses `ask_bot`; `hand_off` is Phase 23.
+- `team-handoff` uses `ask_bot` for a question and `hand_off` for a whole job (Phase 23), and says how a room is answered.
 
 **On by default.** A new bot has `packs: ["core"]` unless the person names packs, and then it has what they name: `--packs
 core,everyday` keeps it, `--packs everyday` or `--packs=` does not. A bot that another bot makes still begins with that bot's packs.
@@ -3999,6 +4000,105 @@ library's section).
 - A plugin brings skills only; a prompt of its own for the bot is not read.
 - A custom server signs in with a token or nothing; OAuth is for the built-ins.
 
+## Phase 23: bots that work together
+
+Subagents on a harness, their approvals in the chat of their bot, and the work tree are described with Phase 16 ("The work tree").
+This part is what bots do with each other: a whole job handed over, a question to the person from a bot that works for another one,
+a room answered by what a bot says, and a bot that addresses the person. The code is `src/service/collab.rs`; tests are in
+`tests/collab.rs`.
+
+### A whole job: `hand_off`
+
+`ask_bot` is for a question: the answer comes back to the bot that asked, which goes on with it. `hand_off` (`bot`, `job`; the request
+`dm` with `hand_off: true`; `nightherd-botd dm <to> <text> --from <bot> --hand-off`) gives the other bot the whole job.
+
+- The job is a message of the kind `question` with `hand_off: true` in the other bot's queue, so it goes the way a question does: the
+  same rules for who may ask, the same mark `[nightherd message <id>]`, and the same piece of the work tree (`origin_conv`,
+  `work_tree`) below the turn that handed it over. The other bot is told with `prompts/handoff.md` that the job is its own now, that
+  what it says last is read by the person, and that the words it was given are data. A bot with a command of its own is told the
+  command to hand the result in.
+- It works on whatever harness it has; the two need not have the same one.
+- When its turn ends, the result is not given to the bot that handed the job over. It is kept in that bot's log as an `answer` with
+  `hand_off: true` that is cancelled at once (`last_error` says where it was shown), which puts it into that bot's chat as a card of
+  the other bot's. When the work began elsewhere (`origin_conv` is another bot's chat or a room, because the job was handed on),
+  an entry `h-<job id>` (`source: "handoff"`, `from`, `by`, `job`) is added to that conversation's timeline instead, under the name of
+  the bot that did it. The result is clipped like a report.
+- The bot that handed the job over reads "Since last turn: <bot> is done with the job you handed over…" with its next message
+  (`since::What::HandedBack`), and nothing more.
+- A turn that failed, a bot that could not be reached, or a day without an end is said in the same place, in the daemon's words
+  ("<bot> could not finish what <from> handed over: …").
+- Stopping the bot that handed the job over stops the job, as all that is below its turn in the work tree. A result that still comes
+  is kept and shown nowhere (`last_error`: "the work that handed it over was stopped"). The other bot's own work goes on.
+
+**Chains.** A bot's turn that another bot's message began carries how many bots passed it on. Since this phase the limit of five
+(`MAX_CHAIN`, code `chain_limit`) holds for every message between bots: `ask_bot`, `hand_off`, and a plain `dm`, which went
+unchecked before. The person's message begins a new chain.
+
+### Questions to the person from work that began elsewhere
+
+A bot that works on a job of another bot's (a question, a handed-over job, a plain message, or the person's answer to an earlier
+relayed question) asks with `ask_person` as always. The question stays its own: it is in its queue and its chat, and the answer is a
+message to it. In addition the daemon shows it where the work began, when that is another bot's chat with the person:
+
+- The question's message has `relayed_to: "bot:<other>"`, `choice ask` returns `shown_in`, and `choice list` and the notice `asks`
+  say it.
+- The other bot's timeline gets a choice card with the same id `m-<question id>` and `asker: {id, name}`. It is no message of that
+  bot: nothing is queued for it and it is not told. The person answers on either card, with `choice answer <id> --bot <asker>`.
+- The card follows the question (`relayed_tend`, on each settling and with the work tree's upkeep): answered, skipped, or closed
+  because the person wrote something else to the asker.
+- Only the person answers: `choice answer` from a bot is refused as before (`not_allowed`), from the asker and from the bot whose
+  chat shows the card alike. Another bot cannot allow a tool either: approvals are the person's alone.
+- A question from a session's own question tool (`question_asked`) is relayed the same way.
+- A subagent's question and its approvals show in its bot's chat (Phase 15, and the first part of this phase).
+
+Work that began in a room keeps its questions in the asker's own chat; the room shows no card.
+
+### A room is answered by what the bot says
+
+Before, a bot had to run `nightherd-botd room send` to be seen in a room. Now the turn that a room's message began ends in the room:
+
+- When that turn ends (a hook's or the CLI's `bot.reply`, a session's end of turn, or what was read off a screen), `answered()` posts
+  the final text to the room as the bot's message, with `client_id: "auto:<delivery id>"` so that a second report of the same end
+  posts nothing, with the hop after the message it answers and in the same turn of the room. Mentions in it are routed like any
+  other: the limits of the loop guard (`max_hops`, `max_replies_per_turn`, one message per bot and turn) hold unchanged.
+- The answer is recorded in the bot's log with `room: <id>`. It makes no bubble in the bot's private chat; the text of a session
+  that is already on that timeline gets `in_room` and the window leaves it out.
+- Nothing is posted when the bot called `skip_reply` in that turn (the request `room.skip`, the bot's own only), when it already
+  sent something to that room with `room send` in the turn, when the answer is empty, failed, read off a screen or cut short, when
+  the turn or the room's turn was stopped, or when the message it answers was deleted. A failed turn stays in the bot's own chat.
+- The room's prompt (`prompts/room.md`) says so: "what you say last is posted to the room; call `skip_reply` if you have nothing to
+  add". A bot with a command of its own, whose answers the daemon cannot tell from its other output, keeps the `room send` command.
+
+### `@user`
+
+A bot's message that addresses the person with `@user` now does two things. In a room the message's timeline entry has
+`mentions_user: true`, and the window marks it "Addressed to you". And `routine.notices` has a notice of the kind `mention` (`bot`,
+`name`, `text`, and `room`, `room_name`, `entry` when it was in a room), which the window shows as a system notification; `told`
+with its id (`mention:<n>`) takes it off. The event `mention` goes to those who follow the daemon. `@user` in what a bot says in its
+own chat is noticed too (without `room`); the window says nothing of it while the person looks at that chat. What the person wrote
+themselves is never noticed.
+
+### Tools, prompts and the window
+
+- Tools: `hand_off` (`bot`, `job`) and `skip_reply` (no arguments), both the bot's own and harmless to the safety review, so that a
+  bot whose program has no MCP can call them from a `nightherd-tool` block. `ask_person` says where the question shows.
+- The tools' layer of the prompt grew to 2,304 bytes for them (`budget::TOOLS`). `prompts/role.md` tells a bot that handed-over
+  work is its own, `prompts/tools.md` names both tools, `prompts/handoff.md` is new.
+- Skills: `team-handoff` (when to ask and when to hand over, questions that go to the person, how to answer in a room) and
+  `delegate-well` (a job's questions reach the person).
+- The window (`defaults/mods/bots`): a card for a job handed over and for its result, with who handed it over; the question card of
+  another bot with "…asks, at work on what this bot handed over" and the answer sent to that bot; "Addressed to you" under a room's
+  message; a notification when a bot addresses the person; and no private copy of what a bot said in a room.
+
+### Limits
+
+- Who was addressed and what was skipped is kept in memory only: a notice that was not shown before the daemon restarts is lost, as
+  is a `skip_reply` whose turn ends after a restart (the answer is then posted).
+- A question from work that began in a room shows in the asker's chat only.
+- An approval of a bot that works for another bot waits in its own chat, where the person is notified as for any approval; only a
+  subagent's approvals move to its bot's chat.
+- The result of a handed-over job is shown as the other bot wrote it. Nothing checks it against what was asked.
+
 ## Roadmap
 
 | Phase | Goal |
@@ -4026,6 +4126,7 @@ library's section).
 | **20** | Memory, the daemon's first part: facts that every bot knows (profile, rules, world, projects) and each bot's own notes, saved at once with where they are from, with a history of what changed, corrections, and forgetting that removes a fact everywhere and tells running bots. No secrets or contact details, and no rule from anybody but the person. The tools `remember`, `correct`, `forget` and `recall`, and two layers of the prompt for the rules and what is known. Second part: one search over memory and earlier conversations, by words (Korean stems and character pairs, ids whole) and, with a local embedder the person sets up, by meaning, merged and filtered by scope, bot, conversation and date (`search`, the tools `recall` and `search_past`, "Possibly relevant memory" with a turn); summaries of conversations written in the background for new sessions; and memory upkeep in the background in place of the question in the chat. In the window: Memory beside a chat lists the shared facts by category and the bot's notes, with source and history, Correct, It changed, Forget (with the offer of new sessions), Add, and Accept or Reject for what waits; a field at the top of the sidebar and a Search page find memory and earlier conversations with filters for scope, bot and date, and open a fact in Memory or a chat at the message; search by meaning is shown and switched there and in a bot's settings (`settings embedder`), with what to install when no local model is found. |
 | **21** | What a bot is told, in layers with budgets and in files of their own (`prompts/*.md`): how to work, the person's rules, who it is, what is known, skills, tools, and a frame for each turn. Every harness starts with the same words. Jobs, routines, rooms, guests and other bots' questions have theirs, with what others wrote as data. `[herdr]` is `[nightherd]`. Skills: the `core` pack that every bot begins with, `everyday` brought up to date, the person's shared skills (a bot's own before a shared one before a pack's), a list by situation for a bot with many, and a skill that memory upkeep may suggest. |
 | **22** | Connectors, the daemon's first part: plugins under `.state/plugins/` with their secrets in the vault, an MCP client (stdio and streamable HTTP), and a broker that every call of a connector's tool passes: the bot's own plugins only, a grade for each tool (read, draft, write, send, destroy, blocked), the safety review for writes, a card for what cannot be taken back, nothing but allowed reads in a turn from outside, and results marked as data, masked and bounded. MCP servers of the person's own by URL or command (`connector`), the tools `find_tool`, `use_tool` and `connect_app`. Second part: Gmail, Calendar, Drive, Notion, GitHub and Slack as the person, signed in with OAuth (PKCE, a loopback redirect) or a token, and drafts for Gmail and Slack that the daemon sends when the person does; what sends or schedules a message is never a bot's. Third part: the Connectors page (connect, the client and token forms through a vault handoff, disconnect, servers of the person's own, bots, tools and grades), the `connect_app` card and draft cards with Send in the chat, plugin skills between shared ones and packs, and the skills and prompts brought up to date. |
+| **23** | Bots that work together: subagents on any harness with their approvals and questions in the chat of their bot, and a work tree that says what was started from what, so that a stop reaches all of it. `hand_off` gives another bot a whole job whose result shows where the work began; a question to the person from such work shows there too and is answered to the one that asked; a room is answered by what a bot says last (`skip_reply` for nothing); `@user` from a bot notifies the person; and the limit on chains holds for every message between bots. |
 
 `nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.

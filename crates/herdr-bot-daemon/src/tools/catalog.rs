@@ -171,6 +171,21 @@ pub fn all() -> Vec<Tool> {
             &["bot", "question"],
         ),
         tool(
+            "hand_off",
+            "Hand a whole job over to another of the person's bots, when it is that bot's to do and you need not see the result yourself. \
+             It does the job in its own chat with the person, and what comes of it is shown to the person in this conversation by \
+             itself. It knows nothing of this conversation, so say all it needs. Returns at once; you get no answer, so tell the \
+             person who has it. To get an answer back for your own work, use ask_bot.",
+            json!({ "bot": text("Its id, as list_bots has it"), "job": text("The whole job: what should be there in the end, and how to tell") }),
+            &["bot", "job"],
+        ),
+        tool(
+            "skip_reply",
+            "In a room, when you have nothing to add: say so with this, and end your turn. Nothing of yours is posted to the room then.",
+            json!({}),
+            &[],
+        ),
+        tool(
             "ask_person",
             "Ask the person to pick one of a few answers, when you cannot go on well without their decision. They see the question in their \
              chat with you, with a button for each answer, and may write something else instead. Returns at once; the answer comes as a \
@@ -511,6 +526,14 @@ pub fn request(tool: &str, given: &Value, bot: &str) -> Option<Request> {
                 .with("message_id", new_message_id(time::now_ms()));
             pass(asked, &[("bot", "to"), ("question", "text")])
         }
+        "hand_off" => {
+            let handed = Request::new("dm")
+                .with("from", bot)
+                .with("hand_off", true)
+                .with("message_id", new_message_id(time::now_ms()));
+            pass(handed, &[("bot", "to"), ("job", "text")])
+        }
+        "skip_reply" => Request::new("room.skip").with("bot", bot),
         "ask_person" => {
             let asked = ["question", "options", "several"].into_iter();
             let asked = asked.filter(|key| !given[*key].is_null());
@@ -720,6 +743,16 @@ pub fn said(tool: &str, body: &Value, bot: &str) -> String {
                 _ => format!("Your work is stopped, except {left} that could not be confirmed; the person is told which. Do nothing more, and end your turn."),
             }
         }
+        "hand_off" => format!(
+            "Handed to {}. It does the job in its own chat, and the person is shown the result in this conversation. Tell the person \
+             who has it, and end your turn; do not wait for it.",
+            word(&body["message"]["bot"])
+        ),
+        "skip_reply" => "Nothing of yours is posted to the room for this turn. End your turn now, without more words.".into(),
+        "ask_person" if body["shown_in"].is_string() => format!(
+            "{SHOWN} They also see it where this work began ({}); only they can answer it.",
+            word(&body["shown_in"])
+        ),
         "ask_person" => SHOWN.into(),
         "list_bots" => {
             let others = items(&body["bots"])

@@ -30,6 +30,10 @@ pub enum What {
     Deleted,
     /// The person reacted 👎 to something the bot said or showed.
     Disliked,
+    /// Another bot is done with a job that this one handed over (see
+    /// `service::collab`). `entry` is the result in this bot's own log, which
+    /// the person was shown and the bot was not given.
+    HandedBack,
     /// A fact was forgotten. `conv` is [`MEMORY`] and `entry` the fact's id:
     /// what it said is gone, and is not kept here either.
     Forgotten,

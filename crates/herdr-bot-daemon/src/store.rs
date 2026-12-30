@@ -199,6 +199,22 @@ pub struct Message {
     /// its bot's chat. The answer goes to it, not to the bot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
+    /// A question that hands the whole job over (`hand_off`): what comes of
+    /// it is told in the conversation the work began in, not to the bot
+    /// that handed it over. On an answer: it is such a result, on record in
+    /// the log of the bot that handed the job over and never given to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hand_off: bool,
+    /// For a question to the person that a bot asks while it works for
+    /// another one: the conversation the work began in, where the person
+    /// sees it too. The answer goes to the bot that asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relayed_to: Option<String>,
+    /// For an answer: the room whose message began the turn. What was said
+    /// is in the room, or the bot had nothing to add there, so the bot's own
+    /// chat does not show it once more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<String>,
     /// The terminal of the last attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<String>,
@@ -244,6 +260,9 @@ impl Message {
             origin_conv: None,
             work_tree: None,
             task: None,
+            hand_off: false,
+            relayed_to: None,
+            room: None,
             terminal: None,
             session: false,
             revoked: None,
@@ -289,6 +308,8 @@ pub struct NewMessage {
     pub trail: Option<Trail>,
     /// Where the work it belongs to began, for a request between bots and a result.
     pub origin: Option<crate::work::Origin>,
+    /// See [`Message::hand_off`].
+    pub hand_off: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -377,6 +398,8 @@ pub struct NewReply {
     pub shows: Shows,
     /// How it got here, for the timeline: `hook`, `reply` or `session`.
     pub via: Option<&'static str>,
+    /// The room whose message began its turn (see [`Message::room`]).
+    pub room: Option<String>,
 }
 
 /// How the turn that a message started ended.
@@ -749,6 +772,7 @@ impl Store {
                     trail: new.trail,
                     origin_conv,
                     work_tree,
+                    hand_off: new.hand_off,
                     attachments,
                     ..Message::new(id, new.kind, new.from, new.bot.clone(), new.text, now)
                 };
@@ -772,7 +796,7 @@ impl Store {
     /// Records what `bot` answered, or the error its turn ended in. It is for
     /// reading only and never queued. `false` if that id is recorded already.
     pub fn reply(&mut self, bot: &str, new: NewReply, now: u64) -> io::Result<(String, bool)> {
-        let NewReply { id, text, failed, turn, by_routine, screen, shows, via } = new;
+        let NewReply { id, text, failed, turn, by_routine, screen, shows, via, room } = new;
         validate_bot_id(bot)?;
         validate_length(&text, MAX_REPLY_BYTES)?;
         let id = id.unwrap_or_else(|| new_message_id(now));
@@ -786,6 +810,7 @@ impl Store {
             client_id: turn.or(told).map(|turn| turn.key()),
             state: if failed { State::Failed } else { State::Delivered },
             screen,
+            room,
             ..Message::new(id.clone(), kind, bot.to_owned(), USER.into(), text, now)
         };
         self.append_shown(bot, Event::Replied, message, now, &shows, via)?;
@@ -889,6 +914,18 @@ impl Store {
     /// The same for a question that `task`, a subagent of `bot`, asks: it
     /// shows in the bot's chat, and its answer is the subagent's.
     pub fn ask_for(&mut self, bot: &str, task: Option<&str>, id: Option<String>, question: &str, choice: Choice, now: u64) -> io::Result<(String, bool)> {
+        self.ask_as(bot, task, None, id, question, choice, now)
+    }
+
+    /// The same for a question that `bot` asks while it works for another
+    /// bot: it is the bot's own, and says in which conversation the person
+    /// sees it too (see [`Message::relayed_to`]).
+    pub fn ask_relayed(&mut self, bot: &str, conv: &str, id: Option<String>, question: &str, choice: Choice, now: u64) -> io::Result<(String, bool)> {
+        self.ask_as(bot, None, Some(conv), id, question, choice, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ask_as(&mut self, bot: &str, task: Option<&str>, relayed_to: Option<&str>, id: Option<String>, question: &str, choice: Choice, now: u64) -> io::Result<(String, bool)> {
         validate_bot_id(bot)?;
         validate_text(question)?;
         id.as_deref().map_or(Ok(()), validate_message_id)?;
@@ -906,6 +943,7 @@ impl Store {
             }
             .then_some(Trail { chain: 0, outside: true }),
             task: task.map(str::to_owned),
+            relayed_to: relayed_to.map(str::to_owned),
             ..Message::new(id.clone(), Kind::Choice, bot.to_owned(), USER.into(), question.to_owned(), now)
         };
         self.append(bot, Event::Replied, message, now)?;
@@ -924,6 +962,12 @@ impl Store {
     /// Questions of `bot` to the person that are open, oldest first.
     pub fn open(&self, bot: &str) -> impl Iterator<Item = &Message> {
         self.logs.get(bot).into_iter().flat_map(|log| log.open.iter().map(|(m, _)| m))
+    }
+
+    /// Those of all bots that also show where the work began (see [`Message::relayed_to`]).
+    pub fn relayed_open(&self) -> impl Iterator<Item = &Message> {
+        let open = self.logs.values().flat_map(|log| log.open.iter().map(|(m, _)| m));
+        open.filter(|m| m.relayed_to.is_some())
     }
 
     /// Those of all bots that the person was not told of yet.
@@ -948,6 +992,7 @@ impl Store {
             choice: Some(Choice { question: asked.text, picked, ..offered }),
             trail: asked.trail,
             task: asked.task,
+            relayed_to: asked.relayed_to,
             ..Message::new(new_message_id(now), Kind::Choice, USER.into(), bot.to_owned(), text, now)
         };
         self.append(bot, Event::Queued, message.clone(), now)?;
@@ -1045,7 +1090,8 @@ impl Store {
         Trail { chain, outside: self.is_from_outside(began) }
     }
 
-    /// Questions between bots that the asking one was told nothing of yet.
+    /// Questions between bots that the asking one was told nothing of yet,
+    /// and jobs handed over whose result was not told where the work began.
     pub fn questions(&self) -> impl Iterator<Item = &Message> {
         let asked = self.logs.values().flat_map(|log| log.messages.iter().filter(|m| m.kind == Kind::Question));
         asked.filter(|m| !self.logs.get(&m.from).is_some_and(|log| log.told.contains(&m.message_id)))
@@ -1340,7 +1386,9 @@ impl Log {
                 Kind::Message | Kind::Dm | Kind::Question | Kind::Choice
             ),
             Event::Replied => {
+                // What a bot said in a room is said there, not in its own chat.
                 !(reflecting && message.kind == Kind::Reply
+                    || message.room.is_some()
                     || message.kind == Kind::Notice
                     || says_nothing(&message.text))
             }
@@ -1593,6 +1641,7 @@ mod tests {
             client_id: client_id.map(Into::into),
             trail: None,
             origin: None,
+            hand_off: false,
         }
     }
 

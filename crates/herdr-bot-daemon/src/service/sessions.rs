@@ -506,6 +506,7 @@ impl Service {
                 // The end of the turn says it.
                 shows: Shows::Nothing,
                 via: Some("session"),
+                room: None,
             };
             let mut store = self.store();
             match store.reply(&bot, new, self.now()) {
@@ -1630,6 +1631,7 @@ impl Service {
             harness::Outcome::Failed(why) => Some(why.clone()),
             _ => None,
         };
+        let whole = matches!(outcome, harness::Outcome::Completed);
         let (text, failed) = match outcome {
             harness::Outcome::Completed if said.is_empty() => {
                 self.turn_over(bot, &ran.id, ending, None);
@@ -1654,12 +1656,10 @@ impl Service {
                 screen: false,
                 shows,
                 via: Some(if given.is_some() { "reply" } else { "session" }),
+                room: None,
             };
-            let recorded = store.reply(bot, new, self.now());
-            if recorded.is_ok() {
-                self.bring_answers(&mut store);
-            }
-            recorded.map(drop)
+            // What it said last in a room's turn is the room's (see `collab`).
+            self.answered(&mut store, bot, new, whole).map(drop)
         };
         // Also when the answer could not be recorded: the turn is over.
         self.turn_over(bot, &ran.id, ending, error.as_deref());
@@ -1995,17 +1995,26 @@ impl Service {
             .iter()
             .filter_map(|asked| asked["question"].as_str().map(str::to_owned))
             .collect();
+        // While it works for another bot, the person sees it where that work began, too.
+        let relay = self.works_for(bot);
         let asked = checked_questions(questions).and_then(|asked| {
             let mut store = self.store();
+            let mut ids = Vec::new();
             // All of them or none.
             for (n, (question, choice)) in asked.into_iter().enumerate() {
-                store.ask(
-                    bot,
-                    Some(format!("asked-{}-{n}", hash(&format!("{}{req}", live.key)))),
-                    &question,
-                    choice,
-                    self.now(),
-                )?;
+                let id = Some(format!("asked-{}-{n}", hash(&format!("{}{req}", live.key))));
+                let (id, _) = match &relay {
+                    Some(conv) => store.ask_relayed(bot, conv, id, &question, choice, self.now())?,
+                    None => store.ask(bot, id, &question, choice, self.now())?,
+                };
+                ids.push(id);
+            }
+            let shown: Vec<Message> = store.open(bot).filter(|m| ids.contains(&m.message_id)).cloned().collect();
+            drop(store);
+            for asked in &shown {
+                if let Some(conv) = &asked.relayed_to {
+                    self.relay_shown(bot, conv, asked);
+                }
             }
             Ok(())
         });

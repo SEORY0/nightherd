@@ -1759,6 +1759,7 @@ impl Service {
                 client_id: None,
                 trail: Some(trail),
                 origin: None,
+                hand_off: false,
             };
             store.enqueue(new, self.now())
         };

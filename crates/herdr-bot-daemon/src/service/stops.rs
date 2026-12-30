@@ -463,6 +463,7 @@ impl Service {
             client_id: params.optional("client_id")?,
             trail: None,
             origin: None,
+            hand_off: false,
         };
         let now = self.now();
         let (message, duplicate) = {
@@ -598,6 +599,9 @@ impl Service {
         if let Err(e) = store.work.prune(now) {
             eprintln!("nightherd-botd: cannot tidy the record of work: {e}");
         }
+        drop(store);
+        // Questions that also show where the work began say there how they ended.
+        self.relayed_tend();
     }
 }
 

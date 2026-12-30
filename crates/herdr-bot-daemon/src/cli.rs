@@ -132,6 +132,9 @@ Messages
   dm <to> <text> --from <bot>
                             the same, from one bot to another
       --ask                 the answer comes back to that bot as a message
+      --hand-off            the other bot takes the whole job: it does it in its
+                            own chat, and what comes of it is shown to the person
+                            in the conversation the work began in
       --client-id <key>     sending the same key again returns the first message
       --now                 try to deliver at once
                             (text - reads standard input)
@@ -944,13 +947,16 @@ fn send(context: &mut Context, args: Vec<String>) -> Result<()> {
 }
 
 fn dm(context: &mut Context, args: Vec<String>) -> Result<()> {
-    let (request, args) = message(context, args, "dm", "to", &["client-id", "from"], &["now", "ask"])?;
+    let (request, args) = message(context, args, "dm", "to", &["client-id", "from"], &["now", "ask", "hand-off"])?;
     let Some(from) = args.value("from") else {
         return usage("dm needs --from <bot>");
     };
     let mut request = request.with("from", from);
     if args.switch("ask") {
         request = request.with("ask", true);
+    }
+    if args.switch("hand-off") {
+        request = request.with("hand_off", true);
     }
     queue(context, &request, sent)
 }

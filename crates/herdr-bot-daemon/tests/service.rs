@@ -758,11 +758,21 @@ fn a_room_message_lands_in_each_mentioned_bots_queue_once() {
     assert_eq!((&queue[0]["kind"], &queue[0]["from"]), (&json!("room"), &json!("user")));
     let text = queue[0]["text"].as_str().unwrap();
     assert!(text.contains("\"name\": \"Design\"") && text.contains("@a and @b, look. @a!"), "{text}");
+    // Since Phase 23 what such a bot says last is posted by itself: it is given no command.
     let reply = format!("room send r --from a --hop 1 --turn-id {id} -- ");
-    assert!(text.contains(&reply), "{text}");
+    assert!(!text.contains(&reply) && text.contains("Your final message this turn is posted to the room by itself"), "{text}");
     assert!(queued(&rig, "c").is_empty());
+    // A program of the person's own, whose answers nobody reports, still answers with the command.
+    rig.ok("bot.create", json!({"id": "d", "command": ["my-agent"]}));
+    rig.ok("room.member.add", json!({"room": "r", "bot": "d"}));
+    let asked = rig.ok("room.send", json!({"room": "r", "text": "@d you too"}));
+    let id = asked["message"]["message_id"].as_str().unwrap();
+    let queue = queued(&rig, "d");
+    let text = queue[0]["text"].as_str().unwrap();
+    let reply = format!("room send r --from d --hop 1 --turn-id {id} -- ");
+    assert!(text.contains(&reply) && text.contains("Only what you send to the room is seen there"), "{text}");
     let history = rig.ok("room.history", json!({"room": "r"}));
-    assert_eq!(history["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(history["messages"].as_array().unwrap().len(), 2);
 }
 
 #[test]

@@ -167,7 +167,8 @@ function told(entry, bot, base) {
     // The person changes and takes back only what they wrote themselves, to this bot.
     own: entry.author === "user" && kind === "message" && !body.deleted,
     kind, from, to: bot, room: body.room ?? null, title: inner?.title, text: inner?.text ?? body.text ?? "", coding: Boolean(inner?.coding), cloud: inner?.cloud, outgoing: false,
-    state: body.delivery ?? null, error: body.error ?? null, steered: body.steered ?? null, continues: Boolean(body.continues),
+    // The result of a job the bot handed over is the person's to read: that the bot is not given it is no fault.
+    handOff: Boolean(body.hand_off), state: body.hand_off && kind === "answer" ? null : body.delivery ?? null, error: body.hand_off && kind === "answer" ? null : body.error ?? null, steered: body.steered ?? null, continues: Boolean(body.continues),
   };
 }
 
@@ -184,9 +185,11 @@ function itemOf(line, entry, bot) {
   if (kind === "choice") {
     const picked = body.state === "answered" ? body.picked ?? [] : body.state === "skipped" ? [] : null;
     return {
-      ...base, kind: "choice", from: bot, to: "user", text: body.question ?? "", outgoing: true, state: body.delivery ?? null, error: body.error ?? null,
+      ...base, kind: "choice", from: body.asker?.id ?? bot, to: "user", text: body.question ?? "", outgoing: true, state: body.delivery ?? null, error: body.error ?? null,
       // The id is the question's, which an answer names: its entry is `m-<id>`.
-      choice: { id: id.replace(/^m-/, ""), options: body.options ?? [], several: Boolean(body.several), outside: Boolean(body.outside), picked, over: body.state === "closed" },
+      choice: { id: id.replace(/^m-/, ""), options: body.options ?? [], several: Boolean(body.several), outside: Boolean(body.outside), picked, over: body.state === "closed",
+        // Asked by another bot that works for this one, and where else the person sees it.
+        asker: body.asker ?? null, shownIn: body.relayed_to ?? null },
     };
   }
   if (kind === "system") {
@@ -203,8 +206,12 @@ function itemOf(line, entry, bot) {
   // One that asks the person to connect an app says which, and whether that is done.
   if (kind === "card") return { ...base, ...carried(entry), kind: "reply", from: bot, to: "user", text: "", outgoing: true, rich: body.card ?? {}, ...(body.connect ? { connect: body.connect } : {}) };
   if (kind !== "text") return null;
+  // What the bot said last in a room's turn is the room's, and shows there.
+  if (body.in_room) return null;
   if ("delivery" in body) return told(entry, bot, base);
-  if (body.to) return { ...base, kind: body.source ?? "dm", from: bot, to: body.to, text: body.text ?? "", outgoing: true };
+  // What came of a job that another bot handed on: it shows here, where the work began.
+  if (body.source === "handoff") return { ...base, ...carried(entry), kind: "handoff", from: body.from ?? entry.author?.replace(/^bot:/, "") ?? bot, to: "user", text: body.text ?? "", outgoing: true, handed: { by: body.by ?? null, job: body.job ?? "", failed: Boolean(body.failed) } };
+  if (body.to) return { ...base, kind: body.source ?? "dm", from: bot, to: body.to, text: body.text ?? "", outgoing: true, handOff: Boolean(body.hand_off) };
   // What the bot said to the person: a text of its session, or an answer that came another way.
   return { ...base, ...carried(entry), kind: "reply", from: bot, to: "user", text: body.text ?? "", outgoing: true, state: body.failed ? "failed" : null, screen: Boolean(body.screen), partial: Boolean(body.partial), via: body.via ?? null };
 }
@@ -235,7 +242,7 @@ export function inRoom(messages, entries) {
   const byId = new Map(entries.map((entry) => [entry.id, entry]));
   const list = messages.map((message) => {
     const entry = byId.get(`m-${message.message_id}`);
-    return entry ? { ...message, entry: entry.id, reactions: entry.body?.reactions ?? [] } : message;
+    return entry ? { ...message, entry: entry.id, reactions: entry.body?.reactions ?? [], mentions_user: Boolean(entry.body?.mentions_user) } : message;
   });
   // Nothing from before the page of messages that is shown.
   const from = Date.parse(messages[0]?.created_at ?? ""), page = messages.length ? from : -Infinity;

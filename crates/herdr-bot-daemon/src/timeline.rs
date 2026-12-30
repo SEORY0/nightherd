@@ -676,6 +676,10 @@ impl Timeline {
             from => bot_conv(from),
         };
         let mut body = json!({ "text": message.text, "source": "room", "hop": message.hop });
+        // A bot addresses the person: the chat marks it.
+        if message.mentions.user && message.from != USER {
+            body["mentions_user"] = json!(true);
+        }
         if !message.attachments.is_empty() {
             body["attachments"] = json!(message.attachments);
         }
@@ -790,6 +794,10 @@ fn records(
             if message.from != USER {
                 body.insert("from".into(), json!(message.from));
             }
+            // A whole job handed over, or what came of one.
+            if message.hand_off {
+                body.insert("hand_off".into(), json!(true));
+            }
             // The files that came with it.
             if !message.attachments.is_empty() {
                 body.insert("attachments".into(), json!(message.attachments));
@@ -829,7 +837,10 @@ fn records(
             kind: Kind::Text,
             turn: None,
             reply_to: None,
-            body: json!({ "text": message.text, "source": word(&message.kind), "to": message.bot }),
+            body: match message.hand_off {
+                true => json!({ "text": message.text, "source": word(&message.kind), "to": message.bot, "hand_off": true }),
+                false => json!({ "text": message.text, "source": word(&message.kind), "to": message.bot }),
+            },
         })),
         Event::Replied => {
             // What began the turn, as the answer's record names it.
@@ -846,6 +857,10 @@ fn records(
                     // Asked after something from outside: the person looks twice.
                     if message.trail.is_some_and(|trail| trail.outside) {
                         body["outside"] = json!(true);
+                    }
+                    // Asked while it works for another bot: where else it shows.
+                    if let Some(conv) = &message.relayed_to {
+                        body["relayed_to"] = json!(conv);
                     }
                     records.push(Record::New(NewEntry {
                         id: Some(message_entry(&message.message_id)),
@@ -864,6 +879,14 @@ fn records(
                     reply_to: None,
                     body: json!({ "type": "notice", "text": message.text }),
                 })),
+                // The answer of a room's turn is in the room. A text that
+                // the session wrote into this chat says where it went.
+                _ if message.room.is_some() => {
+                    if let Shows::Entry(id) = shows {
+                        let patch = json!({ "reply": message.message_id, "in_room": message.room });
+                        records.push(Record::Update(id.clone(), patch));
+                    }
+                }
                 _ => match shows {
                     Shows::Nothing => {}
                     Shows::Entry(id) => {

@@ -25,8 +25,8 @@ pub const MAX_REPLY_BYTES: usize = 100_000;
 
 /// Tools of ours that no harness need ask for: they only look, ask another bot, or suggest what the person then
 /// decides about. Without this, a bot stands still at its first look into a skill while nobody is there.
-const HARMLESS: [&str; 25] = [
-    "ask_bot", "ask_person", "attach", "card", "check_subagent", "correct", "draft", "forget", "list_bots", "list_channels", "list_routines", "post_to_channel",
+const HARMLESS: [&str; 27] = [
+    "ask_bot", "hand_off", "skip_reply", "ask_person", "attach", "card", "check_subagent", "correct", "draft", "forget", "list_bots", "list_channels", "list_routines", "post_to_channel",
     "propose_routine", "propose_skill", "react", "read_skill", "recall", "remember", "reply", "say", "search_past", STOP_ALL,
     // The apps the person connected: whether a call runs is decided where it arrives (see `service::connectors`).
     "connect_app", "find_tool", "use_tool",

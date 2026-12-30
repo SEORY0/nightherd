@@ -8,9 +8,9 @@ metadata:
 
 # Delegate well
 
-A background job is done by another agent that knows nothing of this conversation and cannot ask the person. It reads your prompt, works, and sends one report. What you leave out, it guesses.
+A background job is done by another agent that knows nothing of this conversation. It reads your prompt, works, and sends one report. What you leave out, it guesses. What only the person can decide or allow, it asks them in your chat, so a clear prompt saves them questions.
 
-**Is it worth it?** Hand over what takes more than a few minutes, or what can run beside other work. What takes one or two steps you do yourself. Coding work in a project goes to the coding agent instead (`start_coding`).
+**Is it worth it?** Hand over what takes more than a few minutes, or what can run beside other work. What takes one or two steps you do yourself. Coding work in a project goes to the coding agent instead (`start_coding`), and a whole job that is another assistant's kind of work goes to that assistant (`hand_off`, see `team-handoff`).
 
 **Cut it** so that each job has one result that can be right or wrong on its own. Jobs that do not touch the same files may run side by side: at most three at a time.
 

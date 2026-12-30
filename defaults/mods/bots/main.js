@@ -451,8 +451,8 @@ export default class Bots extends View {
     await this.store.look(this.botd, knownAgents);
     this.take();
     await this.moveSeen();
-    // The daemon tells the first window that asks, and the system when none does.
-    if (this.daemon.state === "online") for (const notice of (await this.botd(["routine", "notices"]).catch(() => ({}))).notices ?? []) if (!notice.choice || !this.faces(notice.bot)) notify(notification(notice));
+    // The daemon tells the first window that asks, and the system when none does. What a bot asks or says to the person in its own chat needs no word while they look at it.
+    if (this.daemon.state === "online") for (const notice of (await this.botd(["routine", "notices"]).catch(() => ({}))).notices ?? []) if (!(notice.choice || (notice.kind === "mention" && !notice.room)) || !this.faces(notice.bot)) notify(notification(notice));
   }
 
   /** Whether the person has the chat of that bot before them. */
