@@ -3,7 +3,7 @@
 // daemon keeps them, and only links of the web: nothing here is markup, and
 // nothing a card says is run. `host` is the Bots view, `ui` is what gpui gives.
 
-import { HANDOVER_WORDS, QUICK_KEYS, USUAL, shotFile } from "./browser.js";
+import { HANDOVER_WORDS, QUICK_KEYS, USUAL, handoverNow, shotFile } from "./browser.js";
 import { fit } from "./composer.js";
 import { avatar, card as raised, edge, lit } from "./look.js";
 import { STATE_WORDS, delivery, triggerSaid } from "./routines.js";
@@ -198,7 +198,9 @@ export function shotSize(host, one, wide, tall = 440) {
  * unless the person says otherwise, and never through a command's arguments), and the person says when they are done or
  * closes the browser. The page's words are shown and nothing in them is done.
  */
-export function handoverCard(host, ui, t, id, one, most) {
+export function handoverCard(host, ui, t, id, card, most) {
+  // One whose handover the browser no longer has is closed, whatever the chat still keeps of it.
+  const one = handoverNow(card, host.store.browser(card.bot));
   const { div, h_flex, v_flex, svg, image, Input } = ui, bot = host.bots.find((other) => other.id === one.bot);
   const said = handoverSaid(one, bot?.name), busy = host.doing.has(`browser:${one.bot}`), wide = most - 26;
   const frame = v_flex().id(`bots-handover-${id}`).w(most).rounded(16).bg(raised(t)).border_1().border_color(said.waits ? t.input : edge(t));

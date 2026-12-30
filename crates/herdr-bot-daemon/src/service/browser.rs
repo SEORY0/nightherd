@@ -26,9 +26,11 @@
 //! done. What they do there, that they are done, and closing a browser are
 //! theirs alone. What they type is written down nowhere.
 
+use ring::digest::{Context, SHA256};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::attachments::What;
@@ -101,6 +103,42 @@ struct Card {
 
 fn refused(why: impl Into<String>) -> ServiceError {
     ServiceError::new("refused", why)
+}
+
+/// How many bytes a file has and their SHA-256, in hex: what an upload
+/// that the person allowed is held to.
+fn file_digest(path: &Path) -> std::io::Result<(u64, String)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hash = Context::new(&SHA256);
+    let mut buffer = vec![0; 64 * 1024];
+    let mut bytes = 0_u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        bytes += read as u64;
+        hash.update(&buffer[..read]);
+    }
+    let hash = hash.finish();
+    let hex = hash.as_ref().iter().map(|byte| format!("{byte:02x}"));
+    Ok((bytes, hex.collect()))
+}
+
+/// A browser that is with the person, as its bot is told of it: that it
+/// is, since when and why, and nothing of the page they are at, which
+/// may be where they sign in or pay.
+fn hidden_from_bot(mut status: Status) -> Status {
+    if let Some(handover) = &mut status.handover {
+        handover.url.clear();
+        handover.title.clear();
+        handover.screenshot_blob.clear();
+        status.url.clear();
+        status.title.clear();
+        status.domain.clear();
+        status.last_screenshot = None;
+    }
+    status
 }
 
 /// What a card and the record say of an element: what the page says of
@@ -294,10 +332,14 @@ impl Service {
     pub(super) fn browser_status(&self, params: Params) -> Reply {
         params.only(&["bot", "caller"])?;
         let config = self.browser_bot(&params)?;
-        let status = self.browser.status(&config.id)?;
-        // The title is the page's own word.
-        if status.running && self.owner(&params)?.is_some() {
-            self.page_taken(&config.id);
+        let mut status = self.browser.status(&config.id)?;
+        if self.owner(&params)?.is_some() {
+            // The title is the page's own word.
+            if status.running {
+                self.page_taken(&config.id);
+            }
+            // While the person has the browser, the page is theirs alone.
+            status = hidden_from_bot(status);
         }
         Ok(json!({ "bot": config.id, "browser": browser_json(&status) }))
     }
@@ -560,20 +602,16 @@ impl Service {
                 "{called} is not uploaded. {why} Ask the person, or upload a copy that is in your folder"
             )));
         }
-        let size = match std::fs::metadata(&path) {
-            Ok(file) if file.is_file() => file.len(),
-            Ok(_) => {
-                return Err(ServiceError::new(
-                    "invalid",
-                    format!("{called} is not a file: only a file can be uploaded"),
-                ));
-            }
-            Err(e) => {
-                return Err(
-                    std::io::Error::new(e.kind(), format!("{}: {e}", path.display())).into(),
-                );
-            }
-        };
+        let unread =
+            |e: std::io::Error| std::io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+        if !std::fs::metadata(&path).map_err(unread)?.is_file() {
+            return Err(ServiceError::new(
+                "invalid",
+                format!("{called} is not a file: only a file can be uploaded"),
+            ));
+        }
+        // What is in it now: the person's yes is for these bytes.
+        let (size, sha256) = file_digest(&path).map_err(unread)?;
         let (element, at) = self.browser_look(bot, &selector)?;
         self.page_taken(bot);
         if element.field != "file" {
@@ -582,9 +620,13 @@ impl Service {
                 format!("{selector:?} is not a field for a file"),
             ));
         }
-        let file = json!({ "name": called, "path": path, "bytes": size });
-        let shown_args =
-            json!({ "selector": selector, "url": at.url, "path": path, "bytes": size });
+        let file = json!({ "name": called, "path": path, "bytes": size, "sha256": sha256 });
+        // With the bytes and the field: a yes is for these, also when the bot
+        // asks again after the person answered.
+        let shown_args = json!({
+            "selector": selector, "url": at.url, "path": path, "bytes": size, "sha256": sha256,
+            "element": element_json(&element),
+        });
         let about = json!({
             "action": "upload", "url": at.url, "domain": at.domain, "title": at.title,
             "selector": selector, "element": element_json(&element), "risk": "upload", "file": file,
@@ -598,9 +640,10 @@ impl Service {
             about,
             &summary,
         )?;
-        // Still that file, and as large as the person was shown.
-        if std::fs::metadata(&path).map(|file| file.len()).ok() != Some(size)
-            || review::resolved(&path) != path
+        // Still that file, with the very bytes that it had when the person
+        // was asked: one of the same length that says something else is another.
+        if review::resolved(&path) != path
+            || file_digest(&path).ok() != Some((size, sha256.clone()))
         {
             let why = format!(
                 "{called} is not what it was when the person allowed it: it changed. Ask again"
@@ -616,7 +659,10 @@ impl Service {
                 )),
             );
         }
-        let uploaded = self.browser.upload(bot, &selector, &path);
+        // Into the field that was looked at, and not one that the page put there since.
+        let uploaded = self
+            .browser
+            .upload_inspected(bot, &selector, &element.fingerprint(), &path);
         let uploaded = self.browser_did(&actor, bot, summary, "navigated", uploaded)?;
         Ok(json!({ "bot": bot, "uploaded": to_json(&uploaded)?, "file": file }))
     }
@@ -640,6 +686,8 @@ impl Service {
         );
         let handover = self.browser.handover_start(bot, &reason, &self.blobs())?;
         self.page_taken(bot);
+        // Before the card: a window takes a card for closed whose handover the browser does not have.
+        self.browser_changed(bot, "handover_started");
         let what = format!(
             "{} needs you in its browser, at {}: {}",
             config.name,
@@ -678,7 +726,6 @@ impl Service {
             ),
             "asked",
         );
-        self.browser_changed(bot, "handover_started");
         Ok(
             json!({ "bot": bot, "handover": handover_json(bot, &handover, "waiting"), "entry": entry }),
         )
@@ -723,7 +770,12 @@ impl Service {
                 format!("the browser of {bot} is not handed over to you"),
             ));
         };
-        let returned = self.browser.handover_done(bot, &self.blobs())?;
+        // If this fails, the browser is still theirs, and its card still says so.
+        let returned = self.browser.handover_done(bot, &self.blobs());
+        if returned.is_err() {
+            self.browser_changed(bot, "handover_updated");
+        }
+        let returned = returned?;
         let handover = Handover {
             url: returned.place.url.clone(),
             title: returned.place.title.clone(),
@@ -875,6 +927,47 @@ impl Service {
             )
         });
         open.collect()
+    }
+
+    /// The daemon starts: no browser of a daemon before it is left, and so
+    /// no handover. The cards that still say that one waits are closed.
+    pub(super) fn browser_recover(&self) {
+        // Only the daemon has browsers; a command that stands in for it has none to speak for.
+        if !self.options.sessions {
+            return;
+        }
+        let Ok((bots, _)) = registry::list(&self.home) else {
+            return;
+        };
+        for config in bots {
+            let conv = bot_conv(&config.id);
+            if !self.timeline.exists(&conv) {
+                continue;
+            }
+            let entries = match self.timeline.entries(&conv) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    eprintln!(
+                        "nightherd-botd: cannot look for handovers in the chat of {}: {e}",
+                        config.id
+                    );
+                    continue;
+                }
+            };
+            for entry in entries {
+                let mut handover = entry.body["browser_handover"].clone();
+                if handover["state"] != "waiting" {
+                    continue;
+                }
+                // Only its state: the rest of the card stays as it was.
+                handover["state"] = json!("closed");
+                self.chat_update(
+                    &config.id,
+                    &entry.id,
+                    json!({ "browser_handover": handover }),
+                );
+            }
+        }
     }
 
     /// For `overview`: the browsers that wait for the person.

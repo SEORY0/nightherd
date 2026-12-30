@@ -992,9 +992,19 @@ fn known_key(name: &str) -> Option<(&'static str, &'static str, u32, &'static st
 /// The browser of one bot: what is done with it is done under its lock, one after the other.
 #[derive(Default)]
 struct Entry {
-    slot: Mutex<Option<Live>>,
+    slot: Mutex<Slot>,
     /// How it was after the last thing done, for whoever asks without waiting.
     seen: Mutex<Status>,
+}
+
+/// What an entry's lock is around.
+#[derive(Default)]
+struct Slot {
+    live: Option<Live>,
+    /// The bot was deleted: no browser is started for it through this
+    /// entry any more, also not by a step that waited for the lock
+    /// while the bot went (see [`BrowserManager::forget`]).
+    forgotten: bool,
 }
 
 /// Who acts on a browser.
@@ -1108,7 +1118,25 @@ impl BrowserManager {
         act: impl FnOnce(&mut Live) -> io::Result<T>,
     ) -> io::Result<T> {
         let entry = self.entry(bot)?;
-        let mut slot = lock(&entry.slot);
+        self.drive_in(&entry, bot, who, start, act)
+    }
+
+    /// The same, with the bot's entry in hand.
+    fn drive_in<T>(
+        &self,
+        entry: &Entry,
+        bot: &str,
+        who: Who,
+        start: bool,
+        act: impl FnOnce(&mut Live) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut held = lock(&entry.slot);
+        if held.forgotten {
+            return Err(missing(format!(
+                "{bot} was deleted, and its browser with it"
+            )));
+        }
+        let slot = &mut held.live;
         if slot.as_mut().is_some_and(Live::gone) {
             *slot = None;
             self.screen.release(bot);
@@ -1125,12 +1153,12 @@ impl BrowserManager {
             _ => None,
         };
         if let Some(refused) = refused {
-            self.note(bot, &entry, slot.as_ref());
+            self.note(bot, entry, slot.as_ref());
             return Err(refused);
         }
         if slot.is_none() {
             if !start {
-                self.note(bot, &entry, None);
+                self.note(bot, entry, None);
                 return Err(missing("no page is open in the browser: open one first"));
             }
             *slot = Some(self.start(bot)?);
@@ -1142,7 +1170,7 @@ impl BrowserManager {
             *slot = None;
             self.screen.release(bot);
         }
-        self.note(bot, &entry, slot.as_ref());
+        self.note(bot, entry, slot.as_ref());
         done
     }
 
@@ -1432,6 +1460,30 @@ impl BrowserManager {
     /// this file away, and whether the person allowed it, is the caller's
     /// to have checked: here it only has to be a file.
     pub fn upload(&self, bot: &str, selector: &str, file_path: &Path) -> io::Result<Acted> {
+        self.upload_as(bot, selector, None, file_path)
+    }
+
+    /// Gives a file to a file field if the field is still what it was
+    /// when it was looked at: `fingerprint` is [`Element::fingerprint`]
+    /// of that look. For an upload that waited for the person's word,
+    /// while the page may have put another field, of another form, there.
+    pub fn upload_inspected(
+        &self,
+        bot: &str,
+        selector: &str,
+        fingerprint: &str,
+        file_path: &Path,
+    ) -> io::Result<Acted> {
+        self.upload_as(bot, selector, Some(fingerprint), file_path)
+    }
+
+    fn upload_as(
+        &self,
+        bot: &str,
+        selector: &str,
+        fingerprint: Option<&str>,
+        file_path: &Path,
+    ) -> io::Result<Acted> {
         let selector = self::selector(selector)?;
         let named =
             |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", file_path.display()));
@@ -1444,6 +1496,11 @@ impl BrowserManager {
         }
         self.drive(bot, Who::Bot, false, |live| {
             let element = live.inspect(selector)?;
+            if fingerprint.is_some_and(|fingerprint| element.fingerprint() != fingerprint) {
+                return Err(denied(format!(
+                    "{selector:?} is not what it was when it was looked at: the page changed. Read the page again"
+                )));
+            }
             if element.field != "file" {
                 return Err(invalid(format!("{selector:?} is not a field for a file")));
             }
@@ -1588,13 +1645,15 @@ impl BrowserManager {
     }
 
     /// The person is done: the bot has the browser again, signed in
-    /// where they signed in.
+    /// where they signed in. If the page cannot be settled or pictured,
+    /// the browser stays the person's, as its card says, and they say
+    /// again that they are done.
     pub fn handover_done(&self, bot: &str, blobs: &Blobs) -> io::Result<Returned> {
         self.drive(bot, Who::Owner, false, |live| {
-            let settled = live.settle(Duration::from_secs(3));
-            live.handover = None;
-            settled?;
+            live.settle(Duration::from_secs(3))?;
             let shot = self.shoot(bot, live, blobs)?;
+            // Only now, when nothing is left that can fail.
+            live.handover = None;
             self.log(bot, &live.place, "handover_done", Some(&shot.id));
             Ok(Returned {
                 place: live.place.clone(),
@@ -1610,10 +1669,10 @@ impl BrowserManager {
     pub fn status(&self, bot: &str) -> io::Result<Status> {
         let entry = self.entry(bot)?;
         // A browser that ended by itself is noticed here, when nobody is at it.
-        if let Ok(mut slot) = entry.slot.try_lock()
-            && slot.as_mut().is_some_and(Live::gone)
+        if let Ok(mut held) = entry.slot.try_lock()
+            && held.live.as_mut().is_some_and(Live::gone)
         {
-            *slot = None;
+            held.live = None;
             self.screen.release(bot);
             self.note(bot, &entry, None);
         }
@@ -1641,15 +1700,20 @@ impl BrowserManager {
     /// stays. Whether there was one.
     pub fn close(&self, bot: &str) -> io::Result<bool> {
         let entry = self.entry(bot)?;
-        let mut slot = lock(&entry.slot);
-        let live = slot.take();
+        let mut held = lock(&entry.slot);
+        Ok(self.end(bot, &entry, &mut held))
+    }
+
+    /// Ends the browser of an entry whose lock is held. Whether there was one.
+    fn end(&self, bot: &str, entry: &Entry, held: &mut Slot) -> bool {
+        let live = held.live.take();
         let was = live.is_some();
         if let Some(live) = live {
             live.end();
         }
         self.screen.release(bot);
-        self.note(bot, &entry, None);
-        Ok(was)
+        self.note(bot, entry, None);
+        was
     }
 
     /// Ends every browser, as when the daemon stops. How many there were.
@@ -1661,14 +1725,29 @@ impl BrowserManager {
     }
 
     /// Ends the bot's browser and removes its profile, downloads and
-    /// history, as when the bot is deleted.
+    /// history, as when the bot is deleted. A step that came for the
+    /// browser before this and waits for its turn finds the bot gone: it
+    /// starts no Chrome and makes no profile anew.
     pub fn forget(&self, bot: &str) -> io::Result<()> {
-        self.close(bot)?;
-        lock(&self.bots).remove(bot);
-        match fs::remove_dir_all(self.dir(bot)?) {
+        let dir = self.dir(bot)?;
+        let entry = self.entry(bot)?;
+        let mut held = lock(&entry.slot);
+        held.forgotten = true;
+        self.end(bot, &entry, &mut held);
+        let removed = match fs::remove_dir_all(&dir) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
+        };
+        // Under the lock still, and only this entry: a bot that is made
+        // anew under the name begins with one of its own.
+        let mut bots = lock(&self.bots);
+        if bots
+            .get(bot)
+            .is_some_and(|known| Arc::ptr_eq(known, &entry))
+        {
+            bots.remove(bot);
         }
+        removed
     }
 }
 

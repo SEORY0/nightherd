@@ -6002,6 +6002,33 @@ test("a handover's card shows the page in the bot's chat, and takes the person's
   expect(s.view.store.browser("ada").viewport).toBeNull();
 });
 
+test("a handover's card that the chat still keeps as waiting is closed once the browser is known not to be in that handover", async () => {
+  const { browserOf, handoverNow, handoverOf } = browserModule as any;
+  const card = handoverOf(handed()), known = (browser: object | null, more: object = {}) => ({ browser: browserOf(browser), known: true, ...more });
+  // Before the daemon said how the browser is, and while it is in that very handover, the card is as the chat keeps it.
+  expect(handoverNow(card, { browser: browserOf(null), known: false })).toBe(card);
+  expect(handoverNow(card, undefined)).toBe(card);
+  expect(handoverNow(card, known(surfing({ handover: handed() })))).toBe(card);
+  // No browser (the daemon started anew, or Chrome ended), the bot has it again, or it is in another handover: closed.
+  for (const now of [null, { bot: "ada", running: false }, surfing(), surfing({ handover: handed({ handover_id: "h-2" }) }), surfing({ running: false, handover: handed() })]) expect(handoverNow(card, known(now))).toEqual({ ...card, state: "closed" });
+  // What is over stays what it was.
+  const done = handoverOf(handed({ state: "done" }));
+  expect(handoverNow(done, known(null))).toBe(done);
+  expect(handoverNow(null, known(null))).toBeNull();
+
+  // In the chat: the daemon was started anew, and says that no browser runs. The card it did not get to change has nothing to press.
+  const d = timelines([toBot(1, "Buy the tea"), handoverEntry(2, "e-2")]);
+  const s = await open({ props: { bot: "ada" }, answers: { ...d.answers, ...browsing() } });
+  await d.follow(s);
+  expect(s.text("bots-handover-e-2")).toContain("Browser needs you");
+  expect(s.view.handedOver()).toBe("ada");
+  await d.happen(s, { type: "browser", bot: "ada", action: "closed", browser: { bot: "ada", running: false } });
+  expect(s.text("bots-handover-e-2")).toBe("The browser was closed Sign in to the shop Sign in · shop.example");
+  for (const id of ["bots-handover-shot-e-2", "bots-handover-done-e-2", "bots-handover-close-e-2", "bots-handover-type-e-2"]) expect(find(s.draw(), id)).toBeNull();
+  expect(s.view.handedOver()).toBeNull();
+  expect(s.view.pageShots()).toEqual([]);
+});
+
 test("a handover is ended by closing the browser, a failure is said, and what could not be typed is not left behind", async () => {
   const d = timelines([toBot(1, "Buy the tea"), handoverEntry(2, "e-2")]);
   let fails = true;
@@ -6187,6 +6214,38 @@ async function webApp(answers: Record<string, any>) {
     end: async () => { over = true; wake?.(); await settle(); },
   };
 }
+
+test("on a paired device a handover's card that still says it waits is closed once the desktop's browser is not in that handover", async () => {
+  const entry = { ...handoverEntry(2, "e-2"), conv: "bot:ada" };
+  let browser: any = { bot: "ada", running: false };
+  const app = await webApp({
+    "bot.list": { bots: [ada] }, "room.list": { rooms: [] }, "timeline.seen": { seen: {}, last: {} }, "remote.read_list": { read: {} }, "remote.read_set": {},
+    "approval.list": { approvals: [] }, "choice.list": { choices: [] }, "draft.list": { drafts: [] },
+    "timeline.list": { entries: [toBot(1, "Buy the tea"), entry], more: false, live: {} },
+    "browser.status": () => ({ bot: "ada", browser }),
+  });
+  try {
+    const { root } = app, card = (at = 0) => root.of("card-browser")[at];
+    // The desktop's bots were started anew: no browser runs, whatever the chat keeps of the card.
+    await root.of("row")[0].fire("click");
+    await app.settle();
+    expect(app.asked).toContainEqual(["browser.status", { bot: "ada" }]);
+    expect(card().textContent).toBe("browser The browser was closed Sign in to the shop Sign in · shop.example Closed");
+    expect(root.of("handover-shot")).toEqual([]);
+    for (const label of ["I'm done", "Close browser", "Send"]) expect(card().saying(label)).toBeNull();
+    // A new handover waits, and the old card stays closed beside it.
+    await app.tell({ type: "browser", bot: "ada", action: "handover_started", browser: surfing({ handover: handed({ handover_id: "h-2" }) }) }, { type: "entry", entry: { ...handoverEntry(3, "e-3", { handover_id: "h-2", reason: "Solve the puzzle" }), conv: "bot:ada" } });
+    expect(card(1).textContent).toContain("Browser needs you Solve the puzzle");
+    expect(card(1).saying("I'm done")).not.toBeNull();
+    expect(card(0).textContent).toContain("The browser was closed");
+    // The bot's browser ends by itself: the card that waited has nothing left to finish, without a word about the card.
+    await app.tell({ type: "browser", bot: "ada", action: "closed", browser: { bot: "ada", running: false } });
+    expect(card(1).textContent).toBe("browser The browser was closed Solve the puzzle Sign in · shop.example Closed");
+    expect(app.asked.filter(([op]) => op.startsWith("browser.") && op !== "browser.status" && op !== "browser.downloads")).toEqual([]);
+  } finally {
+    await app.end();
+  }
+});
 
 test("on a paired device a handover shows the page, takes taps and what is typed, and is finished or closed there", async () => {
   const entry = { ...handoverEntry(2, "e-2"), conv: "bot:ada" };

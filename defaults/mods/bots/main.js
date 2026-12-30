@@ -27,7 +27,7 @@ import { chooser } from "./characters.js";
 import { Chat } from "./chat.js";
 import { client, places } from "./client.js";
 import { away, mainBot } from "./coding.js";
-import { actArgs, pointAt, shotFile, viewOf } from "./browser.js";
+import { actArgs, handoverNow, pointAt, shotFile, viewOf } from "./browser.js";
 import { handoverShot } from "./cards.js";
 import { MOST_FILES, copied, copyOf, fileName, gathered, opener, pictured, wholePath } from "./composer.js";
 import { ConnectorsPage } from "./connectors.js";
@@ -1045,14 +1045,14 @@ export default class Bots extends View {
 
   /** The pictures of pages that show: of a handover that waits in the open chat, and of the browser of the bot that is looked at in the Work view or beside its chat. */
   pageShots() {
-    const cards = (this.log?.items ?? []).map((one) => handoverShot(one.handover)).filter(Boolean);
+    const cards = (this.log?.items ?? []).map((one) => handoverShot(one.handover && handoverNow(one.handover, this.store.browser(one.handover.bot)))).filter(Boolean);
     const seen = this.part === "over" ? this.watched()?.bot.id : this.page instanceof AboutPage ? this.page.id : null, last = seen ? this.store.browser(seen).browser : null;
     return [...cards, ...(last?.running && (last.handover?.shot ?? last.shot) ? [shotFile(last.handover?.shot ?? last.shot)] : [])];
   }
 
   /** The bot of the open chat whose browser waits for the person; null without one. */
   handedOver() {
-    const waits = (this.log?.items ?? []).findLast((one) => one.handover?.state === "waiting");
+    const waits = (this.log?.items ?? []).findLast((one) => one.handover && handoverNow(one.handover, this.store.browser(one.handover.bot)).state === "waiting");
     return waits?.handover.bot || null;
   }
 

@@ -373,7 +373,11 @@
         if (!event.bot) break;
         state.browsers[event.bot] = event.browser || null;
         if (!event.browser || !event.browser.handover) delete state.viewports[event.bot];
-        if (open) renderBrowser();
+        if (open) {
+          renderBrowser();
+          // A card of a handover that the browser no longer has is closed.
+          renderMessages();
+        }
         break;
       default:
         break;
@@ -1237,7 +1241,11 @@
       // A desktop from before bots had browsers.
       return;
     }
-    if (state.conv === `bot:${bot}`) renderBrowser();
+    if (state.conv === `bot:${bot}`) {
+      renderBrowser();
+      // A card of a handover that the browser no longer has is closed.
+      renderMessages();
+    }
   }
 
   // The card of a handover as the desktop has it now, into the chat that shows it.
@@ -1304,9 +1312,17 @@
     return parts;
   }
 
+  // Whether a card that says it waits has nothing left to finish: the desktop said how the bot's browser is, and it is not
+  // in that handover (it was closed, it ended, or the desktop's bots started anew).
+  function handoverGone(handover) {
+    const known = state.browsers[handover.bot];
+    return Boolean(known) && !(known.running && known.handover && known.handover.handover_id === handover.handover_id);
+  }
+
   function handoverCard(handover) {
     const bot = handover.bot;
-    const state_ = HANDOVER_WORDS[handover.state] ? handover.state : "waiting";
+    const kept = HANDOVER_WORDS[handover.state] ? handover.state : "waiting";
+    const state_ = kept === "waiting" && handoverGone(handover) ? "closed" : kept;
     const waits = state_ === "waiting";
     const name = authorName(`bot:${bot}`);
     const page = [handover.title, handover.domain || handover.url].filter(Boolean).join(" · ");

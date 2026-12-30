@@ -156,7 +156,8 @@ fn answer(
                 "A form",
                 "<input id=\"name\" name=\"name\">\
                  <input id=\"file\" type=\"file\" onchange=\"document.getElementById('picked').textContent = 'picked ' + this.files[0].name\">\
-                 <p id=\"picked\"></p>",
+                 <p id=\"picked\"></p>\
+                 <button id=\"move\" type=\"button\" onclick=\"var form = document.createElement('form'); form.action = '/elsewhere'; var field = document.getElementById('file'); field.replaceWith(form); form.appendChild(field)\">Shuffle</button>",
             ),
         ),
         _ => html("404 Not Found", page("Not found", "<p>Nothing here.</p>")),
@@ -1099,6 +1100,245 @@ fn only_a_file_of_the_bots_own_is_uploaded_and_only_at_the_persons_word() {
     bench.ok("approval.decide", json!({"id": card["id"], "allow": false}));
     assert_eq!(upload.join().unwrap().unwrap_err().0, "denied");
     assert!(!bench.reads().contains("picked"));
+}
+
+#[test]
+fn an_upload_is_for_the_bytes_and_the_field_that_the_person_saw() {
+    let Some(bench) = Bench::with_chrome(Duration::from_secs(20)) else {
+        return;
+    };
+    let bench = Arc::new(bench);
+    bench.does("browser_open", json!({"url": bench.url("/form")}));
+    let report = bench.tmp.path().join("ada").join("report.txt");
+    std::fs::write(&report, "the numbers of may").unwrap();
+    let upload = || {
+        bench.calling(
+            "browser_upload",
+            json!({"selector": "#file", "path": "report.txt"}),
+        )
+    };
+
+    // The card says which bytes the yes is for.
+    let waits = upload();
+    let card = bench.card();
+    let sha256 = card["browser"]["file"]["sha256"].as_str().unwrap();
+    assert!(
+        sha256.len() == 64 && sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "{card}"
+    );
+    assert_eq!(card["browser"]["file"]["bytes"], 18);
+    // While the person looks, the file gets other words of the same length.
+    std::fs::write(&report, "the secrets of may").unwrap();
+    bench.ok("approval.decide", json!({"id": card["id"], "allow": true}));
+    let (code, why) = waits.join().unwrap().unwrap_err();
+    assert_eq!(code, "refused");
+    assert!(why.contains("it changed. Ask again"), "{why}");
+    assert!(!bench.reads().contains("picked"));
+
+    // The page puts the field into another form while the person looks.
+    let waits = upload();
+    let card = bench.card();
+    assert_ne!(card["browser"]["file"]["sha256"], sha256);
+    bench.does("browser_click", json!({"selector": "#move"}));
+    bench.ok("approval.decide", json!({"id": card["id"], "allow": true}));
+    let (code, why) = waits.join().unwrap().unwrap_err();
+    assert_eq!(code, "refused");
+    assert!(why.contains("the page changed"), "{why}");
+    assert!(!bench.reads().contains("picked"));
+    let record = bench.audit();
+    assert!(
+        record.contains("it changed. Ask again") && record.contains("the page changed"),
+        "{record}"
+    );
+
+    // As it is now, file and field, a yes gives the file.
+    let waits = upload();
+    let card = bench.card();
+    assert!(
+        card["browser"]["element"]["form_action"]
+            .as_str()
+            .unwrap()
+            .ends_with("/elsewhere"),
+        "{card}"
+    );
+    bench.ok("approval.decide", json!({"id": card["id"], "allow": true}));
+    waits.join().unwrap().unwrap();
+    assert!(bench.reads().contains("picked report.txt"));
+}
+
+#[test]
+fn a_yes_to_an_upload_is_not_for_other_bytes_or_another_field_when_the_bot_asks_again() {
+    // The bot stops waiting at once: the person answers later, and the bot asks again.
+    let Some(bench) = Bench::with_chrome(Duration::from_millis(100)) else {
+        return;
+    };
+    bench.does("browser_open", json!({"url": bench.url("/form")}));
+    let report = bench.tmp.path().join("ada").join("report.txt");
+    std::fs::write(&report, "the numbers of may").unwrap();
+    let upload = || {
+        bench.tool(
+            "browser_upload",
+            json!({"selector": "#file", "path": "report.txt"}),
+        )
+    };
+    assert_eq!(upload().unwrap_err().0, "waiting");
+    let card = bench.card();
+    // Other words of the same length, and then the person's yes to what they saw.
+    std::fs::write(&report, "the secrets of may").unwrap();
+    bench.ok("approval.decide", json!({"id": card["id"], "allow": true}));
+    assert_eq!(upload().unwrap_err().0, "waiting");
+    let other = bench.card();
+    assert_ne!(other["id"], card["id"]);
+    assert_ne!(
+        other["browser"]["file"]["sha256"],
+        card["browser"]["file"]["sha256"]
+    );
+    assert!(!bench.reads().contains("picked"));
+    // The same for a field that the page moved into another form.
+    bench.does("browser_click", json!({"selector": "#move"}));
+    bench.ok("approval.decide", json!({"id": other["id"], "allow": true}));
+    assert_eq!(upload().unwrap_err().0, "waiting");
+    let third = bench.card();
+    assert_ne!(third["id"], other["id"]);
+    assert!(!bench.reads().contains("picked"));
+    // Allowed as it is now, it runs once.
+    bench.ok("approval.decide", json!({"id": third["id"], "allow": true}));
+    upload().unwrap();
+    assert!(bench.reads().contains("picked report.txt"));
+}
+
+#[test]
+fn a_handover_hides_the_page_from_the_bot_and_ends_only_when_it_is_done_or_the_daemon_is() {
+    let Some(mut bench) = Bench::with_chrome(Duration::from_secs(20)) else {
+        return;
+    };
+    bench.does("browser_open", json!({"url": bench.url("/login")}));
+    let cards = |bench: &Bench| -> Vec<Value> {
+        let entries = bench.entries().into_iter();
+        entries
+            .filter(|entry| entry["body"]["browser_handover"].is_object())
+            .map(|entry| entry["body"]["browser_handover"].clone())
+            .collect()
+    };
+    // Before a handover the bot is told where its browser is.
+    let (said, _) = bench.does("browser_status", json!({}));
+    assert!(said.contains(&bench.url("/login")), "{said}");
+
+    let (_, handed) = bench.does("browser_handover", json!({"reason": "Give the code"}));
+    let id = handed["handover"]["handover_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The person goes somewhere in it.
+    let action = json!({"kind": "navigate", "url": bench.url("/account")});
+    bench.ok(
+        "browser.handover_action",
+        json!({"bot": "ada", "action": action}),
+    );
+    // The person is told all of it.
+    let theirs = bench.ok("browser.status", json!({"bot": "ada"}))["browser"].clone();
+    assert_eq!(theirs["url"], bench.url("/account"));
+    assert_eq!(theirs["domain"], "127.0.0.1");
+    assert_eq!(theirs["handover"]["url"], bench.url("/account"));
+    assert!(
+        theirs["title"]
+            .as_str()
+            .is_some_and(|title| !title.is_empty())
+    );
+    for shot in [
+        &theirs["last_screenshot"],
+        &theirs["handover"]["screenshot_blob"],
+    ] {
+        assert!(shot.as_str().is_some_and(|shot| shot.starts_with("b-")));
+    }
+    // The bot only that it waits, and why: nothing of the page, in words or in a picture.
+    let (said, told) = bench.does("browser_status", json!({}));
+    let its = &told["browser"];
+    assert_eq!(its["running"], true);
+    assert_eq!(
+        (&its["url"], &its["title"], &its["domain"]),
+        (&json!(""), &json!(""), &json!(""))
+    );
+    assert_eq!(its["last_screenshot"], Value::Null);
+    let handover = &its["handover"];
+    assert_eq!(
+        (
+            &handover["handover_id"],
+            &handover["reason"],
+            &handover["state"]
+        ),
+        (&json!(id), &json!("Give the code"), &json!("waiting"))
+    );
+    assert_eq!(
+        (
+            &handover["url"],
+            &handover["title"],
+            &handover["domain"],
+            &handover["screenshot_blob"]
+        ),
+        (&json!(""), &json!(""), &json!(""), &json!(""))
+    );
+    let whole = format!("{said} {told}");
+    assert!(
+        !whole.contains("/account") && !whole.contains("127.0.0.1") && !whole.contains("b-"),
+        "{whole}"
+    );
+    assert!(
+        said.contains(&id) && said.contains("Give the code"),
+        "{said}"
+    );
+
+    // The picture of the page cannot be kept: the person is not done yet,
+    // the card goes on saying so, and the browser is not the bot's.
+    let blobs = bench.tmp.path().join(".state").join("blobs");
+    let aside = bench.tmp.path().join(".state").join("blobs-aside");
+    std::fs::rename(&blobs, &aside).unwrap();
+    std::fs::write(&blobs, "in the way").unwrap();
+    let failed = bench.asks(&Request::new("browser.handover_done").with("bot", "ada"));
+    assert!(failed.is_err(), "{failed:?}");
+    std::fs::remove_file(&blobs).unwrap();
+    std::fs::rename(&aside, &blobs).unwrap();
+    let theirs = bench.ok("browser.status", json!({"bot": "ada"}))["browser"].clone();
+    assert_eq!(theirs["handover"]["handover_id"], json!(id));
+    assert_eq!(cards(&bench)[0]["state"], "waiting");
+    assert_eq!(
+        bench.tool("browser_read", json!({})).unwrap_err().0,
+        "refused"
+    );
+    assert!(!bench.audit().contains(&format!("handover {id} done")));
+    // Said again, it is done.
+    let done = bench.ok("browser.handover_done", json!({"bot": "ada"}));
+    assert_eq!(done["handover"]["state"], "done");
+    assert_eq!(cards(&bench)[0]["state"], "done");
+    assert_eq!(bench.at(), bench.url("/account"));
+    bench.does("browser_read", json!({}));
+
+    // Another handover waits when the daemon ends. The one that starts
+    // after it has no browser: the card is closed, and the one that was done stays done.
+    let (_, handed) = bench.does("browser_handover", json!({"reason": "Solve the puzzle"}));
+    let second = handed["handover"].clone();
+    assert_eq!(cards(&bench)[1]["state"], "waiting");
+    bench.service().close_browsers();
+    bench.rig.restart();
+    let after = cards(&bench);
+    assert_eq!(after[0]["state"], "done");
+    assert_eq!(after[1]["state"], "closed");
+    let mut closed = second.clone();
+    closed["state"] = json!("closed");
+    assert_eq!(after[1], closed, "only its state changed");
+    let status = bench.ok("browser.status", json!({"bot": "ada"}))["browser"].clone();
+    assert_eq!(
+        (&status["running"], &status["handover"]),
+        (&json!(false), &Value::Null)
+    );
+    let waiting = bench.ok("overview", json!({}))["waiting"].to_string();
+    assert!(!waiting.contains("\"handover\""), "{waiting}");
+    // Nothing is left to finish.
+    assert!(
+        bench
+            .asks(&Request::new("browser.handover_done").with("bot", "ada"))
+            .is_err()
+    );
 }
 
 #[test]

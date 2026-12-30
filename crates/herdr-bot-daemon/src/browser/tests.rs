@@ -359,6 +359,56 @@ fn what_the_person_does_is_read_from_json() {
 }
 
 #[test]
+fn a_step_that_waited_while_its_bot_was_deleted_starts_no_browser() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = BotHome::at(dir.path()).unwrap();
+    // No Chrome is there to come up, whoever asks for one.
+    let options = BrowserOptions {
+        chrome: Some(dir.path().join("no-chrome-here")),
+        ..BrowserOptions::default()
+    };
+    let browsers = BrowserManager::new(&home, options);
+    let folder = browsers.dir("ada").unwrap();
+    fs::create_dir_all(folder.join("profile")).unwrap();
+    fs::write(folder.join("history.jsonl"), "").unwrap();
+
+    // A step has the bot's entry in hand, and waits for its turn.
+    let entry = browsers.entry("ada").unwrap();
+    let turn = lock(&entry.slot);
+    let waited = thread::scope(|scope| {
+        let step = scope.spawn(|| browsers.drive_in(&entry, "ada", Who::Bot, true, |_| Ok(())));
+        let forgetting = scope.spawn(|| browsers.forget("ada"));
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !forgetting.is_finished(),
+            "the bot is forgotten under the lock"
+        );
+        drop(turn);
+        forgetting.join().unwrap().unwrap();
+        step.join().unwrap()
+    });
+    // Whichever of the two came first, the step did nothing, and there is no folder afterwards...
+    assert!(waited.is_err());
+    assert!(!folder.exists(), "the profile is gone for good");
+    assert!(!lock(&browsers.bots).contains_key("ada"));
+    // ...and the entry that the step still has starts no browser, ever.
+    let before = browsers.launches();
+    let refused = browsers
+        .drive_in(&entry, "ada", Who::Bot, true, |_| Ok(()))
+        .unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::NotFound);
+    assert!(refused.to_string().contains("was deleted"), "{refused}");
+    assert!(lock(&entry.slot).forgotten);
+    assert_eq!(browsers.launches(), before, "no Chrome is started");
+    assert!(!folder.exists(), "no profile is made anew");
+    assert!(!lock(&browsers.bots).contains_key("ada"));
+    assert!(!browsers.status("ada").unwrap().running);
+    // Forgotten twice is forgotten.
+    browsers.forget("ada").unwrap();
+    assert!(!folder.exists());
+}
+
+#[test]
 fn the_person_signs_in_and_the_bot_stays_signed_in() {
     let Some(World {
         _dir,
@@ -507,6 +557,26 @@ fn the_person_signs_in_and_the_bot_stays_signed_in() {
                 &blobs
             )
             .is_err()
+    );
+
+    // A picture that cannot be kept: the person is not done, and the browser stays theirs.
+    let nowhere = _dir.path().join("elsewhere");
+    fs::create_dir_all(nowhere.join(".state")).unwrap();
+    fs::write(nowhere.join(".state").join("blobs"), "in the way").unwrap();
+    let no_blobs = Blobs::of(&BotHome::at(&nowhere).unwrap());
+    assert!(browsers.handover_done("ada", &no_blobs).is_err());
+    let still = browsers.status("ada").unwrap().handover;
+    assert_eq!(still.map(|handover| handover.id), Some(handover.id.clone()));
+    assert_eq!(
+        browsers.read("ada").unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert!(
+        !browsers
+            .history("ada", 50)
+            .unwrap()
+            .iter()
+            .any(|visit| visit.action == "handover_done")
     );
 
     let back = browsers.handover_done("ada", &blobs).unwrap();
@@ -806,6 +876,34 @@ fn files_come_down_and_go_up_and_fields_are_filled() {
             .contains("picked note.txt")
     );
     assert!(browsers.upload("ada", "#name", &note).is_err());
+    // For the field as it was looked at: not for one that the page changed since.
+    browsers.open("ada", &format!("{site}/form")).unwrap();
+    let looked = browsers
+        .inspect_element("ada", "#file")
+        .unwrap()
+        .fingerprint();
+    browsers
+        .upload_inspected("ada", "#file", &looked, &note)
+        .unwrap();
+    assert!(
+        browsers
+            .read("ada")
+            .unwrap()
+            .page
+            .contains("picked note.txt")
+    );
+    browsers.open("ada", &format!("{site}/form")).unwrap();
+    let renamed = "document.getElementById('file').name = 'other'; return true;";
+    browsers
+        .drive("ada", Who::Bot, false, |live| {
+            live.run(renamed, json!({}), false)
+        })
+        .unwrap();
+    let refused = browsers
+        .upload_inspected("ada", "#file", &looked, &note)
+        .unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{refused}");
+    assert!(!browsers.read("ada").unwrap().page.contains("picked"));
     assert_eq!(
         browsers
             .upload("ada", "#file", &_dir.path().join("missing.txt"))

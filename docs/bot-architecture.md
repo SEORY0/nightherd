@@ -4560,8 +4560,11 @@ Work view) is under "In the window and on a device" below.
 
 `.state/browser/<bot>/profile` is the bot's Chrome profile: a sign-in that the person made there stays, also over a restart.
 `.state/browser/<bot>/downloads` is where its downloads land, and `history.jsonl` beside them says what the browser did. A picture
-of a page is a PNG among the blobs. Deleting a bot ends its browser and removes the folder; the daemon ends every browser when it
-stops. Only `http` and `https` are opened: `file:`, `chrome:`, `javascript:`, `data:` and the like are refused before a browser starts.
+of a page is a PNG among the blobs. Deleting a bot ends its browser and removes the folder, under the lock of the bot's browser:
+a step that waited for it meanwhile finds the bot gone and starts no Chrome (`forget`). The daemon ends every browser when it
+stops. On Linux a Chrome that ends before it listens is started again without its sandbox only if what it wrote to standard error
+says that the sandbox could not be set up (no usable sandbox, the setuid helper, namespaces): a profile that another Chrome has, or
+any other crash, is an error and never a reason to go without. Only `http` and `https` are opened: `file:`, `chrome:`, `javascript:`, `data:` and the like are refused before a browser starts.
 
 ### Tools
 
@@ -4608,7 +4611,10 @@ written to), a page counts for five minutes.
   the element, the page and the risk. After a yes the daemon clicks with `click_inspected` and the element's fingerprint: if the
   page put something else in the button's place meanwhile, nothing is clicked and the call asks anew.
 - **An upload** is refused unless the file is in the folder where the bot works, its downloads or its blobs (the vault, `.state`
-  and other bots' folders never are), and then waits for the person every time.
+  and other bots' folders never are), and then waits for the person every time. The card names the file with its size and the
+  SHA-256 of its bytes, and the yes is for those bytes and that field: after it the file is hashed again and the field is given
+  the file with `upload_inspected` and its fingerprint. A file that changed (also to other bytes of the same length) or a field
+  that the page changed or moved to another form is refused, and the call asks anew.
 - In a turn that began outside, opening a page waits too.
 
 The cards are the approvals that connectors use (`approval.list`, `approval.decide`), with `browser` in place of `connector`: a
@@ -4617,10 +4623,14 @@ call waits for `connector_wait`, then answers `waiting`; a late yes holds once f
 ### Handover
 
 `browser_handover(reason)` puts a card into the bot's chat (`body.browser_handover`: `handover_id`, `bot`, `reason`, `url`, `title`,
-`domain`, `screenshot_blob`, `started_at`, `state`) and tells the bot to stop. While it lasts every tool of the bot's is refused.
+`domain`, `screenshot_blob`, `started_at`, `state`) and tells the bot to stop. While it lasts every tool of the bot's is refused,
+and `browser_status` tells the bot only that the browser is with the person and why: the page's address, title, domain and
+pictures are left out for a bot, and whole for the person.
 The person acts with `browser.handover_action` (`{"kind": "click"|"type"|"key"|"scroll"|"navigate"|"refresh", ...}`; they may type a
 password), and each step answers with the page and a new picture and updates the card. `browser.handover_done` gives the browser
-back: the card says `done`, and the bot is told with a message in its queue. A handover is among what waits in `overview`
+back: the card says `done`, and the bot is told with a message in its queue. If the page cannot be settled or pictured then, the
+handover goes on as its card says, and the person says again that they are done. No handover outlives the daemon: when it starts,
+the cards that still say `waiting` are set to `closed` (`browser_recover`), as the card of a browser that ended by itself is. A handover is among what waits in `overview`
 (`kind: "handover"`) and in the notices that approvals have. What the person types is in no file but the profile.
 
 Followers get events of type `browser` (`{bot, action, browser}`; `opened`, `read`, `navigated`, `screenshot`,
@@ -4645,7 +4655,8 @@ standard input or from a handoff of the vault (`vault handoff`), never from an a
   the first answer a `refresh` asks for it. Below it a field (hidden as a password unless the person presses Hidden/Shown) with
   Type, the keys Enter and Tab, Refresh, Close browser and "I'm done". What is typed goes through `vault handoff` and
   `browser act <bot> type --handoff <id>`, so it is in no command line, and the field is emptied also when that failed.
-  A card that is `done` or `closed` says so and has nothing to press.
+  A card that is `done` or `closed` says so and has nothing to press. So does one that the chat still keeps as `waiting` once the
+  daemon said that the bot's browser is not in that handover (`browser.js` `handoverNow`; `handoverGone` in the web app).
 - **What is known of a browser** is kept once for all copies of the mod (`store.js` `browsers`): the follower hands every
   `browser` event to it, and the Work view asks `browser status` and `browser downloads` for the bot it looks at.
 - **The Work view and the Activity tab** (`work.js` `browserSection`: in what stands in place of a terminal, and as a "Browser"
@@ -4663,8 +4674,11 @@ standard input or from a handoff of the vault (`vault handoff`), never from an a
 
 `tests/browser.rs` runs the daemon against a real Chrome and a site on this machine, and passes with a note where there is no
 Chrome (`NIGHTHERD_CHROME_BIN` names one): the tools of every harness; a page that tells the bot to pay and to remember a rule; a
-sign-in by handover that outlives the browser; a risky click, and a yes for a button that the page swapped; uploads; a download and
-a picture; a handover from a paired device through the gateway. `scripts/bots.test.ts` has the card (clicks scaled to the page,
+sign-in by handover that outlives the browser; a risky click, and a yes for a button that the page swapped; uploads, and a yes
+that is not for a file rewritten to the same length or a field moved to another form; a handover whose page the bot is not told,
+that goes on when it cannot be finished, and whose card is closed by the next daemon; a download and
+a picture; a handover from a paired device through the gateway. `src/browser/cdp.rs` (unit) has stand-ins for a Chrome that ends
+at once: only one that names its sandbox is started without it. `scripts/bots.test.ts` has the card (clicks scaled to the page,
 typing without the text in a command, done, close), the Work view's browser, and the web app's card with what it asks of the gateway. `tests/connectors.rs` and `tests/review.rs` have a turn that read
 a page; `src/review.rs` (unit) the decisions.
 
@@ -4673,6 +4687,10 @@ a page; `src/review.rs` (unit) the decisions.
 - After a page was read, opening another address is not held back in the person's own turn, so an address can carry what the bot
   knows to a site. Only a turn that began outside asks before it opens a page.
 - The risk of a click is read from the element (its words, its form, its kind). A page that hides what a button does is not seen through.
+- An upload is checked against the bytes the person allowed just before Chrome is given the path. Chrome reads the file itself
+  after that, so a rewrite in that moment is not seen.
+- A bot that is deleted and made anew under the same name while a step for the old one was still on its way to the browser is
+  not told apart from the new one by that step.
 - The handover's picture is still: it is new after each thing the person does and on Refresh, not a live view, and scrolling
   and going to another address are the daemon's (`scroll`, `navigate`) but have no button yet.
 - The web app lists a handover in the bot's chat and over it, not under Approvals.

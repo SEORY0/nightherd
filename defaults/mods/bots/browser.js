@@ -28,6 +28,16 @@ export function handoverOf(value) {
   };
 }
 
+/**
+ * A handover's card as it stands now. `known` is what the store knows of the bot's browser. A card that still says it waits,
+ * while the browser is known not to be in that handover (it was closed, it ended, or the daemon started anew), is closed:
+ * there is nothing left to finish. Before the daemon said how the browser is, the card is as the chat keeps it.
+ */
+export function handoverNow(one, known) {
+  if (!one || one.state !== "waiting" || !known?.known || known.browser?.handover?.id === one.id) return one;
+  return { ...one, state: "closed" };
+}
+
 /** A browser as `browser status` and the `browser` events tell it. One that does not run has only that to say. */
 export function browserOf(value) {
   const one = value && typeof value === "object" && !Array.isArray(value) ? value : {};

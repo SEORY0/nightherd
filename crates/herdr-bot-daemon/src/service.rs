@@ -530,6 +530,7 @@ impl Service {
         service.sessions_recover();
         service.jobs_recover();
         service.stops_recover();
+        service.browser_recover();
         Ok(service)
     }
 
