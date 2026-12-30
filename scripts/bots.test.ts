@@ -11,6 +11,7 @@ import * as storeModule from "../defaults/mods/bots/store.js";
 import * as timelineModule from "../defaults/mods/bots/timeline.js";
 import * as cardsModule from "../defaults/mods/bots/cards.js";
 import * as routinesModule from "../defaults/mods/bots/routines.js";
+import * as channelsModule from "../defaults/mods/bots/channels.js";
 import * as composerModule from "../defaults/mods/bots/composer.js";
 
 const { clock, complete, fromChannel, fromRoom, hints, items, noticeOf, notices, runsApart, segments, sessionWord, squeeze, stopSaid, structured, typing, unread } = transcript as any;
@@ -908,7 +909,7 @@ test("a routine is made once its time makes sense", async () => {
   expect(s.calls).toContainEqual(["routine", "create", "ada", "Look", "--when=daily 09:00", "--no-fresh", "--no-quiet"]);
 });
 
-const { CAUSES, RUN_WORDS, STATE_WORDS, delivery, failing, lifetime, notification, outcome, ran, traits, triggerSaid } = routinesModule as any;
+const { CAUSES, RUN_WORDS, STATE_WORDS, channelOf, delivery, failing, lifetime, notification, outcome, ran, traits, triggerSaid } = routinesModule as any;
 
 test("a routine says what it follows, how long it goes on, where it reports, and that it keeps failing", () => {
   const rooms = [design], plain = { time_zone: "UTC", fresh: true, quiet: true, max_per_day: 300, retries: 1 };
@@ -1020,6 +1021,45 @@ test("the routines of a bot show each state, what they follow and their runs, an
   expect(s.calls.filter((call: string[]) => call[1] === "change")).toHaveLength(1);
 });
 
+test("a routine reports to a channel that is linked to its bot, and says whether that goes out by itself", async () => {
+  expect(["channel:eng", "channel:", "room:eng", "dm", undefined].map(channelOf)).toEqual(["eng", "", "", "", ""]);
+  expect([delivery("channel:eng"), delivery("channel:ops-2", [design])]).toEqual(["reports to the channel eng", "reports to the channel ops-2"]);
+  expect(traits({ ...morning, deliver_to: "channel:eng" })).toContain(" · reports to the channel eng · ");
+  expect(ran({ cause: "schedule", state: "done", delivered_to: "channel:eng", answer: "All **green**" })).toBe("schedule · done · to the channel eng · All green");
+  const link = (name: string, reader: object, notices = false) => ({ name, channel: name.toUpperCase(), reader, allow: ["U1"], owners: [], mention_only: false, notices, per_hour: 30 });
+  const channels = [{ id: "slack", messenger: "slack", state: "connected", links: [link("eng", { bot: "ada" }, true), link("ops", { bot: "bob" }), link("team", { room: "design" })] },
+    { id: "home", messenger: "telegram", state: "connected", links: [link("family", { bot: "ada" })] }];
+  const posts = { ...morning, id: "r-7", name: "Standup", deliver_to: "channel:gone", last_run: null };
+  const s = await open({ props: { bot: "ada" }, look: { channels, routines: [posts] }, answers: { "routine create": ok({}), routine: ok({}), "routine show": ok({ runs: [] }), "routine preview": ok({ next: ["x"], local: ["Mon 09:00"], time_zone: "UTC" }) } });
+  await s.click("bots-tab-routines");
+  await s.click("bots-routine-new");
+  const { page } = s.view;
+  page.prompt.type("Sum up the day");
+  page.when.type("weekdays 18:00");
+  await s.settle();
+  await s.click("bots-routine-more");
+  // Its own links of either messenger, beside its chat and its rooms: not another bot's, and not a room's.
+  const offered = () => ["dm", "room:design", "channel:eng", "channel:family", "channel:ops", "channel:team", "channel:gone"].map((to) => Boolean(find(s.draw(), `bots-routine-to-${to}`)));
+  expect(offered()).toEqual([true, true, true, true, false, false, false]);
+  expect(s.text("bots-routine-to-channel:eng")).toBe("Channel eng");
+  await s.click("bots-routine-to-channel:family");
+  expect(s.text("bots-routine-form")).toContain("Each report waits for your word before it goes out.");
+  await s.click("bots-routine-to-channel:eng");
+  expect(s.text("bots-routine-form")).toContain("it goes out by itself");
+  await s.click("bots-routine-create");
+  expect(s.calls).toContainEqual(["routine", "create", "ada", "Sum up the day", "--when=weekdays 18:00", "--deliver-to=channel:eng"]);
+  // One that reports to a link that is gone says so, keeps it as a choice, and is moved to one that is there.
+  await s.click("bots-routine-r-7");
+  expect(s.text()).toContain("reports to the channel gone");
+  await s.click("bots-routine-edit-r-7");
+  expect([page.form.to, page.form.more]).toEqual(["channel:gone", true]);
+  expect(offered()).toEqual([true, true, true, true, false, false, true]);
+  expect(s.text("bots-routine-form")).toContain("No channel named gone is linked to this bot");
+  await s.click("bots-routine-to-channel:eng");
+  await s.click("bots-routine-create");
+  expect(s.calls).toContainEqual(["routine", "change", "r-7", "--deliver-to=channel:eng"]);
+});
+
 test("the form of a routine has examples of each kind, bounds, and where its reports go", async () => {
   const preview = (args: string[]) => ok(args[2].startsWith("in ") ? { next: ["x"], local: ["Fri 2026-01-02 09:20"], once: true, event: false, time_zone: "UTC" } : { next: [], local: [], event: true, external: args[2].includes("."), time_zone: "UTC" });
   const s = await open({ props: { bot: "ada" }, answers: { "routine create": ok({}), "routine preview": preview } });
@@ -1126,7 +1166,8 @@ test("what a bot wants to post is shown as it is written and goes out only on a 
 test("channels show their links, who was not let in, and take a click twice before they are gone", async () => {
   const s = await open({ look: { channels: [slack] }, answers: { "channel allow": ok({}), "channel unlink": ok({}), "channel link": ok({}) } });
   await s.click("bots-channel-slack");
-  expect(textOf(find(s.draw(), "bots-link-eng"))).toBe("eng → @ada C1 · only from U1 · when the app is mentioned · 30 an hour at most Unlink");
+  expect(textOf(find(s.draw(), "bots-link-eng"))).toBe("eng → @ada C1 · only from U1 · 30 an hour at most Edit Unlink");
+  expect(s.text("bots-link-set-eng")).toBe("Files Mentions only answers what it missed up to 1h old · nothing read yet");
   await s.click("bots-turned-allow-slack-0");
   expect(s.calls).toContainEqual(["channel", "allow", "eng", "U1,U9"]);
   await s.click("bots-unlink-eng");
@@ -1150,7 +1191,139 @@ test("without a messenger the page says how to connect one, and asks for no toke
   expect(s.text()).toContain("Not connected to a messenger");
   s.look.channels = [{ ...slack, state: "error", error: "Slack says invalid_auth", links: [], turned_away: null }];
   await s.view.overview();
-  expect(s.text("bots-connection-slack")).toStartWith("slack cannot connect · Slack says invalid_auth");
+  expect(s.text("bots-connection-slack")).toStartWith("Slack cannot connect · Slack says invalid_auth");
+});
+
+const can = { threads: true, attachments: true, reactions: true, edits: true, backfill: true, cards: true };
+const telegram = {
+  id: "home", messenger: "telegram", state: "connected", error: null, capabilities: { ...can, backfill: false }, caught_up: null, turned_away: null,
+  links: [{ name: "family", channel: "-100200300", reader: { bot: "ada" }, allow: ["4242", "4343"], owners: ["4242"], mention_only: false, notices: true, per_hour: 30, cursor: "812", catch_up_s: 3600, allow_attachments: false }],
+};
+
+test("what a link and a connection are set to is said in a few words", () => {
+  const { MESSENGERS, SETUP, allowed, can: does, caught, messengerTitle, missed, secondsOf, span } = channelsModule as any;
+  expect(Object.keys(MESSENGERS).map((one) => [messengerTitle(one), SETUP[one]])).toEqual([["Slack", "nightherd-botd channel connect slack"], ["Telegram", "nightherd-botd channel connect telegram"]]);
+  expect([messengerTitle("matrix"), messengerTitle(undefined)]).toEqual(["matrix", ""]);
+  expect([does(can), does({ ...can, backfill: false, cards: false }), does(undefined)]).toEqual(["threads, files, reactions, edits, backfill, cards", "threads, files, reactions, edits", ""]);
+  expect([0, 45, 1800, 3600, 5400, 172800].map(span)).toEqual(["0", "45s", "30m", "1h", "90m", "2d"]);
+  expect(["0", "45", "30m", " 2h ", "1d", "soon", "1.5h", "-1h", ""].map(secondsOf)).toEqual([0, 45, 1800, 7200, 86400, null, null, null, null]);
+  expect([allowed(["U1"]), allowed(["U1", "U2", "U3", "U4", "U5"]), allowed([])]).toEqual(["only from U1", "only from U1, U2, U3 and 2 more", "from nobody"]);
+  expect(missed({ catch_up_s: 7200, cursor: "1700.1" })).toBe("answers what it missed up to 2h old · read to 1700.1");
+  expect(missed({ catch_up_s: 0, cursor: null })).toBe("answers nothing it missed · nothing read yet");
+  // A link of a daemon from before says neither, and a messenger without a history is not asked for one.
+  expect([missed({}), missed({ cursor: "812" }, false)]).toEqual(["answers what it missed up to 1h old · nothing read yet", "read to 812"]);
+  expect(caught(null)).toBe("");
+  expect(caught({ at: "2026-01-01T00:00:00Z", links: [] })).toMatch(/^Caught up .*: no link has been read yet, so nothing was missed$/);
+  expect(caught({ at: "2026-01-01T00:00:00Z", links: [{ link: "eng", recovered: 2, older: 1 }, { link: "ops", recovered: 0, older: 0 }, { link: "old", error: "Slack says not_in_channel" }] }))
+    .toEndWith(": eng 2 recovered, 1 too old to answer · ops 0 recovered · old could not be fetched: Slack says not_in_channel");
+});
+
+test("Slack and Telegram are shown each as what it is, with what it can do, and how to connect either", async () => {
+  const work = { ...slack, id: "work", capabilities: can, caught_up: { at: "2026-01-01T00:00:00Z", links: [{ link: "eng", recovered: 2, older: 1 }] }, turned_away: null };
+  const s = await open({ look: { channels: [work, telegram] }, answers: { "channel catch-up": ok({ connection: "work", backfill: true, last: null }), "channel disconnect": ok({ deleted: "home" }) } });
+  await s.click("bots-channel-work");
+  expect(s.text("bots-connection-head-work")).toBe("work · Slack connected · threads, files, reactions, edits, backfill, cards Catch up Link a channel Disconnect");
+  expect(s.text("bots-connection-head-home")).toBe("home · Telegram connected · threads, files, reactions, edits, cards Link a channel Disconnect");
+  expect(s.text("bots-caught-work")).toEndWith(": eng 2 recovered, 1 too old to answer");
+  // Only a messenger with a history is asked for what was missed.
+  expect([find(s.draw(), "bots-catch-up-home"), find(s.draw(), "bots-caught-home")]).toEqual([null, null]);
+  await s.click("bots-catch-up-work");
+  expect(s.calls).toContainEqual(["channel", "catch-up", "work"]);
+  // A link says who its owner is, whether files are taken, and how far it has read.
+  expect(s.text("bots-link-family")).toBe("family → @ada -100200300 · only from 4242, 4343 · 30 an hour at most Edit Unlink");
+  expect(s.text("bots-link-set-family")).toBe("Owner 4242 No files Routines report read to 812");
+  // Gone only at the second press.
+  await s.click("bots-disconnect-home");
+  expect(s.calls.some((call: string[]) => call[1] === "disconnect")).toBe(false);
+  await s.click("bots-sure-disconnect-home");
+  expect(s.calls).toContainEqual(["channel", "disconnect", "home"]);
+  // How to connect: both, a name for another of a kind, and where the tokens are. None is asked for here.
+  expect(s.text("bots-channel-setup")).toBe("nightherd-botd channel connect slack <a name for it> nightherd-botd channel connect telegram <a name for it>");
+  expect(s.text()).toContain("They are stored only in the vault");
+  expect(s.text()).toContain("This channel bot is separate from the Slack connector under Connectors");
+  expect(s.text()).not.toMatch(/xox[bp]-|xapp-/);
+  // A connection that is down is not asked to catch up.
+  s.look.channels = [{ ...work, state: "connecting" }];
+  await s.view.overview();
+  expect(find(s.draw(), "bots-catch-up-work").click).toBeUndefined();
+  // With nothing connected, both are offered as they are typed.
+  const none = await open();
+  await none.click("bots-new-channel");
+  expect(none.text("bots-channel-setup")).toBe("nightherd-botd channel connect slack nightherd-botd channel connect telegram");
+  expect(none.text()).toContain("Connect Slack or Telegram");
+});
+
+test("a link is made with its owners, files and catch-up, and changed in place with only what changed", async () => {
+  const s = await open({ look: { channels: [{ ...slack, capabilities: can, turned_away: null }, telegram] }, answers: { "channel link": ok({}), "channel link-update": ok({}) } });
+  await s.click("bots-channel-slack");
+  const { page } = s.view;
+  await s.click("bots-link-new-slack");
+  expect([page.form.files, page.form.edit]).toEqual([true, null]);
+  expect(s.text("bots-link-form")).toContain("Owners");
+  page.channel.type("C2");
+  page.allow.type("U1, U2");
+  await s.click("bots-reader-bot-ada");
+  // An owner is one of those who write, and the time is one the daemon reads.
+  page.owners.type("U7");
+  expect(find(s.draw(), "bots-link-create").click).toBeUndefined();
+  expect(s.text("bots-link-form")).toContain("U7 is not among who writes.");
+  page.owners.type("U1");
+  page.catchUp.type("soon");
+  expect(find(s.draw(), "bots-link-create").click).toBeUndefined();
+  expect(s.text("bots-link-form")).toContain("A time such as 30m, 1h or 1d.");
+  page.catchUp.type("2h");
+  await s.click("bots-link-files");
+  expect(s.text("bots-link-form")).toContain("Files that come with a message are left out.");
+  await s.click("bots-link-create");
+  expect(s.calls).toContainEqual(["channel", "link", "C2", "--on=slack", "--bot=ada", "--allow=U1,U2", "--owners=U1", "--catch-up=2h", "--no-attachments"]);
+  expect(find(s.draw(), "bots-link-form")).toBeNull();
+  // A room has no owner, and what is the daemon's own choice is not said. A group's id in Telegram begins with a dash.
+  await s.click("bots-link-new-home");
+  expect(find(s.draw(), "bots-link-catchUp")).toBeNull();
+  expect(s.text("bots-link-form")).not.toContain("Catch-up");
+  page.channel.type("--on=x");
+  page.allow.type("4242");
+  page.owners.type("4242");
+  await s.click("bots-reader-room-design");
+  expect(s.text("bots-link-form")).not.toContain("Owners");
+  expect(find(s.draw(), "bots-link-create").click).toBeUndefined();
+  page.channel.type("-100200301");
+  await s.click("bots-link-create");
+  expect(s.calls).toContainEqual(["channel", "link", "-100200301", "--on=home", "--room=design", "--allow=4242"]);
+
+  // Changing one: the form has what the link has, below it, and without where it is and who reads it.
+  await s.click("bots-link-edit-family");
+  expect([page.form.edit, page.allow.value(), page.owners.value(), page.form.files, page.form.notices, page.form.mentions]).toEqual(["family", "4242, 4343", "4242", false, true, false]);
+  expect(s.text("bots-link-form")).not.toContain("Who reads");
+  expect(s.text("bots-link-create")).toBe("Save");
+  // Nothing changed: nothing is asked of the daemon.
+  await s.click("bots-link-create");
+  expect(s.calls.some((call: string[]) => call[1] === "link-update")).toBe(false);
+  await s.click("bots-link-edit-family");
+  page.allow.type("4242, 4343, 4444");
+  page.owners.type("4242 4444");
+  await s.click("bots-link-files");
+  await s.click("bots-link-notices");
+  await s.click("bots-link-mentions");
+  await s.click("bots-link-create");
+  expect(s.calls).toContainEqual(["channel", "link-update", "family", "--allow=4242,4343,4444", "--owners=4242,4444", "--mention-only", "--no-notices", "--allow-attachments"]);
+  expect(find(s.draw(), "bots-link-form")).toBeNull();
+  // On Slack the time is changed too; said empty, nobody is an owner any more. A link of a daemon from before has an hour.
+  await s.click("bots-link-edit-eng");
+  expect([page.catchUp.value(), page.owners.value(), page.form.files]).toEqual(["1h", "", true]);
+  page.catchUp.type("0");
+  await s.click("bots-link-create");
+  expect(s.calls).toContainEqual(["channel", "link-update", "eng", "--catch-up=0"]);
+  s.look.channels = [{ ...slack, capabilities: can, turned_away: null, links: [{ ...slack.links[0], owners: ["U1"] }] }];
+  await s.view.overview();
+  await s.click("bots-link-edit-eng");
+  page.owners.type("");
+  await s.click("bots-link-create");
+  expect(s.calls).toContainEqual(["channel", "link-update", "eng", "--owners="]);
+  // Edit again closes it.
+  await s.click("bots-link-edit-eng");
+  await s.click("bots-link-edit-eng");
+  expect(find(s.draw(), "bots-link-form")).toBeNull();
 });
 
 // The default layout: the bots and the terminals are two views, with one button in each that leads to the other.

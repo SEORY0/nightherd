@@ -956,7 +956,7 @@ never lands in one they did not choose. A terminal that the person keeps as a ta
   agent in the person's own tabs is there too. Posts to a messenger, which have to be read whole, are only linked.
 - **Automations**: whether bots work while nobody looks (Phase 8), what bots suggest, each routine with its switch, and six routines
   to begin with. One that is chosen fills in the form and starts nothing.
-- **Channels**: the messengers, and what waits to go out (Phase 6).
+- **Channels**: the messengers, their links, and what waits to go out (Phase 6, Phase 26).
 - **Beside a chat** (`home-panel`): what the bot is for, its jobs and its routines; its memory; the changes and files of the folder it works in; and behind the
   gear all that can be changed about it. Beside a room is who is in it. It shows by itself where there is room for both, until the person says otherwise.
 
@@ -4415,8 +4415,8 @@ the paths it must leave to the network, and the token that goes in a header and 
 
 ## Phase 26: more of the messengers
 
-Channels (Phase 6) take a second messenger, files, changes to messages and what was missed. This is the daemon's part; the
-Channels page of the window is as it was.
+Channels (Phase 6) take a second messenger, files, changes to messages and what was missed, in the daemon and on the
+Channels page of the window.
 
 ### Telegram
 
@@ -4492,9 +4492,28 @@ bot's own when the report goes out.
 | has none | waits for the person like anything a bot posts unasked, with the reason; the run stays `dm` |
 | is gone, another bot's, or its connection is off | is in the bot's chat with a line that says why |
 
+### In the window
+
+The **Channels** page (`defaults/mods/bots/channels.js`) reads all of it from `channel.list` and types no token:
+
+- **A connection** has its messenger by name (Slack, Telegram), its state, and what it can do (`capabilities`: threads, files,
+  reactions, edits, backfill, cards). **Catch up** (`channel catch-up <id>`) is there for a messenger with a history to ask,
+  while it is connected, and how the last look went (`caught_up`) is below it. **Disconnect** takes two presses.
+- **A link** says who may write, its owners, whether files are taken, whether only mentions are read and whether routines
+  report there, how old a missed message may be, and how far it has read (`cursor`). **Edit** opens the form in place and
+  sends `channel link-update <name>` with only what was changed; `--owners=` said empty leaves nobody an owner.
+- **The form** of a new link has Owners (not for a room), Allow attachments (on) and Catch-up (`1h`; only where the
+  messenger has a history). It refuses an owner who may not write and a time the daemon would not read before it asks. A
+  channel's id may begin with one dash (a group in Telegram), never with two.
+- **How to connect** names both commands, says that tokens are stored only in the vault, and that the channel bot is not the
+  Slack connector of Phase 22.
+
+A routine's form (`routines.js`) offers under **Reports to** the channels linked to its bot (`channel:<link-name>`), of any
+messenger, and says whether a report goes out by itself (the link has `--notices`) or waits for the person. A target whose
+link is gone stays a choice until it is changed, with a line that says so. `scripts/bots.test.ts` covers the page and the form.
+
 ### Limits
 
-- The window's Channels page does not yet show Telegram, owners, catch-up or files.
 - A bot in a terminal at `edits` or `auto` cannot be linked.
 - A message that Telegram no longer holds (it keeps updates for about a day) is lost.
 - Run against stand-ins for Slack and Telegram on this machine (`tests/channels.rs`), not the real services.
@@ -4530,7 +4549,7 @@ bot's own when the report goes out.
 | **23** | Bots that work together: subagents on any harness with their approvals and questions in the chat of their bot, and a work tree that says what was started from what, so that a stop reaches all of it. `hand_off` gives another bot a whole job whose result shows where the work began; a question to the person from such work shows there too and is answered to the one that asked; a room is answered by what a bot says last (`skip_reply` for nothing); `@user` from a bot notifies the person; and the limit on chains holds for every message between bots. In the window: a card in the chat for each job, from its start to its report, with the way to its terminal or its details and a Stop; approval and question cards that say which subagent asks; cards for a job handed over and its result; "Addressed to you" in a room; and how subagents run, under Automations. |
 | **24** | Routines that bots make, with the window's tab, form and chat card: cron in the person's own time zone, `@every`, once at a time, and events from outside through an inbox that keeps each once and gathers them. A routine has an end or none, is quiet and in a session of its own unless said otherwise, reports where it was told to, and is paused after three failures in a row. A bot makes and changes its own routines when the person asks (`create_routine`, `change_routine`), with a card in the chat, and never from a run; a run has no standing permission to send or change anything. |
 | **25** | Remote access: a gateway that is off until the person turns it on and listens only on this machine, a private network or a tailnet; devices paired with a one-time code and a token of their own, revoked one by one; a fixed list of what a device may ask, with secrets and permissions left to the desktop; signed webhooks that begin routines; read cursors; a responsive web app (`web/`) built into the daemon; and the Remote page of the window for all of it. |
-| **26** | Messengers, the daemon's part: Telegram by the Bot API beside Slack; files, edits, deletes and reactions from outside; what was missed while the daemon was off, fetched or told; every turn from outside held at `ask` with its cards in the person's own chat, also for owners and for bots at `edits` or `auto`; and routines that report to a channel (`channel:<link>`). |
+| **26** | Messengers: Telegram by the Bot API beside Slack; files, edits, deletes and reactions from outside; what was missed while the daemon was off, fetched or told; every turn from outside held at `ask` with its cards in the person's own chat, also for owners and for bots at `edits` or `auto`; and routines that report to a channel (`channel:<link>`). |
 
 `nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.
