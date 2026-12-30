@@ -5,7 +5,7 @@
 
 import { autonomies, setFolder } from "./about.js";
 import { outgoing } from "./channels.js";
-import { cardSaid, richCard, routineOf, routineSaid } from "./cards.js";
+import { cardSaid, handoverCard, richCard, routineOf, routineSaid } from "./cards.js";
 import { connectCard, connectOf } from "./connectors.js";
 import { Choices } from "./choices.js";
 import { agentOf, askedBy, away, logo, worker } from "./coding.js";
@@ -68,7 +68,7 @@ export class Chat {
     const { host } = this, one = {
       id: m.id, at: m.at, text: m.text ?? "", steps: m.steps, state: m.outgoing && !(m.kind === "reply" && m.state === "failed") ? null : m.state, error: m.error,
       // What a timeline's entry carries: its files, the reactions to it, and what names it to react to, to edit and to delete.
-      entry: m.entry ?? null, files: m.files ?? [], reactions: m.reactions ?? [], reacts: Boolean(m.reacts), own: Boolean(m.own), edited: Boolean(m.edited), rich: m.rich, connect: connectOf(m.connect),
+      entry: m.entry ?? null, files: m.files ?? [], reactions: m.reactions ?? [], reacts: Boolean(m.reacts), own: Boolean(m.own), edited: Boolean(m.edited), rich: m.rich, connect: connectOf(m.connect), handover: m.handover ?? null,
     };
     // The person took it back: that there was one stays, and nothing of what it said.
     if (m.deleted) return { ...one, quiet: `${m.from === "user" ? "You" : this.name(m.from)} deleted a message` };
@@ -370,7 +370,7 @@ export class Chat {
     const editing = Boolean(one.entry) && host.editing?.entry === one.entry && host.editing.key === `${host.selected.kind}:${host.selected.id}`;
     const said = v_flex().flex_initial().min_w(0).when(mine, (el) => el.items_end()).when(!mine, (el) => el.items_start())
       .when(Boolean(faces && !mine && !up), (el) => el.child(div().px(12).pb(3).max_w(most).truncate().text_size(11.5).text_color(t.muted).child(one.label ?? bot?.name ?? `@${one.who}`)))
-      .child(editing ? this.editor(t, one, most) : one.connect ? connectCard(host, this.ui, t, one.id, one.connect, one.rich, most) : one.rich ? richCard(host, this.ui, t, one.id, one.rich, most, bot ?? host.item(host.selected)) : one.tools ? this.tools(t, one, most) : one.job ? this.job(t, one, most) : one.routine ? this.routine(t, one, most) : one.approval ? this.allowing(t, one, most) : one.draft ? draftCard(host, this.ui, t, draftOf(one.draft, host.selected.id), { width: most }) : one.choice ? this.choices.card(t, one, most) : one.card ? this.aside(t, one, most) : this.bubble(t, one, { up, down, most })).children(this.reactions(t, one)).children(this.foot(t, one));
+      .child(editing ? this.editor(t, one, most) : one.handover ? handoverCard(host, this.ui, t, one.id, one.handover, most) : one.connect ? connectCard(host, this.ui, t, one.id, one.connect, one.rich, most) : one.rich ? richCard(host, this.ui, t, one.id, one.rich, most, bot ?? host.item(host.selected)) : one.tools ? this.tools(t, one, most) : one.job ? this.job(t, one, most) : one.routine ? this.routine(t, one, most) : one.approval ? this.allowing(t, one, most) : one.draft ? draftCard(host, this.ui, t, draftOf(one.draft, host.selected.id), { width: most }) : one.choice ? this.choices.card(t, one, most) : one.card ? this.aside(t, one, most) : this.bubble(t, one, { up, down, most })).children(this.reactions(t, one)).children(this.foot(t, one));
     // Nothing to copy from what is no text.
     const beside = !one.tools && !one.approval && !one.draft && !one.job && !one.routine && !editing && (this.over === one.id || host.open.has(`steps-${one.id}`) || host.menus.open === `bots-react-${one.id}` || (Boolean(one.entry) && host.deleting === one.entry)) ? [this.actions(t, one)] : [];
     const face = faces && !mine ? [div().flex_none().w(28).child(down ? div() : bot ? avatar(this.ui, t, bot, "idle", 28, t.background) : h_flex().size(28).rounded(14).bg(card(t)).items_center().justify_center().child(this.ui.svg("mods/bots/chat.svg").size(14).text_color(t.muted)))] : [];

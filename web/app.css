@@ -996,6 +996,77 @@ textarea {
   border-left: 4px solid var(--ok);
 }
 
+.card-browser {
+  border-left: 4px solid var(--warn);
+}
+
+/* The page of a browser that a bot handed over: its picture is tapped where the page would be. */
+
+.handover-page {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--raised);
+}
+
+.handover-shot {
+  width: 100%;
+  height: auto;
+  max-height: none;
+  min-height: 6rem;
+  border-radius: 0;
+  cursor: crosshair;
+  touch-action: manipulation;
+}
+
+.handover-type {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.handover-type .field {
+  flex: 1;
+  min-width: 0;
+}
+
+.handover-note {
+  font-size: 0.8rem;
+}
+
+.card-browser > .actions:last-child {
+  justify-content: flex-end;
+}
+
+/* Over a chat: the bot's browser, while it is open. */
+
+.browser-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding: 0.45rem 0.8rem;
+  background: var(--raised);
+  border-bottom: 1px solid var(--line);
+  font-size: 0.88rem;
+}
+
+.browser-bar:empty {
+  display: none;
+}
+
+.browser-name {
+  font-weight: 600;
+}
+
+.browser-page {
+  flex: 1;
+  min-width: 6rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .card-foot,
 .actions {
   display: flex;

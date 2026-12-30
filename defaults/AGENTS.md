@@ -1276,7 +1276,12 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   form that is sent and every upload wait for the person at a card; a bot never types a password, a code or a card
   number: it calls `browser_handover`, the person does that part, and says when they are done. For the person:
   `nightherd-botd browser status|downloads|close <bot>`, `browser history <bot> [--limit N]`, `browser open <bot> <url>`,
-  `browser screenshot <bot> [--attach]` and `browser handover-done <bot>`.
+  `browser screenshot <bot> [--attach]`, `browser handover-done <bot>` and, in a browser that was handed over,
+  `browser act <bot> click <x> <y> | type [--submit] | key <key> | scroll <dy> | refresh` (what is typed is read from
+  standard input, never an argument). The handover shows as a card in the bot's chat, in the window and on a paired
+  device: the page's picture takes clicks, a field takes what is typed (hidden unless the person shows it), and
+  "I'm done" gives the browser back; the Activity tab beside a bot's chat and the Work view show its browser while it
+  is open, with what it downloaded.
   The person can add one as `.shared/harnesses/<id>.json` in the bots' home, such as
   `{"name": "Mine", "argv": ["mine"], "structured": {"protocol": "acp", "argv": ["mine", "acp"]}}`.
   A bot runs on any of them (`bot create <id> --harness <name>`), and `--driver structured|acp|terminal` says how:

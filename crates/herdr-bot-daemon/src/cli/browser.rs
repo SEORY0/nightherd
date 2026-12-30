@@ -3,6 +3,7 @@
 //! with the `browser_*` tools (`tool`).
 
 use super::*;
+use herdr_bot_daemon::vault::{Choice, Vault};
 
 pub(super) const HELP: &str = "\
 A bot's browser (a Chrome of its own, on a profile under .state/browser/<bot>/)
@@ -17,6 +18,19 @@ A bot's browser (a Chrome of its own, on a profile under .state/browser/<bot>/)
   browser screenshot <bot> [--attach]
                             a picture of the page, kept as a blob (blob open
                             <id> shows it); --attach puts it into the bot's chat
+  browser act <bot> <what>  one thing you do in a browser that the bot handed over
+                            to you; answers with the page and a new picture of
+                            it (screenshot_blob) and how large the page is on it
+                            (viewport). Only you; a bot is refused
+      click <x> <y>         at a point of the picture, in the page's own pixels
+      type [--submit]       what you type, read from standard input and never
+                            an argument: it may be a password. --submit presses
+                            Enter after it
+           [--handoff <id>] take it from a handoff instead (see vault handoff)
+      key <key>             Enter, Tab, Backspace, Delete, Escape, Space, an
+                            arrow, PageUp, PageDown, Home or End
+      scroll <dy>           down by so many pixels, or up
+      refresh               nothing but a new picture
   browser handover-done <bot>
                             you are done in a browser that the bot handed over
                             to you: it has it again, signed in where you signed
@@ -143,6 +157,63 @@ pub(super) fn run(context: &mut Context, action: &str, args: Vec<String>) -> Res
                     } else {
                         ""
                     }
+                )
+            })
+        }
+        "act" => {
+            let args = Args::parse(args, &["handoff"], &["submit"])?;
+            args.no_rest()?;
+            context.json |= args.switch("json");
+            let mut given = args.positional.iter().map(String::as_str);
+            let (Some(bot), Some(what)) = (given.next(), given.next()) else {
+                return usage("browser act needs <bot> and click, type, key, scroll or refresh");
+            };
+            let more: Vec<&str> = given.collect();
+            let number = |text: &str| match text.parse::<f64>() {
+                Ok(number) if number.is_finite() => Ok(number),
+                _ => usage(format!("{text:?} is not a number")),
+            };
+            if what != "type" && (args.value("handoff").is_some() || args.switch("submit")) {
+                return usage("--handoff and --submit go with type");
+            }
+            let action = match (what, more.as_slice()) {
+                ("click", [x, y]) => json!({ "kind": "click", "x": number(x)?, "y": number(y)? }),
+                ("key", [key]) => json!({ "kind": "key", "key": key }),
+                ("scroll", [dy]) => json!({ "kind": "scroll", "dy": number(dy)? }),
+                ("refresh", []) => json!({ "kind": "refresh" }),
+                ("type", []) => {
+                    // Never an argument: other programs can read those.
+                    let text = match args.value("handoff") {
+                        Some(id) => {
+                            // A bot is refused before it can take what was handed over.
+                            context.ask(&by_caller(Request::new("person.may")))?;
+                            let vault = Vault::new(&context.home, Choice::Auto);
+                            vault
+                                .handoff_take(id)
+                                .map_err(super::safety::handoff_failed)?
+                        }
+                        None => super::safety::secret("type into the page: ")?,
+                    };
+                    json!({ "kind": "type", "text": text, "submit": args.switch("submit") })
+                }
+                ("click", _) => return usage("browser act <bot> click <x> <y>"),
+                ("key", _) => return usage("browser act <bot> key <key>"),
+                ("scroll", _) => return usage("browser act <bot> scroll <dy>"),
+                ("refresh" | "type", _) => return usage(format!("nothing follows {what}")),
+                _ => {
+                    return usage(format!(
+                        "unknown action {what:?}: click, type, key, scroll or refresh"
+                    ));
+                }
+            };
+            let request = Request::new("browser.handover_action")
+                .with("bot", bot)
+                .with("action", action);
+            context.show(&request, |body| {
+                format!(
+                    "{}\npicture\t{}",
+                    place(body),
+                    word(&body["screenshot_blob"])
                 )
             })
         }

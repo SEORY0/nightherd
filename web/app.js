@@ -33,6 +33,9 @@
     routines: [],
     memory: { scope: "shared", facts: [], text: "", filter: "", loading: false },
     pending: [],
+    // By bot: its browser as the desktop last told it, and how large its page is on its picture.
+    browsers: {},
+    viewports: {},
     push: "unknown",
     error: "",
   };
@@ -365,6 +368,13 @@
         state.seen[conv] = Math.max(state.seen[conv] || 0, event.seq || 0);
         renderList();
         break;
+      // A bot's browser went somewhere, was handed over, given back or closed. The card of a handover follows by its own update.
+      case "browser":
+        if (!event.bot) break;
+        state.browsers[event.bot] = event.browser || null;
+        if (!event.browser || !event.browser.handover) delete state.viewports[event.bot];
+        if (open) renderBrowser();
+        break;
       default:
         break;
     }
@@ -454,6 +464,7 @@
     renderMessages(!quiet);
     renderLive();
     readSoon();
+    if (conv.startsWith("bot:")) loadBrowser(conv.slice(4));
   }
 
   async function loadOlder() {
@@ -770,6 +781,7 @@
     const send = h("button", { type: "submit", class: "btn primary" }, "Send");
     convEl = {
       head: h("div", { class: "conv-head" }),
+      browser: h("div", { class: "browser-bar" }),
       messages: h("div", { class: "messages", role: "log" }),
       live: h("div", { class: "live" }),
       pending: h("div", { class: "pending" }),
@@ -806,8 +818,9 @@
         send,
       ),
     );
-    fill(shell.conv, convEl.head, convEl.messages, convEl.live, form);
+    fill(shell.conv, convEl.head, convEl.browser, convEl.messages, convEl.live, form);
     renderConvHead();
+    renderBrowser();
     renderMessages(true);
     renderPending();
   }
@@ -1195,6 +1208,214 @@
     }
   }
 
+  // A bot's browser: how it is, and the page it handed over to the person
+
+  const BROWSER_WORDS = { waiting: ["Waiting for you", "warn"], active: ["Active", "ok"], closed: ["Closed", ""] };
+  const HANDOVER_WORDS = { waiting: ["Waiting for you", "warn"], done: ["Done", "ok"], closed: ["Closed", ""] };
+  // By handover: the field the person types into and the picture of the page. They stay while the chat is drawn anew,
+  // so that what is being typed is never lost, and the picture does not flicker.
+  const handovers = new Map();
+  // The bots whose browser something is being done to: one thing at a time.
+  const browsing = new Set();
+
+  async function inBrowser(bot, work) {
+    if (browsing.has(bot)) return;
+    browsing.add(bot);
+    try {
+      await work();
+    } catch (e) {
+      toast(e.message || String(e));
+    } finally {
+      browsing.delete(bot);
+    }
+  }
+
+  async function loadBrowser(bot) {
+    try {
+      state.browsers[bot] = (await api("browser.status", { bot })).browser || null;
+    } catch (_) {
+      // A desktop from before bots had browsers.
+      return;
+    }
+    if (state.conv === `bot:${bot}`) renderBrowser();
+  }
+
+  // The card of a handover as the desktop has it now, into the chat that shows it.
+  function handoverNow(handover) {
+    if (!handover || !handover.handover_id) return;
+    for (const entry of state.entries) {
+      const known = entry.body && entry.body.browser_handover;
+      if (known && known.handover_id === handover.handover_id) entry.body = Object.assign({}, entry.body, { browser_handover: handover });
+    }
+    renderMessages();
+  }
+
+  // One thing the person does in a browser that is theirs for now. The answer is the page as it is afterwards.
+  async function handoverAct(bot, action) {
+    const view = await api("browser.handover_action", { bot, action });
+    if (Array.isArray(view.viewport) && view.viewport[0] > 0 && view.viewport[1] > 0) state.viewports[bot] = view.viewport;
+    handoverNow(view.handover);
+    return view;
+  }
+
+  // Where on the page a tap on its picture is, in the page's own pixels.
+  function pagePoint(event, img, viewport) {
+    const box = img.getBoundingClientRect();
+    if (!viewport || !(box.width > 0 && box.height > 0)) return null;
+    const fx = (event.clientX - box.left) / box.width;
+    const fy = (event.clientY - box.top) / box.height;
+    if (!(fx >= 0 && fx <= 1 && fy >= 0 && fy <= 1)) return null;
+    const within = (value, most) => Math.min(most - 1, Math.max(0, Math.round(value)));
+    return { x: within(fx * viewport[0], viewport[0]), y: within(fy * viewport[1], viewport[1]) };
+  }
+
+  function handoverParts(handover) {
+    const bot = handover.bot;
+    let parts = handovers.get(handover.handover_id);
+    if (!parts) {
+      const input = h("input", { type: "password", class: "field handover-text", placeholder: "Type into the page", "aria-label": "Type into the page", autocomplete: "off", autocapitalize: "off", autocorrect: "off", spellcheck: "false", enterkeyhint: "send" });
+      const img = h("img", { class: "shot handover-shot", alt: "The page in the bot's browser. Tap where you would tap on it." });
+      parts = { input, img, shot: null, masked: true };
+      handovers.set(handover.handover_id, parts);
+      // A tap on the picture is a click on the page there. How large the page is the desktop says with every picture.
+      img.addEventListener("click", (event) =>
+        inBrowser(bot, async () => {
+          if (!state.viewports[bot]) await handoverAct(bot, { kind: "refresh" });
+          const at = pagePoint(event, img, state.viewports[bot]);
+          if (!at) throw new Error("The page's picture is not ready yet. Refresh and try again.");
+          await handoverAct(bot, { kind: "click", x: at.x, y: at.y });
+        }),
+      );
+      input.addEventListener("keydown", (event) => {
+        if (event.key !== "Enter" || event.isComposing) return;
+        event.preventDefault();
+        parts.enter();
+      });
+      // What was typed goes to the page and is gone from here, also when it could not be typed.
+      parts.type = (submit) =>
+        inBrowser(bot, async () => {
+          const text = input.value;
+          if (!text && !submit) return;
+          input.value = "";
+          await handoverAct(bot, text ? { kind: "type", text, submit: Boolean(submit) } : { kind: "key", key: "Enter" });
+        });
+      parts.enter = () => parts.type(true);
+    }
+    return parts;
+  }
+
+  function handoverCard(handover) {
+    const bot = handover.bot;
+    const state_ = HANDOVER_WORDS[handover.state] ? handover.state : "waiting";
+    const waits = state_ === "waiting";
+    const name = authorName(`bot:${bot}`);
+    const page = [handover.title, handover.domain || handover.url].filter(Boolean).join(" · ");
+    const title = waits ? "Browser needs you" : state_ === "done" ? `You gave ${name} its browser back` : "The browser was closed";
+    const head = [handover.reason ? h("p", null, handover.reason) : null, page ? h("p", { class: "muted url" }, page) : null];
+    if (!waits) {
+      handovers.delete(handover.handover_id);
+      return card("browser", title, head, h("div", { class: "actions" }, stateBadge(HANDOVER_WORDS[state_][0], HANDOVER_WORDS[state_][1])));
+    }
+    const parts = handoverParts(handover);
+    // The chat is drawn anew around the field: the person goes on typing where they were.
+    if (document.activeElement === parts.input) setTimeout(() => parts.input.focus(), 0);
+    if (handover.screenshot_blob && parts.shot !== handover.screenshot_blob) {
+      const before = parts.shot;
+      parts.shot = handover.screenshot_blob;
+      const pinned = nearBottom();
+      blobUrl(parts.shot)
+        .then((url) => {
+          if (parts.shot !== handover.screenshot_blob) return;
+          parts.img.src = url;
+          parts.img.classList.remove("missing");
+          if (pinned) toBottom();
+          // The picture before it is not kept: there is a new one after every step.
+          if (before && blobs.has(before)) {
+            blobs.get(before).then((old) => URL.revokeObjectURL(old), () => {});
+            blobs.delete(before);
+          }
+        })
+        .catch(() => parts.img.classList.add("missing"));
+    }
+    const mask = h("button", { type: "button", class: "btn ghost small", "aria-pressed": String(!parts.masked), title: parts.masked ? "What you type is hidden. Tap to show it." : "What you type is shown. Tap to hide it." }, parts.masked ? "Show" : "Hide");
+    mask.addEventListener("click", () => {
+      parts.masked = !parts.masked;
+      parts.input.setAttribute("type", parts.masked ? "password" : "text");
+      mask.textContent = parts.masked ? "Show" : "Hide";
+      mask.setAttribute("aria-pressed", String(!parts.masked));
+    });
+    const act = (action) => () => inBrowser(bot, () => handoverAct(bot, action));
+    const done = () =>
+      inBrowser(bot, async () => {
+        const told = await api("browser.handover_done", { bot });
+        parts.input.value = "";
+        handoverNow(told.handover || Object.assign({}, handover, { state: "done" }));
+        loadBrowser(bot);
+      });
+    const close = () =>
+      inBrowser(bot, async () => {
+        await api("browser.close", { bot });
+        parts.input.value = "";
+        handoverNow(Object.assign({}, handover, { state: "closed" }));
+        loadBrowser(bot);
+      });
+    return card(
+      "browser",
+      title,
+      head,
+      h("div", { class: "handover-page" }, parts.img),
+      h("div", { class: "handover-type" }, parts.input, mask, button("Send", () => parts.type(false), "small")),
+      h(
+        "div",
+        { class: "actions handover-keys" },
+        button("Enter", () => parts.enter(), "small"),
+        button("Tab", act({ kind: "key", key: "Tab" }), "small"),
+        button("Refresh", act({ kind: "refresh" }), "small"),
+      ),
+      h("p", { class: "muted handover-note" }, `What you tap and type here goes to the page alone. ${name} sees nothing of it, and goes on when you say you are done.`),
+      h("div", { class: "actions" }, button("Close browser", close, "danger"), button("I'm done", done, "primary")),
+    );
+  }
+
+  // Over the open chat of a bot whose browser is open: how it stands, and the way to end it. Nothing for one that is closed.
+  function renderBrowser() {
+    if (!convEl) return;
+    const conv = state.conv || "";
+    const bot = conv.startsWith("bot:") ? conv.slice(4) : null;
+    const browser = bot ? state.browsers[bot] : null;
+    if (!browser || !browser.running) return void fill(convEl.browser);
+    const [word, tone] = BROWSER_WORDS[browser.handover ? "waiting" : "active"];
+    const page = [browser.title, browser.domain].filter(Boolean).join(" · ");
+    fill(
+      convEl.browser,
+      h("span", { class: "browser-name" }, "Browser"),
+      stateBadge(word, tone),
+      h("span", { class: "muted browser-page" }, page),
+      browser.handover
+        ? button(
+            "I'm done",
+            () =>
+              inBrowser(bot, async () => {
+                const told = await api("browser.handover_done", { bot });
+                handoverNow(told.handover);
+                await loadBrowser(bot);
+              }),
+            "primary small",
+          )
+        : null,
+      button(
+        "Close browser",
+        () =>
+          inBrowser(bot, async () => {
+            await api("browser.close", { bot });
+            if (browser.handover) handoverNow(Object.assign({}, browser.handover, { state: "closed" }));
+            await loadBrowser(bot);
+          }),
+        "small",
+      ),
+    );
+  }
+
   function entryView(entry) {
     const body = entry.body || {};
     const mine = entry.author === "user";
@@ -1212,6 +1433,8 @@
       case "tool":
         return wrap(h("div", { class: `tool tool-${body.status || "running"}` }, h("span", { class: "tool-name" }, body.name || "tool"), h("span", { class: "muted" }, body.status === "running" ? "running…" : body.status || "")), "note");
       case "card": {
+        // A browser that the bot handed over: the page, and what the person does there.
+        if (body.browser_handover && body.browser_handover.handover_id) return wrap(handoverCard(body.browser_handover), "wide");
         const rich = richCard(body);
         return rich ? wrap(rich, "wide") : null;
       }

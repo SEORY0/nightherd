@@ -13,6 +13,7 @@ import * as cardsModule from "../defaults/mods/bots/cards.js";
 import * as routinesModule from "../defaults/mods/bots/routines.js";
 import * as channelsModule from "../defaults/mods/bots/channels.js";
 import * as composerModule from "../defaults/mods/bots/composer.js";
+import * as browserModule from "../defaults/mods/bots/browser.js";
 
 const { clock, complete, fromChannel, fromRoom, hints, items, noticeOf, notices, runsApart, segments, sessionWord, squeeze, stopSaid, structured, typing, unread } = transcript as any;
 const { client, places } = clientModule as any;
@@ -43,6 +44,7 @@ function element(): any {
     return (...args: any[]) => {
       if (method === "id") node.id = args[0];
       if (method === "on_click") node.click = args[0];
+      if (method === "on_mouse_down") node.press = args[1];
       if (method === "on_hover") node.point = args[0];
       if (method === "on_drop") node.drop = args[0];
       if (method === "w") node.w = args[0];
@@ -5848,4 +5850,451 @@ test("the web app is a whole shell that keeps nothing a device asked for, and se
   expect(app).not.toMatch(/[?&](token|access_token|auth|key)=/i);
   // The code of a pairing address is taken out of the address bar once it was read.
   expect(app).toMatch(/history\.replaceState/);
+});
+
+// A bot's browser: the card of a handover in its chat, the Work view, and the web app of a paired device.
+
+const SHOT = `b-${"a".repeat(64)}`, SHOT2 = `b-${"b".repeat(64)}`;
+const handed = (more: object = {}) => ({ handover_id: "h-1", bot: "ada", reason: "Sign in to the shop", url: "https://shop.example/login?next=cart", title: "Sign in", domain: "shop.example", screenshot_blob: SHOT, started_at: WHEN, state: "waiting", ...more });
+const handoverEntry = (seq: number, id: string, more: object = {}) => entryOf(seq, id, "bot:ada", "card", { card: { kind: "handoff", to: "you", what: "Ada needs you in its browser, at shop.example: Sign in to the shop" }, browser_handover: handed(more) });
+const surfing = (more: object = {}) => ({ bot: "ada", running: true, headed: false, sandboxed: true, pid: 7, url: "https://shop.example/login", title: "Sign in", domain: "shop.example", last_screenshot: SHOT, handover: null, opened_at: WHEN, last_action_at: WHEN, ...more });
+
+test("a browser, its handover and what the person does there are read as the daemon says them, and a press on the picture is a point of the page", () => {
+  const { actArgs, browserOf, browserSaid, downloadsOf, handoverOf, pointAt, viewOf } = browserModule as any;
+  // The card: only what such a card has, and null for what is none.
+  expect(handoverOf(handed())).toEqual({ id: "h-1", bot: "ada", reason: "Sign in to the shop", url: "https://shop.example/login?next=cart", title: "Sign in", domain: "shop.example", shot: SHOT, at: WHEN, state: "waiting" });
+  expect(handoverOf(handed({ state: "done", screenshot_blob: "../../etc/passwd" }))).toMatchObject({ state: "done", shot: null });
+  for (const none of [null, "h-1", [], {}, { handover_id: "" }, { bot: "ada" }]) expect(handoverOf(none)).toBeNull();
+  // How a browser stands.
+  expect(browserOf(null)).toMatchObject({ running: false, key: "closed", handover: null });
+  expect(browserOf(surfing())).toMatchObject({ running: true, key: "active", title: "Sign in", domain: "shop.example", shot: SHOT });
+  expect(browserOf(surfing({ handover: handed() }))).toMatchObject({ key: "waiting", handover: { id: "h-1", reason: "Sign in to the shop" } });
+  // One that does not run waits for nobody, whatever else is said of it.
+  expect(browserOf(surfing({ running: false, handover: handed() }))).toMatchObject({ key: "closed", handover: null });
+  // In words: nothing to show while it is closed and downloaded nothing.
+  expect(browserSaid(browserOf(null), [])).toMatchObject({ shows: false, badge: "Closed", files: "" });
+  expect(browserSaid(browserOf(surfing()), [])).toMatchObject({ shows: true, badge: "Active", waits: false, title: "Sign in", domain: "shop.example" });
+  expect(browserSaid(browserOf(surfing({ handover: handed() })), [])).toMatchObject({ shows: true, badge: "Waiting for you", waits: true, reason: "Sign in to the shop" });
+  const files = downloadsOf([{ name: "a.pdf", size: 10, path: "/d/a.pdf", modified_at: WHEN }, { name: "b.csv", size: 2 }, { name: "c.txt" }, { name: "d.zip" }, { size: 3 }, null]);
+  expect(files.map((file: any) => file.name)).toEqual(["a.pdf", "b.csv", "c.txt", "d.zip"]);
+  expect(browserSaid(browserOf(null), files)).toMatchObject({ shows: true, badge: "Closed", title: "", files: "4 downloads: a.pdf, b.csv, c.txt and 1 more" });
+  expect(browserSaid(browserOf(null), files.slice(0, 1)).files).toBe("1 download: a.pdf");
+
+  // A press on the picture, drawn half as large as the page is: the point is in the page's own pixels.
+  expect(pointAt({ x: 320, y: 180 }, { width: 640, height: 360 }, [1280, 720])).toEqual({ x: 640, y: 360 });
+  expect(pointAt({ x: 0, y: 0 }, { width: 640, height: 360 }, [1280, 720])).toEqual({ x: 0, y: 0 });
+  // The far corner is still on the page.
+  expect(pointAt({ x: 640, y: 360 }, { width: 640, height: 360 }, [1280, 720])).toEqual({ x: 1279, y: 719 });
+  expect(pointAt({ x: 100, y: 50 }, { width: 400, height: 200 }, { width: 1000, height: 500 })).toEqual({ x: 250, y: 125 });
+  // Beside the picture, or without knowing how large the page is, there is no point.
+  for (const none of [pointAt({ x: -1, y: 5 }, { width: 640, height: 360 }, [1280, 720]), pointAt({ x: 5, y: 361 }, { width: 640, height: 360 }, [1280, 720]), pointAt({ x: 5, y: 5 }, { width: 640, height: 360 }, null), pointAt({ x: 5, y: 5 }, { width: 0, height: 0 }, [1280, 720]), pointAt(undefined, { width: 640, height: 360 }, [1280, 720])]) expect(none).toBeNull();
+
+  // The commands: the daemon's own words for each, and what is typed is in none of them.
+  expect(actArgs("ada", { kind: "click", x: 640, y: 360 })).toEqual(["browser", "act", "ada", "click", "640", "360"]);
+  expect(actArgs("ada", { kind: "key", key: "Tab" })).toEqual(["browser", "act", "ada", "key", "Tab"]);
+  expect(actArgs("ada", { kind: "scroll", dy: -300 })).toEqual(["browser", "act", "ada", "scroll", "-300"]);
+  expect(actArgs("ada", { kind: "refresh" })).toEqual(["browser", "act", "ada", "refresh"]);
+  expect(actArgs("ada", { kind: "type", text: "hunter2", submit: true }, "f".repeat(32))).toEqual(["browser", "act", "ada", "type", "--handoff", "f".repeat(32), "--submit"]);
+  expect(actArgs("ada", { kind: "type", text: "hunter2" })).toBeNull();
+  expect(actArgs("ada", { kind: "navigate", url: "https://x.example" })).toBeNull();
+  expect(viewOf({ handover: handed({ screenshot_blob: SHOT2 }), viewport: [1280, 720] })).toMatchObject({ handover: { shot: SHOT2 }, viewport: [1280, 720] });
+  expect(viewOf({ viewport: [0, 0] }).viewport).toBeNull();
+
+  // In the chat the card is the bot's own, with the handover on it.
+  const line = opened(leaf([toBot(1, "Buy it"), handoverEntry(2, "e-2")]));
+  expect(shown(line, "ada")[1]).toMatchObject({ kind: "reply", from: "ada", handover: { id: "h-1", state: "waiting", shot: SHOT } });
+  apply(line, { cursor: "r-1", conv: "bot:ada", at: WHEN, ...changed("e-2", { browser_handover: handed({ state: "done" }) }) });
+  expect(shown(line, "ada")[1].handover.state).toBe("done");
+  // A picture that the bot took of a page is a file of its chat as any other, and is drawn as the image it is.
+  const picture = { id: SHOT, name: "shop.example.png", mime: "image/png", bytes: 20480, width: 1280, height: 720 };
+  apply(line, { cursor: "r-2", conv: "bot:ada", at: WHEN, ...added(entryOf(3, "e-3", "bot:ada", "attachment", { attachments: [picture], source: "browser", url: "https://shop.example/cart" })) });
+  expect(shown(line, "ada")[2]).toMatchObject({ kind: "reply", from: "ada", text: "", files: [picture] });
+  expect((composerModule as any).pictured(picture)).toBe(true);
+  expect((composerModule as any).fit(picture, 420)).toEqual({ width: 420, height: 236 });
+  // What happens to a browser is no entry of the chat.
+  expect(apply(line, { cursor: "r-3", conv: "bot:ada", at: WHEN, type: "browser", bot: "ada", action: "opened", browser: surfing() })).toBe(false);
+});
+
+/** A daemon whose bot handed its browser over: what it answers to each thing the person does there. */
+function browsing(more: Record<string, any> = {}) {
+  const view = (shot = SHOT2) => ok({ bot: "ada", handover: handed({ screenshot_blob: shot, title: "Your cart" }), url: "https://shop.example/cart", title: "Your cart", domain: "shop.example", screenshot_blob: shot, viewport: [1280, 720] });
+  return {
+    "browser act": () => view(), "browser status": ok({ bot: "ada", browser: surfing({ handover: handed() }) }), "browser downloads": ok({ bot: "ada", dir: "/d", downloads: [] }),
+    "browser handover-done": ok({ bot: "ada", returned: { url: "https://shop.example/cart", title: "Your cart", domain: "shop.example", screenshot_blob: SHOT2 }, handover: handed({ state: "done" }) }),
+    "browser close": ok({ bot: "ada", closed: true }),
+    "blob view": (args: string[]) => ok({ path: `data/bots-images/${args[2].slice(2)}.png`, blob: { id: args[2], mime: "image/png", width: 1280, height: 720 } }),
+    "vault handoff": (args: string[]) => args.includes("--cancel") ? ok({ cancelled: true }) : ok({ id: HANDOFF, path: HANDED }),
+    ...more,
+  };
+}
+
+test("a handover's card shows the page in the bot's chat, and takes the person's clicks, what they type, and their word that they are done", async () => {
+  const d = timelines([toBot(1, "Buy the tea")]);
+  const s = await open({ props: { bot: "ada" }, answers: { ...d.answers, ...browsing() } });
+  await d.follow(s);
+  await d.happen(s, added(handoverEntry(2, "e-2")), { type: "browser", bot: "ada", action: "handover_started", browser: surfing({ handover: handed() }) });
+  // Why, where, and that nothing done here is the bot's to see.
+  const said = s.text("bots-handover-e-2");
+  expect(said).toStartWith("Browser needs you Waiting for you Sign in to the shop Sign in · shop.example");
+  expect(said).toContain("Enter Tab Refresh Close browser I'm done");
+  expect(said).toContain("What you click and type here goes to the page alone: Ada sees nothing of it, and goes on when you say you are done.");
+  // The picture is the blob that the daemon copied for the window, as large as the page is.
+  expect(s.calls).toContainEqual(["blob", "view", SHOT, "--app-home", "/home/me/.config/nightherd"]);
+  const shot = () => find(s.draw(), "bots-handover-shot-e-2");
+  expect(shot().children[0].src).toBe(`data/bots-images/${"a".repeat(64)}.png`);
+  expect(shot().w / shot().h).toBeCloseTo(1280 / 720, 1);
+  // The event said how the browser is, for every copy of the mod.
+  expect(s.view.store.browser("ada").browser).toMatchObject({ key: "waiting", handover: { id: "h-1" } });
+
+  // A press on the picture: how large the page is is asked first, and the click is at that point of the page.
+  s.calls.length = 0;
+  shot().press({ button: "left", local_position: { x: shot().w / 2, y: shot().h / 4 }, bounds: { x: 0, y: 0, width: shot().w, height: shot().h } }, s.cx);
+  await s.settle();
+  expect(s.calls.filter((call: string[]) => call[0] === "browser")).toEqual([["browser", "act", "ada", "refresh"], ["browser", "act", "ada", "click", "640", "180"]]);
+  // The card follows what the daemon answered: the page it is on now, and its new picture.
+  expect(s.text("bots-handover-page-e-2")).toBe("Your cart · shop.example");
+  expect(shot().children[0].src).toBe(`data/bots-images/${"b".repeat(64)}.png`);
+  // The next press needs no other look first.
+  s.calls.length = 0;
+  shot().press({ button: "left", local_position: { x: 0, y: 0 } }, s.cx);
+  await s.settle();
+  expect(s.calls.filter((call: string[]) => call[0] === "browser")).toEqual([["browser", "act", "ada", "click", "0", "0"]]);
+
+  // What is typed is hidden unless the person says otherwise, and goes through a file of their own: it is in no command.
+  expect(s.view.browserText.masked).toBe(true);
+  expect(s.text("bots-handover-mask-e-2")).toBe("Hidden");
+  await s.click("bots-handover-mask-e-2");
+  expect([s.view.browserText.masked, s.text("bots-handover-mask-e-2")]).toEqual([false, "Shown"]);
+  await s.click("bots-handover-mask-e-2");
+  expect(s.view.browserText.masked).toBe(true);
+  s.calls.length = 0;
+  s.view.browserText.type("hunter2-made-up");
+  await s.click("bots-handover-type-e-2");
+  expect(s.written).toEqual([[HANDED, "hunter2-made-up", ""]]);
+  expect(s.calls).toContainEqual(["vault", "handoff"]);
+  expect(s.calls).toContainEqual(["browser", "act", "ada", "type", "--handoff", HANDOFF]);
+  expect(JSON.stringify(s.calls)).not.toContain("hunter2");
+  expect(s.view.browserText.value()).toBe("");
+  // Enter in the field types it with Enter after it.
+  s.view.browserText.type("123456");
+  s.view.browserText.emit("submit", {}, s.cx);
+  await s.settle();
+  expect(s.calls).toContainEqual(["browser", "act", "ada", "type", "--handoff", HANDOFF, "--submit"]);
+  expect(JSON.stringify(s.calls)).not.toContain("123456");
+  // With nothing in the field, the button types nothing.
+  s.calls.length = 0;
+  await s.click("bots-handover-type-e-2");
+  expect(s.calls).toEqual([]);
+  // The keys and a new picture.
+  await s.click("bots-handover-key-enter-e-2");
+  await s.click("bots-handover-key-tab-e-2");
+  await s.click("bots-handover-refresh-e-2");
+  expect(s.calls.filter((call: string[]) => call[0] === "browser")).toEqual([["browser", "act", "ada", "key", "Enter"], ["browser", "act", "ada", "key", "Tab"], ["browser", "act", "ada", "refresh"]]);
+
+  // Done: the daemon is told, and the card says what became of it, with nothing left to press.
+  s.calls.length = 0;
+  await s.click("bots-handover-done-e-2");
+  expect(s.calls).toContainEqual(["browser", "handover-done", "ada"]);
+  await d.happen(s, changed("e-2", { browser_handover: handed({ state: "done", title: "Your cart" }) }), { type: "browser", bot: "ada", action: "handover_done", browser: surfing({ title: "Your cart" }) });
+  expect(s.text("bots-handover-e-2")).toBe("You gave Ada its browser back Sign in to the shop Your cart · shop.example");
+  for (const id of ["bots-handover-shot-e-2", "bots-handover-done-e-2", "bots-handover-close-e-2", "bots-handover-type-e-2"]) expect(find(s.draw(), id)).toBeNull();
+  expect(s.view.store.browser("ada").browser).toMatchObject({ key: "active", handover: null });
+  expect(s.view.store.browser("ada").viewport).toBeNull();
+});
+
+test("a handover is ended by closing the browser, a failure is said, and what could not be typed is not left behind", async () => {
+  const d = timelines([toBot(1, "Buy the tea"), handoverEntry(2, "e-2")]);
+  let fails = true;
+  const s = await open({ props: { bot: "ada" }, answers: { ...d.answers, ...browsing({ "browser act": () => fails ? no("invalid", "the browser of ada is not handed over to you") : ok({}) }) } });
+  await d.follow(s);
+  expect(s.text("bots-handover-e-2")).toContain("Browser needs you");
+  // The daemon refuses: it is said, the secret is out of the field, and the file it was written to is taken back.
+  s.view.browserText.type("made-up-pass");
+  await s.click("bots-handover-type-e-2");
+  expect(s.view.notice).toMatchObject({ text: "the browser of ada is not handed over to you", bad: true });
+  expect(s.view.browserText.value()).toBe("");
+  expect(s.calls.at(-1)).toEqual(["vault", "handoff", "--cancel", HANDOFF]);
+  expect(JSON.stringify(s.calls)).not.toContain("made-up-pass");
+  // A press that finds no page says so, and clicks nowhere.
+  fails = false;
+  s.calls.length = 0;
+  find(s.draw(), "bots-handover-shot-e-2").press({ button: "left", local_position: { x: 5, y: 5 } }, s.cx);
+  await s.settle();
+  expect(s.calls.filter((call: string[]) => call[0] === "browser")).toEqual([["browser", "act", "ada", "refresh"]]);
+  expect(s.view.notice.text).toBe("The page's picture is not ready yet. Press Refresh and try again.");
+
+  // Close: the browser ends, and the card says so once the daemon did.
+  await s.click("bots-handover-close-e-2");
+  expect(s.calls).toContainEqual(["browser", "close", "ada"]);
+  await d.happen(s, changed("e-2", { browser_handover: handed({ state: "closed" }) }), { type: "browser", bot: "ada", action: "closed", browser: { bot: "ada", running: false } });
+  expect(s.text("bots-handover-e-2")).toBe("The browser was closed Sign in to the shop Sign in · shop.example");
+  expect(find(s.draw(), "bots-handover-done-e-2")).toBeNull();
+  expect(s.view.store.browser("ada").browser.key).toBe("closed");
+});
+
+test("the Work view shows a bot's browser while there is one: how it stands, the page, what it downloaded, and the person's ways out", async () => {
+  let status: any = { bot: "ada", running: false }, files: any[] = [];
+  const answers = browsing({ "browser status": () => ok({ bot: "ada", browser: status }), "browser downloads": () => ok({ bot: "ada", dir: "/d", downloads: files }) });
+  const last = { from: "ada", text: "Done.", at: new Date(Date.now() + 60000).toISOString() };
+  const w = await shell({ look: { bots: [{ ...ada, last }, bob] }, terminals: [ofBot("ada", "t1", "idle")], data: chat("ada"), answers });
+  await w.press("foot", "bots-switch");
+  expect(w.data.get("bots.watch")).toMatchObject({ bot: "ada" });
+  const fresh = async () => { w.globals.everyone.browser("ada").stale = true; await w.later(); };
+  // Closed, and nothing downloaded: nothing of it shows.
+  await fresh();
+  expect(w.calls).toContainEqual(["browser", "status", "ada"]);
+  expect(find(w.parts.over.draw(), "bots-browser")).toBeNull();
+  expect(find(w.parts.work.draw(), "bots-work-browser")).toBeNull();
+
+  // Open: its badge, the page and where it is, a small picture, and what the person can do. Nothing to say they are done with.
+  status = surfing();
+  await fresh();
+  expect(w.text("over", "bots-browser")).toBe("Browser Active Sign in shop.example Refresh Close browser");
+  expect(find(w.parts.over.draw(), "bots-browser-shot").children[0].src).toBe(`data/bots-images/${"a".repeat(64)}.png`);
+  expect(find(w.parts.over.draw(), "bots-browser-done")).toBeNull();
+  expect(w.text("work", "bots-work-browser")).toBe("Browser");
+  // Refresh asks the daemon again, and does nothing to a page that the bot drives.
+  w.calls.length = 0;
+  await w.press("over", "bots-browser-refresh");
+  expect(w.calls.filter((call: string[]) => call[0] === "browser").map((call: string[]) => call[1]).sort()).toEqual(["downloads", "status"]);
+
+  // Handed over: it waits for the person, who can say they are done from here, or open the page in its chat.
+  status = surfing({ handover: handed() });
+  files = [{ name: "invoice.pdf", size: 1200, path: "/d/invoice.pdf", modified_at: WHEN }, { name: "tea.csv", size: 80, path: "/d/tea.csv", modified_at: WHEN }];
+  await fresh();
+  expect(w.text("over", "bots-browser")).toBe("Browser Waiting for you Sign in shop.example It needs you there: Sign in to the shop 2 downloads: invoice.pdf, tea.csv Open the page in its chat Refresh I'm done Close browser");
+  expect(w.text("work", "bots-work-browser")).toBe("Browser needs you");
+  // A new picture of a page that is the person's for now.
+  w.calls.length = 0;
+  await w.press("over", "bots-browser-refresh");
+  expect(w.calls).toContainEqual(["browser", "act", "ada", "refresh"]);
+  status = surfing();
+  await w.press("over", "bots-browser-done");
+  expect(w.calls).toContainEqual(["browser", "handover-done", "ada"]);
+  expect(w.text("over", "bots-browser")).toStartWith("Browser Active");
+
+  // An event says it before the next look does: every part draws from the same.
+  w.globals.everyone.browsed({ type: "browser", bot: "ada", action: "handover_started", browser: surfing({ handover: handed({ reason: "Type the code" }) }) });
+  expect(w.text("over", "bots-browser")).toContain("Waiting for you");
+  expect(w.text("over", "bots-browser")).toContain("It needs you there: Type the code");
+  // Closed from here: only what it downloaded is left to say, with nothing to press.
+  status = { bot: "ada", running: false };
+  await w.press("over", "bots-browser-close");
+  expect(w.calls).toContainEqual(["browser", "close", "ada"]);
+  expect(w.text("over", "bots-browser")).toBe("Browser Closed 2 downloads: invoice.pdf, tea.csv");
+  expect(find(w.parts.work.draw(), "bots-work-browser")).toBeNull();
+  // Beside the bot's chat, under Activity: the same, with the picture under the words, and gone with the browser.
+  expect(w.text("panel", "bots-browser")).toBe("Browser Closed 2 downloads: invoice.pdf, tea.csv");
+  status = surfing({ handover: handed() });
+  files = [];
+  await fresh();
+  await w.later();
+  expect(w.text("panel", "bots-browser")).toBe("Browser Waiting for you Sign in shop.example It needs you there: Sign in to the shop Refresh I'm done Close browser");
+  expect(find(w.parts.panel.draw(), "bots-browser-shot").children[0].src).toBe(`data/bots-images/${"a".repeat(64)}.png`);
+  status = { bot: "ada", running: false };
+  await w.press("panel", "bots-browser-close");
+  expect(find(w.parts.panel.draw(), "bots-browser")).toBeNull();
+  // The first page lists a browser that waits, and leads to its chat.
+  const home = await open({ look: { waiting: [{ kind: "handover", id: "h-1", bot: "ada", title: "browser", text: "Sign in to the shop", at: WHEN }] }, answers });
+  expect(home.text("bots-need-h-1")).toContain("Ada needs you in its browser Sign in to the shop");
+  await home.click("bots-need-look-h-1");
+  expect(home.view.selected).toMatchObject({ kind: "bot", id: "ada" });
+});
+
+/** As much of a page as the web app draws on: elements with their text, attributes and listeners, and nothing of a layout. */
+function webPage() {
+  class Node {
+    nodeType = 1; children: any[] = []; parent: any = null; attrs: Record<string, string> = {}; on: Record<string, Function[]> = {}; style: Record<string, string> = {}; dataset: Record<string, string> = {};
+    className = ""; value = ""; disabled = false; src = ""; box = { left: 0, top: 0, width: 0, height: 0 }; scrollTop = 0; scrollHeight = 0; clientHeight = 0;
+    constructor(public tag: string, public said = "") { if (tag === "#text") this.nodeType = 3; }
+    get classList() {
+      const names = () => this.className.split(/\s+/).filter(Boolean), set = (all: string[]) => { this.className = all.join(" "); };
+      return { add: (name: string) => set([...new Set([...names(), name])]), remove: (name: string) => set(names().filter((one) => one !== name)), contains: (name: string) => names().includes(name), toggle: (name: string, on: boolean) => set(on ? [...new Set([...names(), name])] : names().filter((one) => one !== name)) };
+    }
+    setAttribute(name: string, value: string) { this.attrs[name] = String(value); if (name === "src") this.src = String(value); }
+    getAttribute(name: string) { return this.attrs[name] ?? null; }
+    removeAttribute(name: string) { delete this.attrs[name]; }
+    addEventListener(name: string, f: Function) { (this.on[name] ??= []).push(f); }
+    append(...nodes: any[]) {
+      for (const one of nodes) {
+        const node = typeof one === "string" ? new Node("#text", one) : one;
+        if (node.parent) node.parent.children = node.parent.children.filter((child: any) => child !== node);
+        node.parent = this;
+        this.children.push(node);
+      }
+    }
+    replaceChildren(...nodes: any[]) { for (const child of this.children) child.parent = null; this.children = []; this.append(...nodes); }
+    remove() { if (this.parent) this.parent.children = this.parent.children.filter((child: any) => child !== this); this.parent = null; }
+    get textContent(): string { return this.nodeType === 3 ? this.said : this.children.map((child) => child.textContent).filter(Boolean).join(" "); }
+    set textContent(text: string) { this.replaceChildren(...(text ? [text] : [])); }
+    getBoundingClientRect() { return this.box; }
+    focus() {} requestSubmit() {}
+    /** What a person's tap or key does: every listener, with the element as the one it is on. */
+    async fire(name: string, event: object = {}) {
+      for (const f of this.on[name] ?? []) await f({ currentTarget: this, target: this, preventDefault() {}, ...event });
+      await new Promise((done) => setTimeout(done, 5));
+    }
+    all(): any[] { return [this, ...this.children.flatMap((child) => child.all())]; }
+    /** The elements of a class, and one by what it says. */
+    of(name: string) { return this.all().filter((one) => one.classList.contains(name)); }
+    saying(text: string, tag = "button") { return this.all().find((one) => one.tag === tag && one.textContent === text) ?? null; }
+  }
+  const root = new Node("div"), body = new Node("body");
+  const document = { getElementById: () => root, createElement: (tag: string) => new Node(tag), createTextNode: (text: string) => new Node("#text", text), addEventListener() {}, hidden: false, body };
+  return { root, document };
+}
+
+/**
+ * The web app on a paired device, with a desktop that answers from `answers` by the operation asked for. `tell` is what
+ * happens on the desktop meanwhile, as the events say it; `asked` every operation with what it was given.
+ */
+async function webApp(answers: Record<string, any>) {
+  const source = await readFile(new URL("../web/app.js", import.meta.url), "utf8"), { root, document } = webPage();
+  const asked: [string, any][] = [], fetched: string[] = [], frames: Uint8Array[] = [], made: string[] = [], dropped: string[] = [];
+  let wake: Function | null = null, over = false;
+  const reader = { read: () => new Promise<any>((done) => { const next = () => frames.length ? done({ value: frames.shift(), done: false }) : over ? done({ done: true }) : (wake = next); next(); }) };
+  const fetch = async (path: string, options: any = {}) => {
+    fetched.push(path);
+    if (path.startsWith("/events")) return over ? { status: 401, ok: false } : { status: 200, ok: true, body: { getReader: () => reader } };
+    if (path.startsWith("/blob/")) return { status: 200, ok: true, blob: async () => ({ id: decodeURIComponent(path.slice(6)) }) };
+    const op = path.replace("/api/", ""), params = JSON.parse(options.body ?? "{}");
+    asked.push([op, params]);
+    const answer = typeof answers[op] === "function" ? answers[op](params) : answers[op];
+    return answer?.ok === false ? { status: 400, ok: false, json: async () => answer } : { status: 200, ok: true, json: async () => ({ ok: true, ...answer }) };
+  };
+  class Address extends URL {
+    static createObjectURL(blob: any) { made.push(blob.id); return `blob:page/${blob.id}`; }
+    static revokeObjectURL(url: string) { dropped.push(url); }
+  }
+  const kept: Record<string, string> = { "nightherd.device": JSON.stringify({ token: "nhd_made_up", name: "Phone" }) };
+  const globals = {
+    document, fetch, URL: Address, window: { matchMedia: () => ({ matches: false }), isSecureContext: false, addEventListener() {}, confirm: () => true }, navigator: {},
+    localStorage: { getItem: (key: string) => kept[key] ?? null, setItem(key: string, value: string) { kept[key] = value; }, removeItem(key: string) { delete kept[key]; } },
+    location: { search: "", pathname: "/" }, history: { replaceState() {} }, setInterval: () => 0,
+  };
+  new Function(...Object.keys(globals), source)(...Object.values(globals));
+  const settle = () => new Promise((done) => setTimeout(done, 20));
+  await settle();
+  return {
+    root, asked, fetched, made, dropped, settle,
+    tell: async (...events: object[]) => {
+      frames.push(new TextEncoder().encode(`event: events\ndata: ${JSON.stringify({ cursor: "r-1", events: events.map((event) => ({ conv: "bot:ada", at: WHEN, ...event })) })}\n\n`));
+      wake?.();
+      wake = null;
+      await settle();
+    },
+    /** The device is shut out: nothing is asked for any more. */
+    end: async () => { over = true; wake?.(); await settle(); },
+  };
+}
+
+test("on a paired device a handover shows the page, takes taps and what is typed, and is finished or closed there", async () => {
+  const entry = { ...handoverEntry(2, "e-2"), conv: "bot:ada" };
+  let browser: any = surfing({ handover: handed() });
+  const view = (shot: string, more: object = {}) => ({ bot: "ada", handover: handed({ screenshot_blob: shot, ...more }), url: "https://shop.example/login", title: "Sign in", domain: "shop.example", screenshot_blob: shot, viewport: [1280, 720] });
+  const app = await webApp({
+    "bot.list": { bots: [ada] }, "room.list": { rooms: [] }, "timeline.seen": { seen: {}, last: {} }, "remote.read_list": { read: {} }, "remote.read_set": {},
+    "approval.list": { approvals: [] }, "choice.list": { choices: [] }, "draft.list": { drafts: [] },
+    "timeline.list": { entries: [toBot(1, "Buy the tea"), entry], more: false, live: {} },
+    "browser.status": () => ({ bot: "ada", browser }),
+    "browser.handover_action": ({ action }: any) => view(action.kind === "refresh" ? SHOT : SHOT2, action.kind === "click" ? { title: "Your cart" } : {}),
+    "browser.handover_done": () => ({ bot: "ada", returned: {}, handover: handed({ state: "done" }) }),
+    "browser.close": () => ({ bot: "ada", closed: true }),
+  });
+  try {
+    const { root } = app, acts = () => app.asked.filter(([op]) => op.startsWith("browser.handover") || op === "browser.close");
+    // The chat of the bot, opened from the list.
+    await root.of("row")[0].fire("click");
+    await app.settle();
+    const card = () => root.of("card-browser")[0];
+    expect(card().textContent).toStartWith("browser Browser needs you Sign in to the shop Sign in · shop.example");
+    expect(card().textContent).toContain("What you tap and type here goes to the page alone. Ada sees nothing of it, and goes on when you say you are done.");
+    for (const label of ["Send", "Enter", "Tab", "Refresh", "Close browser", "I'm done"]) expect(card().saying(label)).not.toBeNull();
+    // The picture comes from the desktop's blobs, with the device's token and not by an address of its own.
+    const shot = root.of("handover-shot")[0];
+    expect(app.fetched).toContain(`/blob/${SHOT}`);
+    expect(shot.src).toBe(`blob:page/${SHOT}`);
+    // Over the chat: that its browser waits for the person.
+    expect(root.of("browser-bar")[0].textContent).toBe("Browser Waiting for you Sign in · shop.example I'm done Close browser");
+    expect(app.asked).toContainEqual(["browser.status", { bot: "ada" }]);
+
+    // A tap on the picture, drawn a quarter as large as the page is and somewhere down the screen: a click at that point of the page.
+    shot.box = { left: 20, top: 100, width: 320, height: 180 };
+    await shot.fire("click", { clientX: 20 + 160, clientY: 100 + 45 });
+    expect(acts()).toEqual([["browser.handover_action", { bot: "ada", action: { kind: "refresh" } }], ["browser.handover_action", { bot: "ada", action: { kind: "click", x: 640, y: 180 } }]]);
+    // The card is the page as it is now: the same field and picture, with the new blob in it, and the one before is let go.
+    expect(card().textContent).toContain("Your cart · shop.example");
+    expect(root.of("handover-shot")[0]).toBe(shot);
+    expect(shot.src).toBe(`blob:page/${SHOT2}`);
+    expect(app.dropped).toContain(`blob:page/${SHOT}`);
+    // A tap beside the page clicks nowhere.
+    app.asked.length = 0;
+    await shot.fire("click", { clientX: 5, clientY: 5 });
+    expect(acts()).toEqual([]);
+    expect(root.of("toast")[0].textContent).toBe("The page's picture is not ready yet. Refresh and try again.");
+
+    // What is typed is hidden unless the person says otherwise, goes in the body of the request, and is gone from the field.
+    const field = root.of("handover-text")[0];
+    expect(field.getAttribute("type")).toBe("password");
+    expect(field.getAttribute("autocomplete")).toBe("off");
+    await card().saying("Show").fire("click");
+    expect(field.getAttribute("type")).toBe("text");
+    await card().saying("Hide").fire("click");
+    expect(field.getAttribute("type")).toBe("password");
+    field.value = "hunter2-made-up";
+    await card().saying("Send").fire("click");
+    expect(acts()).toEqual([["browser.handover_action", { bot: "ada", action: { kind: "type", text: "hunter2-made-up", submit: false } }]]);
+    expect(root.of("handover-text")[0]).toBe(field);
+    expect(field.value).toBe("");
+    expect(app.fetched.join(" ")).not.toContain("hunter2");
+    // Enter in the field, or its button: what is there with Enter after it, and Enter alone when nothing is.
+    app.asked.length = 0;
+    field.value = "123456";
+    await field.fire("keydown", { key: "Enter" });
+    await card().saying("Enter").fire("click");
+    await card().saying("Tab").fire("click");
+    await card().saying("Refresh").fire("click");
+    expect(acts().map(([, params]) => params.action)).toEqual([{ kind: "type", text: "123456", submit: true }, { kind: "key", key: "Enter" }, { kind: "key", key: "Tab" }, { kind: "refresh" }]);
+    // With nothing typed, Send sends nothing.
+    app.asked.length = 0;
+    await card().saying("Send").fire("click");
+    expect(acts()).toEqual([]);
+
+    // What the desktop tells while the person watches: the card and the line over the chat follow.
+    await app.tell({ type: "update", id: "e-2", body: { browser_handover: handed({ title: "One more step", screenshot_blob: SHOT }) } }, { type: "browser", bot: "ada", action: "handover_updated", browser: surfing({ title: "One more step", handover: handed({ title: "One more step" }) }) });
+    expect(card().textContent).toContain("One more step · shop.example");
+    expect(root.of("browser-bar")[0].textContent).toStartWith("Browser Waiting for you One more step · shop.example");
+
+    // Done: the desktop is told, and the card says what became of it, with nothing left to tap.
+    browser = surfing();
+    await card().saying("I'm done").fire("click");
+    await app.settle();
+    expect(acts()).toEqual([["browser.handover_done", { bot: "ada" }]]);
+    expect(card().textContent).toBe("browser You gave Ada its browser back Sign in to the shop Sign in · shop.example Done");
+    expect(root.of("handover-shot")).toEqual([]);
+    expect(root.of("browser-bar")[0].textContent).toBe("Browser Active Sign in · shop.example Close browser");
+    // The browser is closed from the line over the chat, which is gone with it.
+    app.asked.length = 0;
+    browser = { bot: "ada", running: false };
+    await root.of("browser-bar")[0].saying("Close browser").fire("click");
+    await app.settle();
+    expect(acts()).toEqual([["browser.close", { bot: "ada" }]]);
+    expect(root.of("browser-bar")[0].children).toEqual([]);
+
+    // Another handover, closed from its card; and one that the desktop says was closed elsewhere.
+    await app.tell({ type: "entry", entry: { ...handoverEntry(3, "e-3", { handover_id: "h-2", reason: "Solve the puzzle" }), conv: "bot:ada" } }, { type: "browser", bot: "ada", action: "handover_started", browser: surfing({ handover: handed({ handover_id: "h-2" }) }) });
+    const second = () => root.of("card-browser")[1];
+    expect(second().textContent).toContain("Browser needs you Solve the puzzle");
+    app.asked.length = 0;
+    await second().saying("Close browser").fire("click");
+    await app.settle();
+    expect(acts()).toEqual([["browser.close", { bot: "ada" }]]);
+    expect(second().textContent).toBe("browser The browser was closed Solve the puzzle Sign in · shop.example Closed");
+    await app.tell({ type: "browser", bot: "ada", action: "closed", browser: { bot: "ada", running: false } });
+    expect(root.of("browser-bar")[0].children).toEqual([]);
+    // Only what a paired device may ask was asked of the browser: it drives none.
+    for (const [op] of app.asked) if (op.startsWith("browser.")) expect(["browser.status", "browser.downloads", "browser.handover_action", "browser.handover_done", "browser.close"]).toContain(op);
+  } finally {
+    await app.end();
+  }
 });

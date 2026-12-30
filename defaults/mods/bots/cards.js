@@ -3,7 +3,9 @@
 // daemon keeps them, and only links of the web: nothing here is markup, and
 // nothing a card says is run. `host` is the Bots view, `ui` is what gpui gives.
 
-import { card as raised, edge, lit } from "./look.js";
+import { HANDOVER_WORDS, QUICK_KEYS, USUAL, shotFile } from "./browser.js";
+import { fit } from "./composer.js";
+import { avatar, card as raised, edge, lit } from "./look.js";
 import { STATE_WORDS, delivery, triggerSaid } from "./routines.js";
 import { isOpen } from "./subagents.js";
 
@@ -172,3 +174,66 @@ export function richCard(host, ui, t, id, card, most, bot) {
   if (!one) return frame.child(ui.div().px(13).py(11).text_size(12.5).text_color(t.dim).child("A card that this window cannot show."));
   return frame.child(SHAPES[one.kind](host, ui, t, id, one, bot));
 }
+
+/** How a handover's card begins: that the person is needed, or what became of it. */
+export function handoverSaid(one, name = "The bot") {
+  const waits = one.state === "waiting";
+  return {
+    waits, state: HANDOVER_WORDS[one.state] ?? one.state,
+    title: waits ? "Browser needs you" : one.state === "done" ? `You gave ${name} its browser back` : "The browser was closed",
+    page: [one.title, one.domain || one.url].filter(Boolean).join(" · "),
+    note: waits ? `What you click and type here goes to the page alone: ${name} sees nothing of it, and goes on when you say you are done.` : "",
+  };
+}
+
+/** How large the page's picture is drawn in a card `wide`: as the page is, by what the daemon said last, else by the picture itself. */
+export function shotSize(host, one, wide, tall = 440) {
+  const viewport = host.store.browser(one.bot).viewport, size = viewport ? { width: viewport[0], height: viewport[1] } : host.sizes.get(one.shot) ?? USUAL;
+  return fit(size, wide, tall);
+}
+
+/**
+ * The card of a browser that a bot handed over to the person, in the bot's chat: why, the page, and its picture. While it
+ * waits, a press on the picture is a click on the page there, what is typed below goes into the page (hidden as it is typed
+ * unless the person says otherwise, and never through a command's arguments), and the person says when they are done or
+ * closes the browser. The page's words are shown and nothing in them is done.
+ */
+export function handoverCard(host, ui, t, id, one, most) {
+  const { div, h_flex, v_flex, svg, image, Input } = ui, bot = host.bots.find((other) => other.id === one.bot);
+  const said = handoverSaid(one, bot?.name), busy = host.doing.has(`browser:${one.bot}`), wide = most - 26;
+  const frame = v_flex().id(`bots-handover-${id}`).w(most).rounded(16).bg(raised(t)).border_1().border_color(said.waits ? t.input : edge(t));
+  const head = h_flex().px(13).pt(11).gap(10).items_center()
+    .child(said.waits && bot ? avatar(ui, t, bot, "blocked", 22, raised(t)) : svg(I(one.state === "done" ? "check" : said.waits ? "monitor" : "x")).size(15).flex_none().text_color(t.muted))
+    .child(div().flex_1().min_w(0).truncate().text_size(13).font_medium().text_color(t.foreground).child(said.title))
+    .children(said.waits ? [h_flex().h(18).px(6).flex_none().items_center().rounded(5).bg(`${t.blocked}26`).text_color(t.blocked).text_size(10.5).font_semibold().child(said.state)] : []);
+  const words = [
+    ...(one.reason ? [div().px(13).pt(5).text_size(12.5).line_height("18px").text_color(said.waits ? t.foreground : t.muted).child(one.reason)] : []),
+    ...(said.page ? [div().id(`bots-handover-page-${id}`).px(13).pt(3).truncate().text_size(12).text_color(t.dim).tooltip(one.url).child(said.page)] : []),
+  ];
+  if (!said.waits) return frame.child(head).children(words).child(div().h(11));
+  const shown = shotSize(host, one, wide), path = one.shot ? host.pictures.get(one.shot) : null;
+  const shot = div().id(`bots-handover-shot-${id}`).relative().flex_none().w(shown.width).h(shown.height).rounded(10).overflow_hidden().bg(lit(t)).border_1().border_color(edge(t))
+    .cursor_pointer().tooltip("Click where you would click on the page").when(busy, (el) => el.opacity(0.7))
+    // Where the press is within the picture is where the click is on the page.
+    .on_mouse_down("left", (event, cx) => host.browserClick(one.bot, event.local_position, event.bounds?.width > 0 ? { width: event.bounds.width, height: event.bounds.height } : shown, cx))
+    .children(path ? [image(path).w(shown.width).h(shown.height)] : [h_flex().size_full().items_center().justify_center().text_size(12).text_color(t.dim).child(one.shot ? "Loading the page…" : "No picture of the page yet. Press Refresh.")]);
+  const hidden = host.browserMasked;
+  const typing = h_flex().px(13).pt(9).gap(6).items_center()
+    .child(h_flex().flex_1().min_w(0).h(30).px(9).items_center().rounded(9).border_1().border_color(t.input).bg(t.background)
+      .child(Input.new(host.browserText).w_full().h(28).text_size(13).text_color(t.foreground)))
+    .child(host.chip(t, `bots-handover-mask-${id}`, hidden ? "Hidden" : "Shown", (_e, cx) => host.browserMask(!hidden, cx), hidden).tooltip(hidden ? "What you type is not shown. Press to show it." : "What you type is shown. Press to hide it."))
+    .child(host.button(t, `bots-handover-type-${id}`, "Type", (_e, cx) => host.browserType(one.bot, false, cx), { off: busy }));
+  const keys = h_flex().px(13).pt(7).gap(6).items_center().flex_wrap()
+    .children(QUICK_KEYS.map((key) => host.button(t, `bots-handover-key-${key.toLowerCase()}-${id}`, key, (_e, cx) => host.browserAct(one.bot, { kind: "key", key }, cx), { off: busy })))
+    .child(host.button(t, `bots-handover-refresh-${id}`, busy ? "Working…" : "Refresh", (_e, cx) => host.browserAct(one.bot, { kind: "refresh" }, cx), { off: busy }))
+    .child(div().flex_1())
+    .child(host.button(t, `bots-handover-close-${id}`, "Close browser", (_e, cx) => host.browserClose(one.bot, cx), { off: busy }))
+    .child(host.button(t, `bots-handover-done-${id}`, "I'm done", (_e, cx) => host.browserDone(one.bot, cx), { primary: true, off: busy }));
+  return frame.child(head).children(words)
+    .child(div().px(13).pt(9).child(shot))
+    .child(typing).child(keys)
+    .child(div().px(13).pt(8).pb(11).text_size(11.5).line_height("16px").text_color(t.dim).child(said.note));
+}
+
+/** The picture of a page as the chat's files have it, for the window to load. */
+export const handoverShot = (one) => (one?.state === "waiting" && one.shot ? shotFile(one.shot) : null);

@@ -12,6 +12,7 @@ import { reviewNote } from "./safety.js";
 import { Meaning } from "./search.js";
 import { TASK_WORDS, isOpen, taskColor } from "./subagents.js";
 import { structured } from "./transcript.js";
+import { browserSection } from "./work.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
 /** How far a bot goes before it asks: what it is called, and what that means. */
@@ -188,6 +189,8 @@ export class AboutPage extends Beside {
   async load() {
     const { tasks = [] } = await this.host.botd(["task", "list", "--bot", this.id, "--all", "--limit", "6"]).catch(() => ({}));
     this.past = tasks.filter((task) => !isOpen(task)).slice(0, 3);
+    // Its browser, if it has one open or downloaded something.
+    await this.host.browserLook(this.id);
   }
 
   about(t, bot) {
@@ -242,6 +245,8 @@ export class AboutPage extends Beside {
     });
     return this.frame(`bots-about-${bot.id}`)
       .child(this.section(t, "About", [], this.about(t, bot), ...this.stale(t, bot)))
+      // Its browser, while it is open or has downloaded something: nothing otherwise.
+      .children([browserSection(host, this.ui, t, bot, { narrow: true })].filter(Boolean).map((one) => this.section(t, "Browser", [], one)))
       .child(this.section(t, "Coding and jobs", [link(this.ui, t, "bots-about-jobs", "All", (_e, cx) => host.see(bot.id, "jobs", cx))], plate(this.ui, t).children(jobs.length || this.past.length ? [...jobs, ...this.past.filter((one) => !jobs.some((job) => job.id === one.id))].map((task) => this.job(t, bot, task))
         : [entry(this.ui, t, "bots-about-nojob", { icon: I("terminal"), title: "Hand over a job", note: "What it hands to another agent shows here", end: [chevron(this.ui, t)], onClick: (_e, cx) => host.see(bot.id, "jobs", cx) })])))
       .child(this.section(t, "Routines", [link(this.ui, t, "bots-about-new-routine", "New", auto({ make: bot.id }))], plate(this.ui, t).children(routines.length ? routines.map(routine)

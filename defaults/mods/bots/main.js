@@ -27,6 +27,8 @@ import { chooser } from "./characters.js";
 import { Chat } from "./chat.js";
 import { client, places } from "./client.js";
 import { away, mainBot } from "./coding.js";
+import { actArgs, pointAt, shotFile, viewOf } from "./browser.js";
+import { handoverShot } from "./cards.js";
 import { MOST_FILES, copied, copyOf, fileName, gathered, opener, pictured, wholePath } from "./composer.js";
 import { ConnectorsPage } from "./connectors.js";
 import { Head } from "./head.js";
@@ -121,6 +123,8 @@ export default class Bots extends View {
     this.caught = new Map(); // by chat: the message that was held back for a secret in it
     this.attached = new Map(); // by chat: the files that go with the message being written, as the daemon keeps them
     this.pictures = new Map(); // by blob: where the window's copy of an image is, in the app's folder; false where there is none
+    this.sizes = new Map(); // by blob: how large an image is, as the daemon says with its copy
+    this.browserMasked = true; // whether what the person types into a bot's browser is hidden as it is typed
     this.editing = null; // the message of the person's own that is being changed: { key, entry, was, state, held }
     this.deleting = null; // the message that one more press deletes
     this.sought = null; // the message that a search led to: { key, entry }
@@ -128,6 +132,10 @@ export default class Bots extends View {
     this.heldName = InputState.new({ placeholder: "github.token" });
     this.heldName.on("change", (_e, cx) => cx.notify());
     this.heldName.on("submit", (_e, cx) => this.stash(cx));
+    // What the person types into a browser that a bot handed over: hidden unless they say otherwise, and gone once it went.
+    this.browserText = InputState.new({ placeholder: "Type into the page" });
+    this.browserText.set_masked?.(true);
+    this.browserText.on("submit", (_e, cx) => { const bot = this.handedOver(); if (bot) this.browserType(bot, true, cx); });
     this.take();
     this.selected = p.bot ? { kind: "bot", id: p.bot } : p.room ? { kind: "room", id: p.room } : null;
     this.form = null; // "bot" | "room"
@@ -200,7 +208,12 @@ export default class Bots extends View {
         this.face.twins?.(cx);
       }
       // Another copy looked.
-      if (this.store.version !== this.taken) { this.take(); cx.notify(); }
+      if (this.store.version !== this.taken) {
+        this.take();
+        cx.notify();
+        // The picture of a page that another copy heard of.
+        if (this.part === "over" || this.page instanceof AboutPage) cx.spawn(async (cx) => { if (await this.depict()) cx.notify(); });
+      }
       this.follow(cx);
       if (++ticks % 3 === 0) this.tick(cx, this.store.due());
     });
@@ -1012,17 +1025,151 @@ export default class Bots extends View {
    * True when there was one to ask for. An image that it makes no copy of is shown as any other file.
    */
   async depict() {
-    const key = this.selected && keyOf(this.selected), shown = [...(this.log?.items ?? []).flatMap((one) => one.files ?? one.attachments ?? []), ...(key ? this.attached.get(key) ?? [] : [])];
+    const key = this.selected && keyOf(this.selected), shown = [...(this.log?.items ?? []).flatMap((one) => one.files ?? one.attachments ?? []), ...(key ? this.attached.get(key) ?? [] : []), ...this.pageShots()];
     const need = [...new Map(shown.filter((file) => pictured(file) && !this.pictures.has(file.id)).map((file) => [file.id, file])).values()];
     if (!need.length) return false;
     for (const file of need) this.pictures.set(file.id, null);
     const home = appHome();
     for (let i = 0; i < need.length; i += 4) {
       await Promise.all(need.slice(i, i + 4).map(async (file) => {
-        this.pictures.set(file.id, await this.botd(["blob", "view", file.id, "--app-home", home]).then(({ path }) => copyOf(path) ?? false, () => false));
+        this.pictures.set(file.id, await this.botd(["blob", "view", file.id, "--app-home", home]).then(({ path, blob }) => {
+          if (blob?.width > 0 && blob?.height > 0) this.sizes.set(file.id, { width: blob.width, height: blob.height });
+          return copyOf(path) ?? false;
+        }, () => false));
       }));
     }
     return true;
+  }
+
+  // A bot's browser, where it waits for the person
+
+  /** The pictures of pages that show: of a handover that waits in the open chat, and of the browser of the bot that is looked at in the Work view or beside its chat. */
+  pageShots() {
+    const cards = (this.log?.items ?? []).map((one) => handoverShot(one.handover)).filter(Boolean);
+    const seen = this.part === "over" ? this.watched()?.bot.id : this.page instanceof AboutPage ? this.page.id : null, last = seen ? this.store.browser(seen).browser : null;
+    return [...cards, ...(last?.running && (last.handover?.shot ?? last.shot) ? [shotFile(last.handover?.shot ?? last.shot)] : [])];
+  }
+
+  /** The bot of the open chat whose browser waits for the person; null without one. */
+  handedOver() {
+    const waits = (this.log?.items ?? []).findLast((one) => one.handover?.state === "waiting");
+    return waits?.handover.bot || null;
+  }
+
+  /** What the daemon answered to something the person did in a handed-over browser: the card and the picture follow it at once. */
+  async browserTook(bot, answer) {
+    const view = viewOf(answer), one = this.store.browser(bot);
+    if (view.viewport) one.viewport = view.viewport;
+    if (view.handover) {
+      Object.assign(one, { browser: { ...one.browser, running: true, key: "waiting", url: view.handover.url, title: view.handover.title, domain: view.handover.domain, shot: view.handover.shot, handover: view.handover }, known: true });
+      this.store.version++;
+      // As the daemon has it now. The event that follows says the same.
+      const line = this.line?.conv === `bot:${bot}` ? this.line : null;
+      for (const entry of line?.entries ?? []) if (entry.body?.browser_handover?.handover_id === view.handover.id) entry.body = { ...entry.body, browser_handover: view.raw };
+      if (line && this.shows(line.conv)) this.log = { items: shown(line, bot), more: line.more };
+    }
+    await this.depict();
+    return view;
+  }
+
+  /** One thing the person does there: a click, a key, a new picture. The page as it is afterwards shows on the card. */
+  browserAct(bot, action, cx) {
+    this.follow(cx);
+    this.act(cx, `browser:${bot}`, async () => { await this.browserTook(bot, await this.newer(actArgs(bot, action), { timeout: 60000 })); });
+  }
+
+  /**
+   * A press on the picture of the page is a click there. `local` is where the press was within the picture and `shown` how
+   * large that is drawn. How large the page itself is the daemon says with every picture: without one yet, a new one is asked for first.
+   */
+  browserClick(bot, local, shown, cx) {
+    if (!local) return;
+    this.follow(cx);
+    this.act(cx, `browser:${bot}`, async () => {
+      const one = this.store.browser(bot);
+      if (!one.viewport) await this.browserTook(bot, await this.newer(actArgs(bot, { kind: "refresh" }), { timeout: 60000 }));
+      const at = pointAt(local, shown, one.viewport);
+      if (!at) throw new Error("The page's picture is not ready yet. Press Refresh and try again.");
+      await this.browserTook(bot, await this.newer(actArgs(bot, { kind: "click", ...at }), { timeout: 60000 }));
+    });
+  }
+
+  /**
+   * Types what is in the field into the page, with Enter after it for `submit`. It may be a password or a code: it is written
+   * into a file that only the person can read, which the daemon's program takes it from and removes, and is in no command.
+   * The field is empty afterwards, also when it could not be typed.
+   */
+  browserType(bot, submit, cx) {
+    const text = this.browserText.value();
+    if (!text && !submit) return;
+    this.follow(cx);
+    this.act(cx, `browser:${bot}`, async () => {
+      this.browserText.set_value("");
+      const { id, path } = await this.newer(["vault", "handoff"]);
+      let answer;
+      try {
+        await writeTextFile(path, text, "");
+        answer = await this.newer(actArgs(bot, { kind: "type", submit }, id), { timeout: 60000 });
+      } catch (e) {
+        // What was written is not left there.
+        await this.botd(["vault", "handoff", "--cancel", id]).catch(() => null);
+        throw e;
+      }
+      await this.browserTook(bot, answer);
+    });
+  }
+
+  /**
+   * A new look at the browser from the Work view: a new picture of a page that waits for the person, and for one that the bot
+   * drives only what the daemon knows of it. The bot's page is the bot's: nothing is done to it from here.
+   */
+  browserRefresh(bot, cx) {
+    if (this.store.browser(bot).browser.handover) return this.browserAct(bot, { kind: "refresh" }, cx);
+    this.act(cx, `browser:${bot}`, async () => {
+      this.store.browser(bot).stale = true;
+      await this.browserLook(bot);
+    });
+  }
+
+  /** Shows or hides what is typed into the page. */
+  browserMask(hidden, cx) {
+    this.browserMasked = hidden;
+    this.browserText.set_masked?.(hidden);
+    cx.notify();
+  }
+
+  /** What became of a browser: its card says so with the next event, and at once where the chat is read again. */
+  async browserOver(bot) {
+    this.browserText.set_value("");
+    Object.assign(this.store.browser(bot), { stale: true, viewport: null });
+    await this.store.browse(this.botd, bot);
+    await this.overview();
+    if (this.shows(`bot:${bot}`)) await this.converse();
+  }
+
+  /** The person is done in the browser: the bot has it again, signed in where they signed in. */
+  browserDone(bot, cx) {
+    this.follow(cx);
+    this.act(cx, `browser:${bot}`, async () => {
+      await this.newer(["browser", "handover-done", bot], { timeout: 60000 });
+      await this.browserOver(bot);
+    });
+  }
+
+  /** Ends the bot's browser, also one that is handed over. Its profile, and what it is signed in to, stay. */
+  browserClose(bot, cx) {
+    this.follow(cx);
+    this.act(cx, `browser:${bot}`, async () => {
+      await this.newer(["browser", "close", bot], { timeout: 60000 });
+      await this.browserOver(bot);
+    });
+  }
+
+  /** Asks how the browser of a bot is, for the Work view. True when there is something new to draw. */
+  async browserLook(bot) {
+    if (this.daemon.state !== "online") return false;
+    const changed = await this.store.browse(this.botd, bot);
+    return (await this.depict()) || changed;
   }
 
   /**

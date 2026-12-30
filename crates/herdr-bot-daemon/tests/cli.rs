@@ -848,6 +848,64 @@ fn text_can_come_from_standard_input() {
     assert_eq!(sent["message"]["text"], "one\ntwo");
 }
 
+/// What the person does in a browser that was handed over, from the command
+/// line: each thing in the daemon's words, and what is typed never as an argument.
+#[test]
+fn a_handover_is_acted_in_from_the_command_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    text(tmp.path(), &["bot", "create", "ada"]);
+    for args in [
+        &["browser", "act"][..],
+        &["browser", "act", "ada"],
+        &["browser", "act", "ada", "dance"],
+        &["browser", "act", "ada", "click"],
+        &["browser", "act", "ada", "click", "10"],
+        &["browser", "act", "ada", "click", "ten", "20"],
+        &["browser", "act", "ada", "click", "10", "20", "30"],
+        &["browser", "act", "ada", "key"],
+        &["browser", "act", "ada", "scroll", "down"],
+        &["browser", "act", "ada", "refresh", "now"],
+        &["browser", "act", "ada", "refresh", "--submit"],
+        // What is typed is no argument.
+        &["browser", "act", "ada", "type", "hunter2"],
+        &["browser", "act", "ada", "click", "10", "20", "--handoff", "x"],
+    ] {
+        let output = run(tmp.path(), args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert_eq!(json(tmp.path(), args)["code"], "usage", "{args:?}");
+    }
+    // A browser lives in the daemon: without one each of them says so, and is no wrong usage.
+    for args in [
+        &["browser", "act", "ada", "click", "10", "20.5"][..],
+        &["browser", "act", "ada", "key", "Enter"],
+        &["browser", "act", "ada", "scroll", "-300"],
+        &["browser", "act", "ada", "refresh"],
+    ] {
+        assert_eq!(json(tmp.path(), args)["code"], "not_running", "{args:?}");
+    }
+    // What is typed comes from standard input, and gets as far as the daemon that is not there.
+    let mut child = bin(tmp.path())
+        .args(["--json", "browser", "act", "ada", "type", "--submit"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"hunter2\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["code"], "not_running", "{answer}");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("hunter2"));
+    // Or from a handoff, which is gone once it was taken; one that is not there is said.
+    let handoff = json(tmp.path(), &["vault", "handoff"]);
+    std::fs::write(handoff["path"].as_str().unwrap(), "hunter2").unwrap();
+    let id = handoff["id"].as_str().unwrap();
+    let typed = json(tmp.path(), &["browser", "act", "ada", "type", "--handoff", id]);
+    assert_eq!(typed["code"], "not_running", "{typed}");
+    assert!(!Path::new(handoff["path"].as_str().unwrap()).exists());
+    let again = json(tmp.path(), &["browser", "act", "ada", "type", "--handoff", id]);
+    assert_eq!(again["code"], "not_found", "{again}");
+}
+
 #[test]
 fn concurrent_commands_without_a_daemon_lose_nothing() {
     let tmp = tempfile::tempdir().unwrap();

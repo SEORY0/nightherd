@@ -4553,7 +4553,8 @@ link is gone stays a choice until it is changed, with a line that says so. `scri
 
 A bot has a Chrome or Chromium of its own, driven over the DevTools Protocol with what the daemon already had (`reqwest`,
 `tungstenite`): no new crate, and never the person's own browser or profile. Chunk 1 is the engine (`src/browser/`); this is how
-the daemon uses it (`src/service/browser.rs`). The window's part (an Activity panel, the handover card) is chunk 3.
+the daemon uses it (`src/service/browser.rs`). The window's and the web app's part (the handover card, the browser in the
+Work view) is under "In the window and on a device" below.
 
 ### Where it is kept
 
@@ -4631,14 +4632,40 @@ A paired device may ask `browser.status`, `browser.downloads`, `browser.handover
 `browser.close`: it watches and finishes a handover, and drives no browser for a bot.
 
 `nightherd-botd browser status|downloads|close <bot>`, `history <bot> [--limit N]`, `open <bot> <url>`,
-`screenshot <bot> [--attach]` and `handover-done <bot>` ask the running daemon.
+`screenshot <bot> [--attach]` and `handover-done <bot>` ask the running daemon. `browser act <bot> click <x> <y> | type [--submit]
+[--handoff <id>] | key <key> | scroll <dy> | refresh` is `browser.handover_action` for the person: what is typed comes from
+standard input or from a handoff of the vault (`vault handoff`), never from an argument, which other programs can read.
+
+### In the window and on a device
+
+- **The card** (`defaults/mods/bots/cards.js` `handoverCard`, read by `browser.js` `handoverOf`): the entry's `browser_handover`
+  shows in the bot's chat as "Browser needs you" with the reason, the page's title and domain, and its picture (the blob, copied
+  for the window by `blob view` as any image of a chat). A press on the picture is `{"kind": "click", "x", "y"}` at that point of
+  the page: the press within the picture, scaled to the `viewport` that every `handover_action` answers with (`pointAt`); before
+  the first answer a `refresh` asks for it. Below it a field (hidden as a password unless the person presses Hidden/Shown) with
+  Type, the keys Enter and Tab, Refresh, Close browser and "I'm done". What is typed goes through `vault handoff` and
+  `browser act <bot> type --handoff <id>`, so it is in no command line, and the field is emptied also when that failed.
+  A card that is `done` or `closed` says so and has nothing to press.
+- **What is known of a browser** is kept once for all copies of the mod (`store.js` `browsers`): the follower hands every
+  `browser` event to it, and the Work view asks `browser status` and `browser downloads` for the bot it looks at.
+- **The Work view and the Activity tab** (`work.js` `browserSection`: in what stands in place of a terminal, and as a "Browser"
+  section under Activity beside the bot's chat; a "Browser" pill over a terminal): a
+  badge (Active, Waiting for you, Closed), the page's title and domain, a small picture, how many files were downloaded and
+  their names, and Refresh, "I'm done" (while handed over) and Close browser. A browser that is closed and downloaded nothing
+  shows nothing. A handover is also among what waits on the first page, and leads to the chat.
+- **The web app** (`web/app.js` `handoverCard`, `renderBrowser`): the same card with a tap for a click, a password field with
+  Show/Hide, Send, Enter, Tab, Refresh, "I'm done" and Close browser, and a line over the chat while the bot's browser is open.
+  It asks only what a device may (`browser.status`, `browser.handover_action`, `browser.handover_done`, `browser.close`), loads the
+  picture from `/blob/<id>` with the device's token, and follows `browser` and `update` events. What is typed goes in the body of
+  the request, over the gateway's own connection.
 
 ### Tests
 
 `tests/browser.rs` runs the daemon against a real Chrome and a site on this machine, and passes with a note where there is no
 Chrome (`NIGHTHERD_CHROME_BIN` names one): the tools of every harness; a page that tells the bot to pay and to remember a rule; a
 sign-in by handover that outlives the browser; a risky click, and a yes for a button that the page swapped; uploads; a download and
-a picture; a handover from a paired device through the gateway. `tests/connectors.rs` and `tests/review.rs` have a turn that read
+a picture; a handover from a paired device through the gateway. `scripts/bots.test.ts` has the card (clicks scaled to the page,
+typing without the text in a command, done, close), the Work view's browser, and the web app's card with what it asks of the gateway. `tests/connectors.rs` and `tests/review.rs` have a turn that read
 a page; `src/review.rs` (unit) the decisions.
 
 ### Limits
@@ -4646,7 +4673,9 @@ a page; `src/review.rs` (unit) the decisions.
 - After a page was read, opening another address is not held back in the person's own turn, so an address can carry what the bot
   knows to a site. Only a turn that began outside asks before it opens a page.
 - The risk of a click is read from the element (its words, its form, its kind). A page that hides what a button does is not seen through.
-- The window and the web app do not show the handover card or the browser's activity yet (chunk 3).
+- The handover's picture is still: it is new after each thing the person does and on Refresh, not a live view, and scrolling
+  and going to another address are the daemon's (`scroll`, `navigate`) but have no button yet.
+- The web app lists a handover in the bot's chat and over it, not under Approvals.
 - On Windows and macOS it is compiled, not run.
 
 ## Roadmap
