@@ -152,6 +152,12 @@ impl Request {
             let waits = matches!(self.op.as_str(), "connector.use" | "connector.call" | "connector.connect" | "connector.tools" | "connector.signin" | "connector.signin.status");
             return Duration::from_secs(if waits { 300 } else { 30 });
         }
+        // A page may take a while to load, and a step in a browser may wait
+        // for the person at a card (see `service::browser`).
+        if self.op.starts_with("browser.") {
+            let quick = matches!(self.op.as_str(), "browser.status" | "browser.history" | "browser.downloads");
+            return Duration::from_secs(if quick { 30 } else { 300 });
+        }
         if self.op == "events.since" {
             // It answers when something happens, or after the wait it was asked for.
             let wait = self.params.get("wait_ms").and_then(Value::as_u64);

@@ -918,7 +918,13 @@ mod tests {
         );
         // Gone with the sign-in.
         drop(loopback);
-        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+        // A program that another test starts just now has the listener too, until it is
+        // the program it was started as: the port is closed a moment later then.
+        let closed = Instant::now() + Duration::from_secs(5);
+        while TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            assert!(Instant::now() < closed, "the port is still open");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

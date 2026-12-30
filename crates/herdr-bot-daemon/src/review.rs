@@ -286,6 +286,102 @@ pub fn attaching(places: &Places, cwd: &Path, path: &Path) -> Attaching {
     Attaching::Elsewhere
 }
 
+/// What a bot is about to do in its browser (see `browser`), as far as a
+/// look at the page told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserStep<'a> {
+    /// A click, and what it may set off (`browser::safety::is_risky_action`).
+    Click { risky: Option<&'a str> },
+    /// Typing: the kind of secret that the field takes
+    /// (`browser::safety::is_sensitive_input`), and whether its form is
+    /// sent after it.
+    Type {
+        sensitive: Option<&'a str>,
+        submit: bool,
+    },
+    /// A file of this machine for the page.
+    Upload,
+}
+
+/// What becomes of a step in a bot's browser. None of it is a rule's, the
+/// bot's autonomy's or a model's to change:
+///
+/// - A password, a code, a card or an identity number is never typed by a
+///   bot. The person fills it in themselves, in a handover.
+/// - Sending a form, paying, deleting, posting and signing in wait for the
+///   person each time, and so does every file that would leave this machine.
+/// - In a turn that somebody outside began, every step waits for them.
+pub fn browser(step: BrowserStep, outside: bool) -> Verdict {
+    let risky = |kind: &str| {
+        let risk = match kind {
+            "pay" => Risk::Buy,
+            "delete" => Risk::Delete,
+            "send" => Risk::Send,
+            "sign-in" => {
+                let reason = "It signs in or out, or allows something in your name. That always waits for you.";
+                return Verdict::new(Outcome::Ask, By::Fixed, reason);
+            }
+            _ => Risk::Publish,
+        };
+        Verdict::new(Outcome::Ask, By::Fixed, risk.reason())
+    };
+    match step {
+        BrowserStep::Type {
+            sensitive: Some(kind),
+            ..
+        } => {
+            let reason = format!(
+                "It is a field for a {kind}, and a bot never types into one. Call browser_handover with what the person is to do there: they fill it in themselves, and you go on when they are done."
+            );
+            Verdict::new(Outcome::Deny, By::Fixed, reason)
+        }
+        BrowserStep::Type { submit: true, .. } => risky("submit"),
+        BrowserStep::Click { risky: Some(kind) } => risky(kind),
+        BrowserStep::Upload => {
+            let reason = "It gives a file of this machine to a web page. That always waits for you.";
+            Verdict::new(Outcome::Ask, By::Fixed, reason)
+        }
+        _ if outside => {
+            let reason = "This turn began with a message from outside, so what it does in the browser waits for you.";
+            Verdict::new(Outcome::Ask, By::Outside, reason)
+        }
+        _ => Verdict::new(
+            Outcome::Allow,
+            By::Fixed,
+            "It moves about a page and sends nothing.",
+        ),
+    }
+}
+
+/// Whether a bot may give the file at `path` to a web page, once the person
+/// allows it: `path` is where the file really is (see [`resolved`]). Only
+/// what is in its own folder, in the folder where it works, or in one of
+/// `given`: what its browser downloaded and what the person sent it. Never
+/// the daemon's own records, another bot's files, or a place where keys are
+/// kept. Why not, otherwise.
+pub fn uploading(
+    places: &Places,
+    cwd: &Path,
+    path: &Path,
+    given: &[PathBuf],
+) -> Result<(), &'static str> {
+    const ELSEWHERE: &str = "It is not in the folder where you work, among your browser's downloads, or among the files the person sent you. Only those can be uploaded.";
+    const KEYS: &str = "It is in a place where passwords or keys are usually kept.";
+    let at = real(path);
+    if places.secrets().iter().any(|kept| below(&at, &real(kept))) {
+        return Err("It is in Nightherd's vault. Bots never read the secrets kept there.");
+    }
+    if given.iter().any(|dir| at.starts_with(real(dir))) {
+        return Ok(());
+    }
+    match attaching(places, cwd, path) {
+        Attaching::Own => Ok(()),
+        Attaching::Never(why) => Err(why),
+        Attaching::Elsewhere if holds_keys(&at) => Err(KEYS),
+        Attaching::Elsewhere => Err(ELSEWHERE),
+    }
+}
+
 /// What a harness asks to do, and for whom.
 #[derive(Clone, Debug)]
 pub struct Asked<'a> {
@@ -3165,5 +3261,105 @@ mod tests {
             fingerprint("Bash", &json!({ "command": "ls  -la" })),
             fingerprint("bash", &json!({ "command": "ls -la " }))
         );
+    }
+
+    #[test]
+    fn a_step_in_the_browser_is_refused_asked_about_or_let_through() {
+        use BrowserStep::{Click, Type, Upload};
+        let said = |step, outside| {
+            let verdict = browser(step, outside);
+            (verdict.outcome, verdict.by, verdict.reason)
+        };
+        // A secret is never the bot's to type, whatever else is so.
+        for kind in ["password", "one-time code", "payment card", "identity number"] {
+            for (submit, outside) in [(false, false), (true, true)] {
+                let step = Type {
+                    sensitive: Some(kind),
+                    submit,
+                };
+                let (outcome, by, reason) = said(step, outside);
+                assert_eq!((outcome, by), (Outcome::Deny, By::Fixed), "{kind}");
+                assert!(
+                    reason.contains(kind) && reason.contains("browser_handover"),
+                    "{reason}"
+                );
+            }
+        }
+        // What sends, pays, deletes or signs in waits for the person.
+        for (kind, word) in [
+            ("pay", "spends money"),
+            ("delete", "deletes"),
+            ("send", "sends"),
+            ("sign-in", "signs in"),
+            ("submit", "submits"),
+        ] {
+            let (outcome, by, reason) = said(Click { risky: Some(kind) }, false);
+            assert_eq!((outcome, by), (Outcome::Ask, By::Fixed), "{kind}");
+            assert!(reason.contains(word), "{kind}: {reason}");
+        }
+        let sent = Type {
+            sensitive: None,
+            submit: true,
+        };
+        assert_eq!(said(sent, false).0, Outcome::Ask);
+        assert_eq!(said(Upload, false).0, Outcome::Ask);
+        // Moving about a page is the bot's own, unless somebody outside began the turn.
+        let typed = Type {
+            sensitive: None,
+            submit: false,
+        };
+        for step in [Click { risky: None }, typed] {
+            assert_eq!(said(step, false).0, Outcome::Allow);
+            let (outcome, by, _) = said(step, true);
+            assert_eq!((outcome, by), (Outcome::Ask, By::Outside));
+        }
+    }
+
+    #[test]
+    fn only_a_file_of_the_bots_own_is_uploaded() {
+        let home = home();
+        let root = home.places.root.clone();
+        let state = root.join(".state");
+        let downloads = state.join("browser").join("ada").join("downloads");
+        let inbox = state.join("inbox").join("ada");
+        let given = [downloads.clone(), inbox.clone()];
+        let file = |path: PathBuf| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "x").unwrap();
+            path
+        };
+        let may = |path: &Path| uploading(&home.places, &home.work, &resolved(path), &given);
+        for own in [
+            file(home.work.join("report.pdf")),
+            file(home.places.own.join("notes.txt")),
+            file(downloads.join("report.csv")),
+            file(inbox.join("files").join("photo.png")),
+        ] {
+            assert_eq!(may(&own), Ok(()), "{}", own.display());
+        }
+        let outside = home.work.parent().unwrap().join("elsewhere");
+        for other in [
+            file(state.join("vault").join("secrets.json")),
+            file(state.join("secrets").join("token")),
+            file(state.join("audit.jsonl")),
+            file(state.join("browser").join("bob").join("downloads").join("x.csv")),
+            file(root.join("bob").join("notes.txt")),
+            file(root.join(".shared").join("review-rules.json")),
+            file(outside.join("plan.txt")),
+            file(outside.join(".ssh").join("id_ed25519")),
+            file(home.work.join(".ssh").join("id_ed25519")),
+        ] {
+            assert!(may(&other).is_err(), "{}", other.display());
+        }
+        // A link among the downloads that leads elsewhere is what it leads to.
+        #[cfg(unix)]
+        {
+            let link = downloads.join("link.txt");
+            std::os::unix::fs::symlink(outside.join("plan.txt"), &link).unwrap();
+            assert!(may(&link).is_err());
+            let vault = home.work.join("vault.json");
+            std::os::unix::fs::symlink(state.join("vault").join("secrets.json"), &vault).unwrap();
+            assert!(may(&vault).unwrap_err().contains("vault"));
+        }
     }
 }

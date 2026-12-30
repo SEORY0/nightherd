@@ -8,6 +8,7 @@ pub mod audit;
 pub mod autostart;
 pub mod awake;
 pub mod blobs;
+pub mod browser;
 pub mod cards;
 pub mod changes;
 pub mod channels;

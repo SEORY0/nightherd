@@ -2,6 +2,7 @@
 // that follow it change about it: texts as they are written, tools, what waits
 // to be allowed, and how each turn ended. No UI and no calls here.
 
+import { handoverOf } from "./browser.js";
 import { fromAnswer, fromChannel, fromRoutine, fromTask } from "./transcript.js";
 
 /** The run and the number of a cursor: events of the same run are told apart by the number. */
@@ -228,7 +229,8 @@ function itemOf(line, entry, bot) {
   // A file the bot put into the chat, with a line below it, and a card: both are the bot's own, as what it says.
   if (kind === "attachment") return { ...base, ...carried(entry), kind: "reply", from: bot, to: "user", text: body.text ?? "", outgoing: true };
   // One that asks the person to connect an app says which, and whether that is done.
-  if (kind === "card") return { ...base, ...carried(entry), kind: "reply", from: bot, to: "user", text: "", outgoing: true, rich: body.card ?? {}, ...(body.connect ? { connect: body.connect } : {}) };
+  // One that hands the bot's browser over to the person shows the page, and takes what they do there (`browser_handover`).
+  if (kind === "card") return { ...base, ...carried(entry), kind: "reply", from: bot, to: "user", text: "", outgoing: true, rich: body.card ?? {}, ...(body.connect ? { connect: body.connect } : {}), ...(handoverOf(body.browser_handover) ? { handover: handoverOf(body.browser_handover) } : {}) };
   if (kind !== "text") return null;
   // What the bot said last in a room's turn is the room's, and shows there.
   if (body.in_room) return null;

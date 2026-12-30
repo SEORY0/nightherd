@@ -43,6 +43,7 @@ use crate::work;
 
 mod assistant;
 mod attachments;
+mod browser;
 mod channels;
 mod chat;
 mod choices;
@@ -209,6 +210,8 @@ pub struct ServiceOptions {
     /// Other places for the built-in connectors than the real ones: stand-ins
     /// on this machine, for tests (see `connectors::builtin`).
     pub connector_endpoints: Arc<crate::connectors::builtin::Overrides>,
+    /// How the bots' browsers are run: which Chrome, and whether with a window.
+    pub browser: crate::browser::BrowserOptions,
 }
 
 pub type Harnesses = Box<
@@ -249,6 +252,7 @@ impl Default for ServiceOptions {
             connector_limits: crate::connectors::mcp::Limits::default(),
             connector_idle: Duration::from_secs(10 * 60),
             connector_endpoints: Arc::new(crate::connectors::builtin::overrides_from_env()),
+            browser: crate::browser::BrowserOptions::default(),
         }
     }
 }
@@ -430,6 +434,11 @@ pub struct Service {
     outside: routines::Outside,
     /// The gateway for the person's other devices, while it runs.
     remote: remote::Remote,
+    /// The bots' browsers, each a Chrome of its own (see `browser`). They
+    /// end with this.
+    browser: crate::browser::BrowserManager,
+    /// In which turn a bot took a page in, and the handovers under way.
+    browsing: browser::Browsing,
 }
 
 impl Service {
@@ -457,7 +466,10 @@ impl Service {
         let timeline = store.timeline.clone();
         let events = timeline.events().clone();
         let vault = crate::vault::Vault::new(home, options.vault);
+        let browser = crate::browser::BrowserManager::new(home, options.browser.clone());
         let service = Self {
+            browser,
+            browsing: browser::Browsing::default(),
             audit: crate::audit::Audit::new(home),
             vault,
             home: home.clone(),
@@ -518,6 +530,7 @@ impl Service {
         service.sessions_recover();
         service.jobs_recover();
         service.stops_recover();
+        service.browser_recover();
         Ok(service)
     }
 
@@ -747,6 +760,19 @@ impl Service {
             "webhook.list" => self.webhook_list(params),
             "webhook.delete" => self.webhook_delete(params),
             "push.list" => self.push_list(params),
+            "browser.status" => self.browser_status(params),
+            "browser.history" => self.browser_history(params),
+            "browser.downloads" => self.browser_downloads(params),
+            "browser.open" => self.browser_open(params),
+            "browser.read" => self.browser_read(params),
+            "browser.click" => self.browser_click(params),
+            "browser.type" => self.browser_type(params),
+            "browser.screenshot" => self.browser_screenshot(params),
+            "browser.upload" => self.browser_upload(params),
+            "browser.handover" => self.browser_handover(params),
+            "browser.handover_action" => self.browser_handover_action(params),
+            "browser.handover_done" => self.browser_handover_done(params),
+            "browser.close" => self.browser_close(params),
             "core.status" => Ok(json!({ "core": self.probe_core() })),
             other => Err(ServiceError::new("unknown_op", format!("unknown op {other:?}"))),
         }
@@ -1232,6 +1258,8 @@ impl Service {
         context::forget(&self.home, &id);
         self.forget_terminal(&id);
         drop(store);
+        // Its browser ends, and what it was signed in to goes with its profile.
+        self.browser_forget(&id);
         // And what the search has of its chat and its notes.
         self.search_refresh();
         Ok(json!({ "deleted": id, "killed_terminal": killed }))
@@ -2412,6 +2440,7 @@ impl Service {
         self.close_sessions();
         self.close_jobs();
         self.close_connectors();
+        self.close_browsers();
         if let Some(hold) = &self.options.awake {
             let _ = hold(false);
         }

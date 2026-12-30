@@ -202,6 +202,9 @@ impl Service {
         };
         let places = Places::of(&self.home, bot).map_err(|e| e.to_string())?;
         let name = format!("mcp__herdr__{tool}");
+        // Also what a page said in this turn (see `browser`).
+        let outside = self.store().outside(bot);
+        let outside = outside || self.page_seen(bot);
         let asked = Asked {
             bot,
             tool: &name,
@@ -209,7 +212,7 @@ impl Service {
             cwd: &cwd,
             places: &places,
             autonomy: config.autonomy,
-            outside: self.store().outside(bot),
+            outside,
             coding: Settings::load(&self.home)
                 .is_ok_and(|settings| settings.coding.agent.is_some()),
         };

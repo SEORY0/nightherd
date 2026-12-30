@@ -1762,6 +1762,10 @@ impl Service {
             (None, Asker::Job(_)) => (crate::config::Autonomy::Ask, true),
             (None, Asker::Bot(..)) => (config.autonomy, self.store().outside(bot)),
         };
+        // What a page said in this turn is somebody else's word too: from
+        // then on the turn is asked about like one that began outside (see `browser`).
+        let page = !outside && matches!(asker, Asker::Bot(..)) && self.page_seen(bot);
+        let outside = outside || page;
         let asked = review::Asked {
             bot,
             tool: &approval.tool,
@@ -1772,7 +1776,10 @@ impl Service {
             outside,
             coding,
         };
-        let verdict = review::decide(&asked, &review::load(&self.home));
+        let mut verdict = review::decide(&asked, &review::load(&self.home));
+        if page && verdict.by == review::By::Outside {
+            verdict.reason = super::browser::PAGE_SEEN.into();
+        }
         // Whether this is the run of a routine: its own session, a subagent
         // that was started in one, or a turn of the bot that one began or
         // that took one in since it began.
@@ -2224,6 +2231,8 @@ impl Service {
         let mut untold: Vec<_> = untold.collect();
         drop(approvals);
         untold.extend(self.connector_approval_notices());
+        // A browser that was handed over waits for the person the same way.
+        untold.extend(self.handover_notices());
         untold
     }
 
@@ -2239,6 +2248,7 @@ impl Service {
             approval.told = true;
         }
         self.connector_approval_told(id);
+        self.handover_told(id);
     }
 }
 

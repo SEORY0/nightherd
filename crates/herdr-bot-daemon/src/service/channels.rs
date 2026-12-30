@@ -120,14 +120,27 @@ pub(super) struct Caught(Mutex<HashMap<String, Value>>);
 /// in meanwhile does not move such a link's cursor, or the cursor would
 /// pass what was not fetched yet; how far it came is kept here until the
 /// look for what was missed got to the end of the link.
+///
+/// The count of how often a connection came up is one for all of them,
+/// and is not forgotten with a connection: a number is never given twice,
+/// so a look that began before a connection was hung up cannot pass for
+/// one that began after it came up again.
 #[derive(Default)]
-pub(super) struct Behind(Mutex<HashMap<String, Waiting>>);
+pub(super) struct Behind(Mutex<Held>);
+
+#[derive(Default)]
+struct Held {
+    /// The last number given to a connection that came up.
+    ups: u64,
+    waiting: HashMap<String, Waiting>,
+}
 
 #[derive(Default)]
 struct Waiting {
     /// The connection came up with a history to ask: each link waits for a look.
     late: bool,
-    /// How often it came up. What came in before the last time says nothing of what was missed since.
+    /// The number of the last time it came up (see `Held::ups`), 0 before the first. What came in
+    /// before the last time says nothing of what was missed since.
     ups: u64,
     /// Links that a look read to their end since it last came up.
     caught: HashSet<String>,
@@ -139,16 +152,18 @@ struct Waiting {
 
 impl Behind {
     fn of<T>(&self, connection: &str, change: impl FnOnce(&mut Waiting) -> T) -> T {
-        change(self.0.lock().unwrap().entry(connection.to_owned()).or_default())
+        change(self.0.lock().unwrap().waiting.entry(connection.to_owned()).or_default())
     }
 
     /// The connection is there (again): its links are behind, where there is a history to ask.
     fn up(&self, connection: &str, history: bool) {
-        self.of(connection, |waiting| {
-            (waiting.late, waiting.ups) = (history, waiting.ups + 1);
-            waiting.caught.clear();
-            waiting.live.clear();
-        });
+        let mut held = self.0.lock().unwrap();
+        held.ups += 1;
+        let ups = held.ups;
+        let waiting = held.waiting.entry(connection.to_owned()).or_default();
+        (waiting.late, waiting.ups) = (history, ups);
+        waiting.caught.clear();
+        waiting.live.clear();
     }
 
     fn ups(&self, connection: &str) -> u64 {
@@ -204,7 +219,48 @@ impl Behind {
     }
 
     fn forget(&self, connection: &str) {
-        self.0.lock().unwrap().remove(connection);
+        self.0.lock().unwrap().waiting.remove(connection);
+    }
+}
+
+#[cfg(test)]
+mod behind_tests {
+    use super::Behind;
+
+    #[test]
+    fn a_look_from_before_a_connection_was_forgotten_does_not_catch_it_after_it_came_up_again() {
+        let behind = Behind::default();
+        behind.up("slack", true);
+        // A look begins, and outlives the line.
+        let stale = behind.ups("slack");
+        behind.look("slack", "general");
+        behind.forget("slack");
+        // It is there again: something was written in the gap, and one more message comes in.
+        behind.up("slack", true);
+        assert!(behind.ups("slack") > stale, "a number is not given twice");
+        assert!(behind.hold("slack", "general", "5"));
+        // The old look read to the end of what it saw: that is not the end of the gap.
+        assert_eq!(behind.looked("slack", "general", Some(stale)), None);
+        assert!(behind.hold("slack", "general", "6"), "the link is still behind");
+        // A look that began after it came up is the one that catches it.
+        let fresh = behind.ups("slack");
+        behind.look("slack", "general");
+        assert_eq!(behind.looked("slack", "general", Some(fresh)), Some("6".to_owned()));
+        assert!(!behind.hold("slack", "general", "7"));
+    }
+
+    #[test]
+    fn the_numbers_only_go_up_over_all_connections() {
+        let behind = Behind::default();
+        let mut seen = Vec::new();
+        for connection in ["a", "b", "a"] {
+            behind.up(connection, false);
+            seen.push(behind.ups(connection));
+            behind.forget(connection);
+            assert_eq!(behind.ups(connection), 0, "a forgotten one never came up");
+            behind.forget(connection);
+        }
+        assert!(seen.windows(2).all(|pair| pair[0] < pair[1]), "{seen:?}");
     }
 }
 

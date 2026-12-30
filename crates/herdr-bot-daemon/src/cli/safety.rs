@@ -197,7 +197,7 @@ pub(super) fn review(context: &mut Context, action: &str, args: Vec<String>) -> 
     }
 }
 
-fn handoff_failed(error: std::io::Error) -> Failure {
+pub(super) fn handoff_failed(error: std::io::Error) -> Failure {
     let code = match error.kind() {
         std::io::ErrorKind::NotFound => "not_found",
         std::io::ErrorKind::InvalidInput => "invalid",

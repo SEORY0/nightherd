@@ -126,7 +126,7 @@ fn core_has_the_skills_every_bot_begins_with() {
     assert_eq!(
         names,
         [
-            "delegate-well", "first-week", "keep-in-mind", "looking-up", "make-a-file", "on-a-website", "plugin-setup",
+            "capture-page", "delegate-well", "first-week", "keep-in-mind", "looking-up", "make-a-file", "on-a-website", "plugin-setup",
             "show-the-result", "team-handoff", "where-was-that", "write-as-me",
         ]
     );
@@ -159,7 +159,7 @@ fn core_and_everyday_name_only_tools_that_there_are() {
         for (path, text) in tree(&source().join(id)).iter().filter(|(path, _)| path.ends_with(".md")) {
             for later in [
                 "ask_person_via_parent",
-                "capture-page", "find-a-time", "clear-the-inbox",
+                "find-a-time", "clear-the-inbox",
             ] {
                 assert!(!text.contains(later), "{id}/{path}: {later}");
             }

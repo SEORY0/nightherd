@@ -80,7 +80,7 @@ pub mod budget {
     /// The skills by name and description.
     pub const SKILLS: usize = 3_584;
     /// The daemon's tools and how to call them.
-    pub const TOOLS: usize = 2_304;
+    pub const TOOLS: usize = 2_560;
     /// All of a bot that is not the main one.
     pub const FIXED: usize = BASE + RULES + PERSONA + MEMORY + SKILLS + TOOLS;
 }
@@ -706,7 +706,7 @@ mod tests {
     }
 
     /// No text names a tool that the daemon does not have, or an ability
-    /// of a later phase. Apps that the person connected are there since
+    /// of a later phase (a browser is there since Phase 27). Apps that the person connected are there since
     /// Phase 22, by that word: "connector" is the daemon's, and no bot's.
     #[test]
     fn the_prompts_name_only_what_there_is() {
@@ -717,7 +717,6 @@ mod tests {
                 // A subagent and a bot that works for another one ask with ask_person.
                 "ask_person_via_parent",
                 "connector",
-                "browser",
             ] {
                 assert!(!text.contains(later), "{name}: {later}");
             }

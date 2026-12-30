@@ -17,6 +17,7 @@ use herdr_bot_daemon::{BotHome, Request, Response, Service, VERSION, autostart, 
 
 mod approvals;
 mod background;
+mod browser;
 mod chat;
 mod choices;
 mod connectors;
@@ -458,7 +459,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
         out(&HELP.replace(
             "%MORE%",
             &format!(
-                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
                 chat::HELP,
                 choices::HELP,
                 approvals::HELP,
@@ -472,6 +473,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
                 routines::HELP,
                 channels::HELP,
                 remote::HELP,
+                browser::HELP,
                 background::HELP
             ),
         ));
@@ -526,6 +528,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
         "autostart",
         "remote",
         "webhook",
+        "browser",
     ]
     .contains(&command.as_str());
     let action = if group && !args.is_empty() {
@@ -595,6 +598,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
         ("autostart", _) => background::autostart(context, &action, args),
         ("remote", _) => remote::run(context, &action, args),
         ("webhook", _) => remote::webhook(context, &action, args),
+        ("browser", _) => browser::run(context, &action, args),
         ("mcp", _) => mcp::run(context, args),
         ("tool", _) => tools::run(context, args),
         (_, "") if group => usage(format!("{command} needs a subcommand")),

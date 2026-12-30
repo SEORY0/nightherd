@@ -191,6 +191,8 @@ export class HomePage {
       fact: [one.bot ? `${name} wants to remember this · ${categoryName(one.title ?? "", { name })}` : `A fact waits for you · ${categoryName(one.title ?? "")}`, one.text],
       approval: [`${one.subagent ? `A subagent of ${name}` : name} wants to use ${one.title || "a tool"}`, [one.subagent?.title, one.text].filter(Boolean).join(" · ")],
       task: [job?.coding ? `${worker(host, job)} needs you for ${name}` : `A subagent of ${name} needs you`, one.title],
+      // Its browser waits at a sign-in, a code, a puzzle or a payment: the page is in its chat.
+      handover: [`${name} needs you in its browser`, one.text],
       terminal: [`${name} needs you`, one.title],
       agent: [`${name} needs you`, [one.title, one.where].filter(Boolean).join(" · ")],
     }[one.kind] ?? [name, one.title];
@@ -204,6 +206,7 @@ export class HomePage {
       routine: () => [button("look", "Look", (_e, cx) => host.go({ kind: "page", id: "automations" }, cx)), button("yes", "Turn on", tell(["routine", "approve", id]), true)],
       outgoing: () => [button("look", "Look", (_e, cx) => host.go({ kind: "bot", id: one.bot }, cx))],
       draft: () => [button("look", "Look", (_e, cx) => host.go({ kind: "bot", id: one.bot }, cx), true)],
+      handover: () => [button("look", "Open", (_e, cx) => host.go({ kind: "bot", id: one.bot }, cx), true)],
       // It read like an instruction to a bot, or the bot saves only what the person agreed to.
       fact: () => [...(keeper ? [button("look", "Look", (_e, cx) => host.see(keeper, "memory", cx))] : []), button("no", "Reject", tell(["know", "forget", id])), button("yes", "Accept", tell(["know", "accept", id]), true)],
       choice: () => [button("answer", "Answer", (_e, cx) => host.go({ kind: "bot", id: one.bot, asked: id }, cx), true)],

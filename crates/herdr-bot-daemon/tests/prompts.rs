@@ -50,7 +50,7 @@ fn a_bot_with_nothing_of_its_own_is_told_how_to_work_who_it_is_and_its_tools() {
     );
     for name in [
         "write-as-me", "keep-in-mind", "where-was-that", "delegate-well", "team-handoff", "make-a-file", "show-the-result",
-        "plugin-setup", "looking-up", "on-a-website", "first-week",
+        "plugin-setup", "looking-up", "on-a-website", "capture-page", "first-week",
     ] {
         let line = text.lines().find(|line| line.starts_with(&format!("- {name}: "))).unwrap_or_else(|| panic!("{name}: {text}"));
         assert!(line.contains(" Use ") && !line.ends_with('…'), "{line}");

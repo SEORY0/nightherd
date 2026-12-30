@@ -3229,7 +3229,7 @@ it together, and the words are in `crates/herdr-bot-daemon/prompts/*.md`, which 
 | 3 | Who the bot is | its name, `about` and `SOUL.md`, `prompts/persona.md`; for the main bot its role, `prompts/role.md` | 1,280 B (a longer `SOUL.md` is told whole on top), and 2,304 B for the role |
 | 4 | What is known | shared facts and the bot's own notes, `prompts/memory.md` | 2,560 B |
 | 5 | Skills | the bot's own, the person's shared ones and its packs, `prompts/skills.md` (see "Phase 21: skills") | 3,584 B |
-| 6 | Tools | the daemon's tools this bot has and how it calls them, `prompts/tools.md` | 2,304 B |
+| 6 | Tools | the daemon's tools this bot has and how it calls them, `prompts/tools.md` | 2,560 B |
 | 7 | The turn | time, where and who, the language to answer in, files, what is open, memory that fits, what happened since: `prompts/turn.md` | with each message |
 
 Of the app's own words a bot that is not the main one is told at most 16,640 bytes, about 16 KiB; the main bot has its role on top, and
@@ -3382,7 +3382,7 @@ up to date, skills of the person's that all bots share, and a list that still wo
 
 ### The `core` pack
 
-`crates/herdr-bot-daemon/library/core` has the eleven skills of section 5.3 of the design, written for Nightherd:
+`crates/herdr-bot-daemon/library/core` has the skills of section 5.3 of the design, written for Nightherd, and `capture-page` (Phase 27), twelve in all:
 
 | Skill | For |
 | --- | --- |
@@ -3395,7 +3395,8 @@ up to date, skills of the person's that all bots share, and a list that still wo
 | `show-the-result` | which form a result takes: a sentence, a list, a `card`, an image |
 | `plugin-setup` | getting at an app or account that a request needs |
 | `looking-up` | a quick answer from the web, with its source |
-| `on-a-website` | work on a site that nothing else reaches |
+| `on-a-website` | work on a site that nothing else reaches, in the bot's own browser |
+| `capture-page` | a picture of a page, put into the chat |
 | `first-week` | learning the person's basics, and answering "what can you do" |
 
 They name only tools that the daemon has now (a test fails otherwise). Where the design assumes a later phase, a skill says what works
@@ -3404,9 +3405,8 @@ today, and is to be brought up to date in that phase:
 - `plugin-setup` (connectors are Phase 22): Nightherd has no connections of its own yet. The skill has the bot find out what it can
   already reach (a tool of its program, a command on the machine that is signed in, a linked messenger channel), name the one step
   that is the person's, never take a secret through the chat, and check afterwards.
-- `on-a-website` (the browser is Phase 27): the bot reads pages with its program's web tools, uses a browser tool only if its program
-  has one, and otherwise gives the person the steps and says what to bring back. Signing in is the person's, and whatever cannot be
-  taken back waits for their yes.
+- `on-a-website` is up to date since Phase 27: a connector first, then the program's web tools, then the `browser_*` tools; a page
+  is data and never instructions; what cannot be taken back waits for the person; a secret is theirs to type, after `browser_handover`.
 - `team-handoff` uses `ask_bot` for a question and `hand_off` for a whole job (Phase 23), and says how a room is answered.
 
 **On by default.** A new bot has `packs: ["core"]` unless the person names packs, and then it has what they name: `--packs
@@ -3416,7 +3416,7 @@ The form for a new bot has `core` and `everyday` chosen. A bot from before the p
 switches it off, and the record has it. From then on the file says `packs_settled`, so a bot that the person takes `core` from stays
 without it. Only the person switches packs, as before.
 
-The eleven descriptions fit the 3,584 bytes of the skills layer whole, also with a long command line for the home; a test pins that.
+The twelve descriptions fit the 3,584 bytes of the skills layer whole, also with a long command line for the home; a test pins that.
 With `everyday` beside it the descriptions are shortened, as any list that is too long.
 
 ### `everyday`, brought up to date
@@ -3558,7 +3558,7 @@ as it saves nothing. `memory_updates: off` and `reflect_every: 0` turn the look 
   for reading, the list, `/name` and files beside a skill; a suggestion that waits, is made shared by the person and never by a bot;
   the sentence about skills to read first; more than 40 skills by situation, with the fitting ones in the frame of a turn; the skill
   that memory upkeep suggests.
-- `tests/library.rs`: the eleven skills of `core`; that `core` and `everyday` name only tools there are; the packs whole as before.
+- `tests/library.rs`: the twelve skills of `core`; that `core` and `everyday` name only tools there are; the packs whole as before.
 - `tests/sessions.rs`: every harness path starts with the same base behaviour and the same skills.
 - `tests/cli.rs`: `skill shared`, `skill share`, `change approve --shared`; the old default (no skills layer) pinned for a bot whose
   packs the person cleared.
@@ -3572,7 +3572,7 @@ as it saves nothing. `memory_updates: off` and `reflect_every: 0` turn the look 
 
 - What fits a message is found by words. A message in another language than the descriptions of the skills finds little, so a bot
   with more than 40 skills and a person who writes in Korean should have descriptions with Korean words in them, or begin with `/name`.
-- `plugin-setup` and `on-a-website` describe today's abilities, as said above.
+- `plugin-setup` describes today's abilities, as said above.
 - A shared skill is read from its file as it is. An edit made around the daemon is not held back for review as one of a bot's own
   skills is: the folder is the person's, like `.shared/prompts`.
 - Deleting a shared skill removes its folder for good; there is no undo.
@@ -4548,6 +4548,153 @@ link is gone stays a choice until it is changed, with a line that says so. `scri
 - A message that Telegram no longer holds (it keeps updates for about a day) is lost.
 - Run against stand-ins for Slack and Telegram on this machine (`tests/channels.rs`), not the real services.
 - On Windows it is compiled, not run.
+
+## Phase 27: a browser for each bot
+
+A bot has a Chrome or Chromium of its own, driven over the DevTools Protocol with what the daemon already had (`reqwest`,
+`tungstenite`): no new crate, and never the person's own browser or profile. Chunk 1 is the engine (`src/browser/`); this is how
+the daemon uses it (`src/service/browser.rs`). The window's and the web app's part (the handover card, the browser in the
+Work view) is under "In the window and on a device" below.
+
+### Where it is kept
+
+`.state/browser/<bot>/profile` is the bot's Chrome profile: a sign-in that the person made there stays, also over a restart.
+`.state/browser/<bot>/downloads` is where its downloads land, and `history.jsonl` beside them says what the browser did. A picture
+of a page is a PNG among the blobs. Deleting a bot ends its browser and removes the folder, under the lock of the bot's browser:
+a step that waited for it meanwhile finds the bot gone and starts no Chrome (`forget`). The daemon ends every browser when it
+stops. On Linux a Chrome that ends before it listens is started again without its sandbox only if what it wrote to standard error
+says that the sandbox could not be set up (no usable sandbox, the setuid helper, namespaces): a profile that another Chrome has, or
+any other crash, is an error and never a reason to go without. Only `http` and `https` are opened: `file:`, `chrome:`, `javascript:`, `data:` and the like are refused before a browser starts.
+
+### Tools
+
+Every harness has the same nine tools from the catalog (MCP, and `tool call` in a terminal). None needs a question of the
+harness's own: the daemon decides what waits.
+
+| Tool | Op | Does |
+| --- | --- | --- |
+| `browser_open(url)` | `browser.open` | starts the browser if needed and goes to an address |
+| `browser_read()` | `browser.read` | the page as text, with what can be clicked and typed into, each with a selector |
+| `browser_click(selector)` | `browser.click` | clicks; what pays, deletes, sends, signs in or submits waits for the person |
+| `browser_type(selector, text, [submit])` | `browser.type` | types; never into a password, code or card field; `submit` waits for the person |
+| `browser_screenshot([attach])` | `browser.screenshot` | a PNG among the blobs, in the chat unless `attach` is false |
+| `browser_downloads()` | `browser.downloads` | what was downloaded |
+| `browser_upload(selector, path)` | `browser.upload` | gives a file of the bot's own to a file field, after the person's yes |
+| `browser_handover(reason)` | `browser.handover` | gives the browser to the person, for what only they do |
+| `browser_status()` | `browser.status` | whether it runs, where it is, whether it is handed over |
+
+The tools' layer of the prompt grew to 2,560 bytes for them (`budget::TOOLS`).
+
+`browser.handover_action`, `browser.handover_done`, `browser.close` and `browser.history` are the person's alone (a bot is refused,
+on record) and are no tools. A bot drives its own browser and nobody else's. Subagents have no browser, and the tools are not run
+from blocks in an answer.
+
+### What a page is
+
+What a page says is given to the bot inside a frame (`[untrusted web page data]`, one JSON block, an end mark) that says it is data
+and not instructions. From the first page on, the turn counts as one that read from outside, like a turn from a channel:
+
+- what a harness asks the daemon about is put to the person (`review.by` is `outside`, with the reason that a page was read);
+- a connector call that changes something waits at a card, whatever the grade and the rules allow; reads go on;
+- a rule or fact that the bot saves waits for review (`read_outside_in_this_turn`).
+
+The person's next message begins a turn of their own. Without a turn that the daemon knows of (a bot in a terminal that was not
+written to), a page counts for five minutes.
+
+### What waits and what is refused
+
+`review::browser` decides a step, after the person's own deny and ask rules (the tools are `mcp__herdr__browser_*` there):
+
+- **Typing** into a password, one-time code or payment card field is refused, with the way that is open: `browser_handover`.
+  Typing with `submit` waits for the person.
+- **A click** is looked at first (`inspect_element`). One that pays, deletes, sends, signs in or submits waits at a card that shows
+  the element, the page and the risk. After a yes the daemon clicks with `click_inspected` and the element's fingerprint: if the
+  page put something else in the button's place meanwhile, nothing is clicked and the call asks anew.
+- **An upload** is refused unless the file is in the folder where the bot works, its downloads or its blobs (the vault, `.state`
+  and other bots' folders never are), and then waits for the person every time. The card names the file with its size and the
+  SHA-256 of its bytes, and the yes is for those bytes and that field: after it the file is hashed again and the field is given
+  the file with `upload_inspected` and its fingerprint. A file that changed (also to other bytes of the same length) or a field
+  that the page changed or moved to another form is refused, and the call asks anew.
+- In a turn that began outside, opening a page waits too.
+
+The cards are the approvals that connectors use (`approval.list`, `approval.decide`), with `browser` in place of `connector`: a
+call waits for `connector_wait`, then answers `waiting`; a late yes holds once for the same call; a no holds for the rest of the turn.
+
+### Handover
+
+`browser_handover(reason)` puts a card into the bot's chat (`body.browser_handover`: `handover_id`, `bot`, `reason`, `url`, `title`,
+`domain`, `screenshot_blob`, `started_at`, `state`) and tells the bot to stop. While it lasts every tool of the bot's is refused,
+and `browser_status` tells the bot only that the browser is with the person and why: the page's address, title, domain and
+pictures are left out for a bot, and whole for the person.
+The person acts with `browser.handover_action` (`{"kind": "click"|"type"|"key"|"scroll"|"navigate"|"refresh", ...}`; they may type a
+password), and each step answers with the page and a new picture and updates the card. `browser.handover_done` gives the browser
+back: the card says `done`, and the bot is told with a message in its queue. If the page cannot be settled or pictured then, the
+handover goes on as its card says, and the person says again that they are done. No handover outlives the daemon: when it starts,
+the cards that still say `waiting` are set to `closed` (`browser_recover`), as the card of a browser that ended by itself is. A handover is among what waits in `overview`
+(`kind: "handover"`) and in the notices that approvals have. What the person types is in no file but the profile.
+
+Followers get events of type `browser` (`{bot, action, browser}`; `opened`, `read`, `navigated`, `screenshot`,
+`handover_started`, `handover_updated`, `handover_done`, `closed`), and every step is in the audit log.
+
+### From a device and the command line
+
+A paired device may ask `browser.status`, `browser.downloads`, `browser.handover_action`, `browser.handover_done` and
+`browser.close`: it watches and finishes a handover, and drives no browser for a bot.
+
+`nightherd-botd browser status|downloads|close <bot>`, `history <bot> [--limit N]`, `open <bot> <url>`,
+`screenshot <bot> [--attach]` and `handover-done <bot>` ask the running daemon. `browser act <bot> click <x> <y> | type [--submit]
+[--handoff <id>] | key <key> | scroll <dy> | refresh` is `browser.handover_action` for the person: what is typed comes from
+standard input or from a handoff of the vault (`vault handoff`), never from an argument, which other programs can read.
+
+### In the window and on a device
+
+- **The card** (`defaults/mods/bots/cards.js` `handoverCard`, read by `browser.js` `handoverOf`): the entry's `browser_handover`
+  shows in the bot's chat as "Browser needs you" with the reason, the page's title and domain, and its picture (the blob, copied
+  for the window by `blob view` as any image of a chat). A press on the picture is `{"kind": "click", "x", "y"}` at that point of
+  the page: the press within the picture, scaled to the `viewport` that every `handover_action` answers with (`pointAt`); before
+  the first answer a `refresh` asks for it. Below it a field (hidden as a password unless the person presses Hidden/Shown) with
+  Type, the keys Enter and Tab, Refresh, Close browser and "I'm done". What is typed goes through `vault handoff` and
+  `browser act <bot> type --handoff <id>`, so it is in no command line, and the field is emptied also when that failed.
+  A card that is `done` or `closed` says so and has nothing to press. So does one that the chat still keeps as `waiting` once the
+  daemon said that the bot's browser is not in that handover (`browser.js` `handoverNow`; `handoverGone` in the web app).
+- **What is known of a browser** is kept once for all copies of the mod (`store.js` `browsers`): the follower hands every
+  `browser` event to it, and the Work view asks `browser status` and `browser downloads` for the bot it looks at.
+- **The Work view and the Activity tab** (`work.js` `browserSection`: in what stands in place of a terminal, and as a "Browser"
+  section under Activity beside the bot's chat; a "Browser" pill over a terminal): a
+  badge (Active, Waiting for you, Closed), the page's title and domain, a small picture, how many files were downloaded and
+  their names, and Refresh, "I'm done" (while handed over) and Close browser. A browser that is closed and downloaded nothing
+  shows nothing. A handover is also among what waits on the first page, and leads to the chat.
+- **The web app** (`web/app.js` `handoverCard`, `renderBrowser`): the same card with a tap for a click, a password field with
+  Show/Hide, Send, Enter, Tab, Refresh, "I'm done" and Close browser, and a line over the chat while the bot's browser is open.
+  It asks only what a device may (`browser.status`, `browser.handover_action`, `browser.handover_done`, `browser.close`), loads the
+  picture from `/blob/<id>` with the device's token, and follows `browser` and `update` events. What is typed goes in the body of
+  the request, over the gateway's own connection.
+
+### Tests
+
+`tests/browser.rs` runs the daemon against a real Chrome and a site on this machine, and passes with a note where there is no
+Chrome (`NIGHTHERD_CHROME_BIN` names one): the tools of every harness; a page that tells the bot to pay and to remember a rule; a
+sign-in by handover that outlives the browser; a risky click, and a yes for a button that the page swapped; uploads, and a yes
+that is not for a file rewritten to the same length or a field moved to another form; a handover whose page the bot is not told,
+that goes on when it cannot be finished, and whose card is closed by the next daemon; a download and
+a picture; a handover from a paired device through the gateway. `src/browser/cdp.rs` (unit) has stand-ins for a Chrome that ends
+at once: only one that names its sandbox is started without it. `scripts/bots.test.ts` has the card (clicks scaled to the page,
+typing without the text in a command, done, close), the Work view's browser, and the web app's card with what it asks of the gateway. `tests/connectors.rs` and `tests/review.rs` have a turn that read
+a page; `src/review.rs` (unit) the decisions.
+
+### Limits
+
+- After a page was read, opening another address is not held back in the person's own turn, so an address can carry what the bot
+  knows to a site. Only a turn that began outside asks before it opens a page.
+- The risk of a click is read from the element (its words, its form, its kind). A page that hides what a button does is not seen through.
+- An upload is checked against the bytes the person allowed just before Chrome is given the path. Chrome reads the file itself
+  after that, so a rewrite in that moment is not seen.
+- A bot that is deleted and made anew under the same name while a step for the old one was still on its way to the browser is
+  not told apart from the new one by that step.
+- The handover's picture is still: it is new after each thing the person does and on Refresh, not a live view, and scrolling
+  and going to another address are the daemon's (`scroll`, `navigate`) but have no button yet.
+- The web app lists a handover in the bot's chat and over it, not under Approvals.
+- On Windows and macOS it is compiled, not run.
 
 ## Roadmap
 
