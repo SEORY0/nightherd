@@ -51,6 +51,7 @@ pub mod tasks;
 pub mod time;
 pub mod timeline;
 pub mod tools;
+pub mod triggers;
 pub mod vault;
 pub mod work;
 

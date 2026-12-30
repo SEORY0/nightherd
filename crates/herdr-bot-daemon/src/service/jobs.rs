@@ -87,9 +87,87 @@ struct JobState {
     /// That turn was seen to begin. Until then, a turn that ends is one from
     /// before it, whose end was still on its way when the word was sent.
     begun: bool,
-    /// Its last turn is over and its report is being taken: nobody is left
-    /// to tell anything, so no word is kept for it any more.
+    /// Its last turn is over and its report is being taken. A word that
+    /// comes meanwhile is kept, and what was allowed with it too: it is told
+    /// if the report cannot be taken, and goes with the job otherwise.
     reporting: bool,
+    /// A yes that it was told of is held for a turn that took the place of
+    /// one cut off for the person's answer. It stays held while such turns
+    /// are cut off in turn, until one of them ends by itself.
+    holding: bool,
+}
+
+/// What the end of a turn means for its job.
+struct TurnEnd {
+    /// The last text it wrote in that turn.
+    said: Option<String>,
+    /// It still waits for the person's answer to a question.
+    asks: bool,
+    closing: bool,
+    /// The person's answer was put into this turn.
+    redirected: bool,
+    /// The turn that a word of the daemon's began is still under way.
+    told: bool,
+    /// A yes that it was told of holds past this turn.
+    held: bool,
+}
+
+impl JobState {
+    /// Takes in the end of a turn. The next turn's words are its own.
+    fn turn_ended(&mut self, turn: &str, outcome: &harness::Outcome) -> TurnEnd {
+        let redirected = std::mem::take(&mut self.redirected);
+        // The turn that a word of the daemon's began is over, or one after
+        // it: a harness that cannot take the person's answer in ends that
+        // turn and begins the next with it, which is the one that ends in
+        // the report. Only a turn from before the word leaves it standing.
+        let cut = redirected && *outcome == harness::Outcome::Interrupted;
+        let known = self.told.is_some();
+        let over = self.begun || self.told.as_deref() == Some(turn);
+        if known && over {
+            self.told = None;
+            self.begun = false;
+        }
+        // Cut off for the answer before it could act on the word: a yes that
+        // it was told of holds for the answer's turn, and for the one that
+        // takes its place when that is cut off for another answer too.
+        let carried = std::mem::take(&mut self.holding);
+        let held = (known && (!over || cut)) || (carried && cut);
+        self.holding = held && cut;
+        let last = self
+            .parts
+            .iter()
+            .rev()
+            .find(|(_, text)| !text.trim().is_empty());
+        let said = last.map(|(_, text)| text.trim().to_owned());
+        self.parts.clear();
+        TurnEnd {
+            said,
+            asks: !self.asked.is_empty(),
+            closing: self.closing,
+            redirected,
+            told: self.told.is_some(),
+            held,
+        }
+    }
+
+    /// Keeps a word for it. `None` when the daemon ends it: nobody is left
+    /// to tell. Otherwise whether it only waits for the person's answer, and
+    /// can be told at once. While its report is taken the word is only kept:
+    /// see [`Self::report_failed`].
+    fn keep(&mut self, text: &str) -> Option<bool> {
+        if self.closing {
+            return None;
+        }
+        self.notices.push(text.to_owned());
+        Some(!self.reporting && !self.asked.is_empty())
+    }
+
+    /// Its report could not be taken: it is not over after all, and can
+    /// still be told. Whether a word came for it meanwhile.
+    fn report_failed(&mut self) -> bool {
+        self.reporting = false;
+        !self.notices.is_empty()
+    }
 }
 
 impl Job {
@@ -510,40 +588,14 @@ impl Service {
             HarnessEvent::TurnEnded { turn, outcome } => {
                 // Nobody waits for an answer on its tools any more.
                 self.job_approvals_expire(id);
-                let (said, asks, closing, redirected, told, held) = {
-                    let mut state = job.state.lock().unwrap();
-                    let redirected = std::mem::take(&mut state.redirected);
-                    // The turn that a word of the daemon's began is over, or
-                    // one after it: a harness that cannot take the person's
-                    // answer in ends that turn and begins the next with it,
-                    // which is the one that ends in the report. Only a turn
-                    // from before the word leaves it standing.
-                    let cut = redirected && outcome == harness::Outcome::Interrupted;
-                    let known = state.told.is_some();
-                    let over = state.begun || state.told.as_deref() == Some(turn.as_str());
-                    if known && over {
-                        state.told = None;
-                        state.begun = false;
-                    }
-                    // Cut off for the answer before it could act on the word:
-                    // a yes that it was told of holds for the answer's turn.
-                    let held = known && (!over || cut);
-                    let last = state
-                        .parts
-                        .iter()
-                        .rev()
-                        .find(|(_, text)| !text.trim().is_empty());
-                    (
-                        last.map(|(_, text)| text.trim().to_owned()),
-                        !state.asked.is_empty(),
-                        state.closing,
-                        redirected,
-                        state.told.is_some(),
-                        held,
-                    )
-                };
-                // The next turn's words are its own.
-                job.state.lock().unwrap().parts.clear();
+                let TurnEnd {
+                    said,
+                    asks,
+                    closing,
+                    redirected,
+                    told,
+                    held,
+                } = job.state.lock().unwrap().turn_ended(&turn, &outcome);
                 // What the person decided meanwhile is its next message: it
                 // goes on with that, and reports when that turn ends.
                 // Otherwise this was its last turn, said under the same lock:
@@ -552,7 +604,13 @@ impl Service {
                 let goes_on = !closing
                     && outcome == harness::Outcome::Completed
                     && self.job_told(job, last);
-                if goes_on || held {
+                // Its report is taken below. Until that is done, a late yes
+                // may still come and be kept (see `job_tell`), so what was
+                // allowed goes only once the report is in.
+                let reports = !closing
+                    && outcome == harness::Outcome::Completed
+                    && !(asks || goes_on || told);
+                if goes_on || held || reports {
                     // A yes that it was just told of holds for its next turn.
                     self.connector_cards_expire_job(id);
                 } else {
@@ -568,9 +626,18 @@ impl Service {
                         let report =
                             said.unwrap_or_else(|| "(It ended its turn without a report.)".into());
                         let taken = self.take_report(id, replies::clipped(&report), false);
-                        if taken.is_err() {
+                        let kept = taken.is_err() && job.state.lock().unwrap().report_failed();
+                        if kept {
                             // It is not over after all, and can still be told.
-                            job.state.lock().unwrap().reporting = false;
+                            // What the person decided while the report was
+                            // being taken was kept, and is its next message:
+                            // a yes among it holds for that turn.
+                            self.job_told(job, false);
+                            self.job_waits(id);
+                        } else {
+                            // Over, and what was allowed for later goes with
+                            // it; or nothing more is to be told.
+                            self.connector_approvals_expire_job(id);
                         }
                         taken?;
                     }
@@ -819,8 +886,9 @@ impl Service {
     /// about a call that it no longer waits for. A turn under way is not cut
     /// off for it: it is the next message once that turn ends, and one that
     /// only waits for the person's answer gets it at once. `false` when the
-    /// subagent is over, or its report is being taken: nobody is left to
-    /// tell, and the word is dropped.
+    /// subagent is over: nobody is left to tell, and the word is dropped.
+    /// While its report is being taken the word is kept: it goes with the
+    /// job once the report is in, and is told if that fails.
     pub(super) fn job_tell(&self, task: &str, text: &str) -> bool {
         let Some(job) = self.job(task) else {
             return false;
@@ -831,15 +899,11 @@ impl Service {
         {
             return false;
         }
-        let waits = {
-            let mut state = job.state.lock().unwrap();
-            // Under the lock that the end of its last turn takes: either the
-            // word is seen there and sent, or it is refused here.
-            if state.closing || state.reporting {
-                return false;
-            }
-            state.notices.push(text.to_owned());
-            !state.asked.is_empty()
+        // Under the lock that the end of its last turn takes: either the
+        // word is seen there and sent, or it is kept here until it is known
+        // whether the report was taken.
+        let Some(waits) = job.state.lock().unwrap().keep(text) else {
+            return false;
         };
         // No turn of its own is about to end. If this cannot be sent, it
         // stays for the end of the turn that the person's answer begins.
@@ -1033,4 +1097,115 @@ fn card(task: &Task) -> Value {
         body["report_clipped"] = json!(true);
     }
     body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::Outcome;
+
+    /// A job that was told of a late yes in the turn `word`, which began.
+    fn told() -> JobState {
+        JobState {
+            told: Some("word".into()),
+            begun: true,
+            ..JobState::default()
+        }
+    }
+
+    #[test]
+    fn a_late_yes_holds_while_the_turns_after_it_are_cut_off_for_answers() {
+        let mut state = told();
+        // The person answers a question: the turn of the word is cut off.
+        state.redirected = true;
+        let end = state.turn_ended("word", &Outcome::Interrupted);
+        assert!(end.held && end.redirected && !end.told);
+        // The turn that took its place is cut off for another answer, before
+        // the call was made again; and the one after that too.
+        for turn in ["answer-1", "answer-2"] {
+            state.redirected = true;
+            let end = state.turn_ended(turn, &Outcome::Interrupted);
+            assert!(end.held, "{turn}");
+        }
+        // The turn that ends by itself had its chance: nothing is held past it.
+        let end = state.turn_ended("answer-3", &Outcome::Completed);
+        assert!(!end.held && !state.holding);
+        // And nothing comes back with a later answer.
+        state.redirected = true;
+        assert!(!state.turn_ended("answer-4", &Outcome::Interrupted).held);
+    }
+
+    #[test]
+    fn a_late_yes_is_held_only_for_turns_cut_off_for_an_answer() {
+        // The turn of the word ends by itself: it could act on the word.
+        let mut state = told();
+        assert!(!state.turn_ended("word", &Outcome::Completed).held);
+        // Cut off, but not for an answer: the job fails, and nothing is held.
+        let mut state = told();
+        state.redirected = true;
+        assert!(state.turn_ended("word", &Outcome::Interrupted).held);
+        assert!(!state.turn_ended("answer", &Outcome::Interrupted).held);
+        // An answer that its harness took into the turn does not cut it off.
+        let mut state = told();
+        state.redirected = true;
+        assert!(state.turn_ended("word", &Outcome::Interrupted).held);
+        state.redirected = true;
+        assert!(!state.turn_ended("answer", &Outcome::Completed).held);
+        // A turn from before the word leaves the word standing, and held.
+        let mut state = JobState {
+            told: Some("word".into()),
+            ..JobState::default()
+        };
+        let end = state.turn_ended("before", &Outcome::Completed);
+        assert!(end.held && end.told && !state.holding);
+        // Without a word there is nothing to hold.
+        let mut state = JobState {
+            redirected: true,
+            ..JobState::default()
+        };
+        assert!(!state.turn_ended("any", &Outcome::Interrupted).held);
+    }
+
+    #[test]
+    fn the_end_of_a_turn_says_what_was_written_last_and_clears_it() {
+        let mut state = JobState::default();
+        state.parts.push(("a".into(), "First".into()));
+        state.parts.push(("b".into(), " Hello \n".into()));
+        state.parts.push(("c".into(), "  ".into()));
+        state.asked.push("q".into());
+        let end = state.turn_ended("t", &Outcome::Completed);
+        assert_eq!(end.said.as_deref(), Some("Hello"));
+        assert!(end.asks && !end.closing && !end.redirected && state.parts.is_empty());
+    }
+
+    #[test]
+    fn a_word_that_comes_while_the_report_is_taken_is_kept_until_that_failed() {
+        let mut state = JobState {
+            reporting: true,
+            ..JobState::default()
+        };
+        // It is kept, so that what was allowed with it is not taken back; and
+        // it is not sent at once, even to one with an open question.
+        state.asked.push("q".into());
+        assert_eq!(state.keep("The person allowed it."), Some(false));
+        assert_eq!(state.notices, ["The person allowed it."]);
+        // The report could not be taken: the job goes on, and is told.
+        assert!(state.report_failed());
+        assert!(!state.reporting);
+        assert_eq!(state.notices, ["The person allowed it."]);
+        assert_eq!(state.keep("And this."), Some(true));
+
+        // Nothing came meanwhile: nothing is left to tell.
+        let mut state = JobState {
+            reporting: true,
+            ..JobState::default()
+        };
+        assert!(!state.report_failed());
+        // A job that only works is told at the end of its turn.
+        assert_eq!(state.keep("Later."), Some(false));
+        // One that the daemon ends has nobody left to tell.
+        state.closing = true;
+        assert_eq!(state.keep("Too late."), None);
+        assert_eq!(state.notices, ["Later."]);
+    }
 }

@@ -119,6 +119,14 @@ impl Service {
             day: None,
             day_runs: 0,
             told: false,
+            trigger: None,
+            origin: None,
+            deliver_to: None,
+            expires_at: None,
+            max_runs: None,
+            total_runs: 0,
+            consecutive_failures: 0,
+            last_report: None,
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -190,6 +198,7 @@ impl Service {
         self.person_only(&params)?;
         self.routine_change(&params, |routine, now| match routine.state {
             RoutineState::Proposed => Err(ServiceError::new("conflict", "it waits to be accepted; approve it")),
+            RoutineState::Completed => Err(ServiceError::new("conflict", "it is over: it had its runs, or its time passed")),
             RoutineState::Active => Ok(routine.clone()),
             // What came meanwhile is not made up for.
             RoutineState::Paused => Ok(Routine { state: RoutineState::Active, since_ms: now, ..routine.clone() }),
@@ -206,6 +215,7 @@ impl Service {
             }
             match routine.state {
                 RoutineState::Proposed => Err(ServiceError::new("conflict", "it is not on yet")),
+                RoutineState::Completed => Err(ServiceError::new("conflict", "it is over already")),
                 _ => Ok(Routine { state: RoutineState::Paused, ..routine.clone() }),
             }
         })
