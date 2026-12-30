@@ -1246,6 +1246,10 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   questions and drafts, pauses and runs routines, and reads memory; secrets, permissions and settings stay on the
   desktop. `nightherd-botd webhook create|list|delete` makes signed webhooks that routines follow (`on webhook <name>`;
   the secret is printed once). All of these are the person's alone: a bot and a connected device are refused.
+  In the window, **Remote** (beside Overview, Automations, Channels, Connectors and Safety; `nightherd do bots.remote`) has
+  the same: the switch, the address and the port (this computer or the tailnet's address, never a public one), a pairing
+  code for one device, the connected devices with Revoke, and the webhooks. A pairing code and a webhook's secret show
+  there once.
   The person can add one as `.shared/harnesses/<id>.json` in the bots' home, such as
   `{"name": "Mine", "argv": ["mine"], "structured": {"protocol": "acp", "argv": ["mine", "acp"]}}`.
   A bot runs on any of them (`bot create <id> --harness <name>`), and `--driver structured|acp|terminal` says how:
@@ -1447,7 +1451,7 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   A bot is drawn as a shape in a color whose eyes show what it is at. Clicking the picture beside its chat changes
   both, as does `bot update <bot> --shape star --color red` (the shapes are in the mod's `shapes/`).
   In another layout the palette's Bots and `mod.open {"name": "bots"}` open the
-  same as a dialog, or take a block with props `{bot}`, `{room}` or `{page: "home" | "automations" | "connectors" | "safety" | "search"}`
+  same as a dialog, or take a block with props `{bot}`, `{room}` or `{page: "home" | "automations" | "connectors" | "safety" | "remote" | "search"}`
   (`{page: "connectors", plugin: "<id>"}` opens that app).
   `{part}` draws one part of the default layout and relies on its node ids, so
   to arrange these otherwise, clone that layout.

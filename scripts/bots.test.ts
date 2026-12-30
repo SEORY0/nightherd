@@ -1255,7 +1255,7 @@ test("what the sidebar chose is what the page, the row over it and the panel sho
   await w.press("side", "bots-side-room-design");
   expect(w.text("panel", "bots-room-design")).toStartWith("In this room Ada host · not running Bob not running");
   await w.press("foot", "bots-first");
-  expect(w.text("head")).toBe("Overview Automations Channels Connectors Safety Search");
+  expect(w.text("head")).toBe("Overview Automations Channels Connectors Safety Remote Search");
   expect(find(w.parts.page.draw(), "bots-home")).not.toBeNull();
 });
 
@@ -5282,4 +5282,397 @@ test("the library shows the skills that a connected app brings, after the shared
   // With no app that brings one, the library says nothing of them.
   const none = await shell({ data: { ...chat("ada"), "bots.tab": "library" }, look: { bots: [reads, bob] }, answers: { ...shelf, "skill list": ok({ skills: [], shared: [], packs: [] }) } });
   expect(none.text("panel")).not.toContain("From its connected apps");
+});
+
+// Remote access: the gateway, pairing, the paired devices and the webhooks.
+
+const remoteModule = await import("../defaults/mods/bots/remote.js") as any;
+const { bindProblem, deviceSaid, gatewaySaid, hookNamed, portOf, reachOf, webhookSaid } = remoteModule;
+const before = (ms: number) => new Date(Date.now() - ms - 1000).toISOString();
+const DAY = 86400000;
+
+test("an address to listen on is this computer's alone, a tailnet's or a private network's, and never a public one", () => {
+  expect(["127.0.0.1", "localhost", "::1", "[::1]", "::ffff:127.0.0.1"].map(reachOf)).toEqual(Array(5).fill("loopback"));
+  expect(["100.64.0.1", "100.101.102.103", "100.127.255.254", "fd7a:115c:a1e0::1"].map(reachOf)).toEqual(Array(4).fill("tailnet"));
+  expect(["10.0.0.5", "172.16.0.1", "172.31.9.9", "192.168.1.20", "fd00::1", "fc00::2"].map(reachOf)).toEqual(Array(6).fill("private"));
+  // As settings.rs refuses them: every address at once, public ones, names, and what is no address.
+  expect(["0.0.0.0", "::", "8.8.8.8", "100.63.0.1", "100.128.0.1", "172.32.0.1", "192.169.0.1", "2001:db8::1", "example.com", "999.1.1.1", ""].map(reachOf)).toEqual(Array(11).fill(null));
+  expect(bindProblem("127.0.0.1")).toBe("");
+  expect(bindProblem(" 100.101.102.103 ")).toBe("");
+  expect(bindProblem("0.0.0.0")).toStartWith("That is every address of this computer, the public ones too.");
+  expect(bindProblem("::")).toStartWith("That is every address of this computer");
+  expect(bindProblem("8.8.8.8")).toStartWith("That is a public address.");
+  expect(bindProblem("my-laptop.example")).toStartWith("That is no address.");
+  expect(bindProblem("")).toBe("Give the address of this computer to listen on.");
+  expect(["7420", " 80 ", "65535"].map(portOf)).toEqual([7420, 80, 65535]);
+  expect(["0", "65536", "74 20", "-1", "port", ""].map(portOf)).toEqual(Array(6).fill(null));
+});
+
+test("the gateway's state says who reaches it", () => {
+  const on = { enabled: true, running: true, bind: "100.101.102.103", port: 7420, url: "http://100.101.102.103:7420" };
+  expect(gatewaySaid(null)).toEqual({ title: "Remote access is off", note: "Nothing listens. Paired devices stay paired.", word: "" });
+  expect(gatewaySaid({ enabled: false, running: false, bind: "127.0.0.1", port: 7420 }).title).toBe("Remote access is off");
+  expect(gatewaySaid(on)).toEqual({ title: "Listening at http://100.101.102.103:7420", note: "The devices of your tailnet reach it. Nobody on the public internet does.", word: "done" });
+  expect(gatewaySaid({ ...on, bind: "192.168.1.20", url: "http://192.168.1.20:7420" }).note).toBe("The devices in your private network reach it. Nobody on the public internet does.");
+  expect(gatewaySaid({ ...on, bind: "127.0.0.1", url: "http://127.0.0.1:7420" }).note).toStartWith("Only this computer reaches it.");
+  // Turned on while no daemon runs: it says so, and where it will listen.
+  expect(gatewaySaid({ ...on, running: false, url: null })).toEqual({ title: "Remote access is on, but nothing listens", note: "The daemon starts the gateway at 100.101.102.103:7420 when it next runs.", word: "blocked" });
+  expect(deviceSaid({ id: "dev_1", name: "My phone", created_at: before(3 * DAY), last_seen_at: before(2 * 3600000), revoked_at: null })).toEqual({ title: "My phone", revoked: false, note: "Paired 3d ago · last seen 2h ago" });
+  expect(deviceSaid({ id: "dev_2", name: "", created_at: before(0), last_seen_at: null }).note).toBe("Paired just now · never seen");
+  expect(deviceSaid({ id: "dev_2", name: "" }).title).toBe("dev_2");
+  expect(deviceSaid({ id: "dev_3", name: "Old", created_at: before(40 * DAY), last_seen_at: before(9 * DAY), revoked_at: before(DAY) })).toEqual({ title: "Old", revoked: true, note: "Paired 1mo ago · revoked 1d ago" });
+  expect(webhookSaid({ name: "deploy", url: "http://127.0.0.1:7420/hooks/wh_1", last_received_at: before(5 * 60000) })).toEqual({ title: "deploy", note: "http://127.0.0.1:7420/hooks/wh_1 · last called 5m ago" });
+  expect(webhookSaid({ name: "deploy", url: null, last_received_at: null }).note).toBe("never called");
+  expect(["deploy", "Deploy_2", "a-b"].map(hookNamed)).toEqual([true, true, true]);
+  expect(["", "two words", "a.b", "x".repeat(65)].map(hookNamed)).toEqual([false, false, false, false]);
+});
+
+/** A nightherd-botd whose gateway, devices and webhooks change as they are told. */
+function gateway(start: object = {}) {
+  const it: any = {
+    status: { enabled: false, running: false, bind: "127.0.0.1", port: 7420, url: null, tailscale_ip: "100.101.102.103", hooks_enabled: false, devices_count: 0, ...start },
+    devices: [
+      { id: "dev_old", name: "Old tablet", created_at: before(40 * DAY), last_seen_at: before(9 * DAY), revoked_at: before(DAY), active: false },
+      { id: "dev_phone", name: "My phone", created_at: before(3 * DAY), last_seen_at: before(2 * 3600000), revoked_at: null, active: true },
+    ],
+    webhooks: [{ id: "wh_1", name: "deploy", created_at: before(DAY), last_received_at: null }],
+  };
+  const value = (args: string[], name: string) => args.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3);
+  const url = () => `http://${it.status.bind}:${it.status.port}`, shown = (hook: any) => ({ ...hook, url: `${url()}/hooks/${hook.id}` });
+  it.answers = {
+    "remote status": () => ok(it.status),
+    "remote on": (args: string[]) => {
+      const bind = value(args, "bind") ?? it.status.bind;
+      if (bind === "192.168.9.9") return no("busy", "the gateway cannot listen on 192.168.9.9:7420: it is not an address of this machine");
+      it.status = { ...it.status, enabled: true, running: true, bind, port: Number(value(args, "port") ?? it.status.port), hooks_enabled: args.includes("--hooks") ? true : args.includes("--no-hooks") ? false : it.status.hooks_enabled };
+      it.status.url = url();
+      return ok(it.status);
+    },
+    "remote off": () => { it.status = { ...it.status, enabled: false, running: false, url: null }; return ok(it.status); },
+    "remote pair": () => it.status.running ? ok({ code: "ABCD-EFGH", url: `${url()}/?pair=ABCD-EFGH`, expires_at: new Date(Date.now() + 10 * 60000).toISOString() }) : no("not_ready", "remote access is off: turn it on first (nightherd-botd remote on)"),
+    "remote devices": () => ok({ devices: it.devices }),
+    "remote revoke": (args: string[]) => {
+      it.devices = it.devices.map((one: any) => one.id === args[2] ? { ...one, revoked_at: before(0), active: false } : one);
+      return ok({ device: it.devices.find((one: any) => one.id === args[2]) });
+    },
+    "webhook list": () => ok({ webhooks: it.webhooks.map(shown), hooks_enabled: it.status.enabled && it.status.hooks_enabled }),
+    "webhook create": (args: string[]) => {
+      if (it.webhooks.some((one: any) => one.name === args[2])) return no("exists", `there is a webhook "${args[2]}" already`);
+      it.webhooks = [...it.webhooks, { id: `wh_${it.webhooks.length + 1}`, name: args[2].toLowerCase(), created_at: before(0), last_received_at: null }];
+      const made = shown(it.webhooks.at(-1));
+      return ok({ webhook: made, url: made.url, secret: "5ec2e7".repeat(10), ...(it.status.hooks_enabled ? {} : { note: "calls are taken once remote access is on with webhooks (nightherd-botd remote on --hooks)" }) });
+    },
+    "webhook delete": (args: string[]) => { it.webhooks = it.webhooks.filter((one: any) => one.id !== args[2]); return ok({ deleted: args[2] }); },
+  };
+  return it;
+}
+
+test("the remote page turns the gateway on where the person says, and only in a private network", async () => {
+  const g = gateway(), s = await open({ answers: g.answers });
+  expect(s.text("bots-page-remote")).toBe("Remote");
+  await s.click("bots-page-remote");
+  const page = s.view.pages.remote;
+  for (const call of [["remote", "status"], ["remote", "devices"], ["webhook", "list"]]) expect(s.calls).toContainEqual(call);
+  // Off until the person turns it on, and the fields say where it would listen.
+  expect(s.text("bots-remote-state")).toBe("Remote access is off Nothing listens. Paired devices stay paired.");
+  expect(s.text("bots-remote")).toContain("Only over a private network or a tailnet: never the public internet.");
+  expect([page.bind.value(), page.port.value()]).toEqual(["127.0.0.1", "7420"]);
+  expect(s.text("bots-remote-bind-local")).toBe("This computer · 127.0.0.1");
+  expect(s.text("bots-remote-bind-tailnet")).toBe("Tailnet · 100.101.102.103");
+  expect(find(s.draw(), "bots-remote-url")).toBeNull();
+  // Webhooks and pairing wait for it.
+  expect(find(s.draw(), "bots-remote-hooks").click).toBeUndefined();
+  expect(find(s.draw(), "bots-pair").click).toBeUndefined();
+  expect(s.text("bots-pair-form")).toContain("Turn remote access on first");
+
+  // Every address at once and a public one cannot be chosen: the switch does nothing, and no command is sent.
+  for (const [bind, why] of [["0.0.0.0", "That is every address of this computer, the public ones too."], ["203.0.113.7", "That is a public address."]]) {
+    page.bind.type(bind);
+    expect(s.text("bots-remote-gateway")).toContain(why);
+    expect(find(s.draw(), "bots-remote-switch").click).toBeUndefined();
+  }
+  page.bind.type("127.0.0.1");
+  page.port.type("70000");
+  expect(s.text("bots-remote-gateway")).toContain("A number from 1 to 65535.");
+  expect(find(s.draw(), "bots-remote-switch").click).toBeUndefined();
+  expect(s.calls.some((call: string[]) => call.join(" ").startsWith("remote on"))).toBe(false);
+
+  // The tailnet's address, from its chip.
+  page.port.type("7420");
+  await s.click("bots-remote-bind-tailnet");
+  expect(page.bind.value()).toBe("100.101.102.103");
+  expect(s.text("bots-remote-gateway")).toContain("The devices of your tailnet reach it. Nobody on the public internet does.");
+  await s.click("bots-remote-switch");
+  expect(s.calls).toContainEqual(["remote", "on", "--bind=100.101.102.103", "--port=7420"]);
+  expect(s.text("bots-remote-state")).toBe("Listening at http://100.101.102.103:7420 The devices of your tailnet reach it. Nobody on the public internet does.");
+  expect(s.text("bots-remote-url")).toBe("http://100.101.102.103:7420");
+  await s.click("bots-remote-copy");
+  expect(s.effects.at(-1)).toEqual(["copy", "http://100.101.102.103:7420"]);
+
+  // Webhooks are turned on and off without moving it.
+  await s.click("bots-remote-hooks");
+  expect(s.calls.at(-4)).toEqual(["remote", "on", "--hooks"]);
+  expect(g.status.hooks_enabled).toBe(true);
+  await s.click("bots-remote-hooks");
+  expect(s.calls).toContainEqual(["remote", "on", "--no-hooks"]);
+  expect(g.status).toMatchObject({ hooks_enabled: false, bind: "100.101.102.103" });
+
+  // Another place is asked for with a button; one that it cannot have leaves it where it was, and says why.
+  expect(find(s.draw(), "bots-remote-apply")).toBeNull();
+  page.bind.type("192.168.9.9");
+  await s.click("bots-remote-apply");
+  expect(s.calls).toContainEqual(["remote", "on", "--bind=192.168.9.9", "--port=7420"]);
+  expect(s.text()).toContain("it is not an address of this machine");
+  expect(s.text("bots-remote-state")).toStartWith("Listening at http://100.101.102.103:7420");
+  await s.click("bots-remote-reset");
+  expect(page.bind.value()).toBe("100.101.102.103");
+  page.bind.type("127.0.0.1");
+  page.port.type("7421");
+  await s.click("bots-remote-apply");
+  expect(s.calls).toContainEqual(["remote", "on", "--bind=127.0.0.1", "--port=7421"]);
+  expect(s.text("bots-remote-state")).toStartWith("Listening at http://127.0.0.1:7421 Only this computer reaches it.");
+
+  // Off again: nothing listens, and the devices stay.
+  await s.click("bots-remote-switch");
+  expect(s.calls).toContainEqual(["remote", "off"]);
+  expect(s.text("bots-remote-state")).toStartWith("Remote access is off");
+  expect(find(s.draw(), "bots-device-dev_phone")).not.toBeNull();
+
+  // `bots.remote`, for keys.
+  const keyed = await open({ answers: gateway().answers });
+  keyed.view.command("remote", keyed.cx);
+  await keyed.settle();
+  expect(find(keyed.draw(), "bots-remote")).not.toBeNull();
+});
+
+test("a pairing code is shown once, and a device is revoked with two presses", async () => {
+  const g = gateway({ enabled: true, running: true, bind: "100.101.102.103", url: "http://100.101.102.103:7420" }), s = await open({ answers: g.answers });
+  await s.click("bots-page-remote");
+  const page = s.view.pages.remote;
+
+  // The devices: those that get in first.
+  const rows = () => (find(s.draw(), "bots-remote").children[0].children.find((one: any) => textOf(one).startsWith("Connected devices")).children.at(-1).children ?? []).map((row: any) => row.id);
+  expect(rows()).toEqual(["bots-device-dev_phone", "bots-device-dev_old"]);
+  expect(s.text("bots-device-dev_phone")).toBe("My phone Paired 3d ago · last seen 2h ago Active Revoke");
+  expect(s.text("bots-device-dev_old")).toBe("Old tablet Paired 1mo ago · revoked 1d ago Revoked");
+  expect(find(s.draw(), "bots-device-revoke-dev_old")).toBeNull();
+
+  // A code for one device, with the name the person gave it.
+  page.device.type("-Kim's tablet");
+  await s.click("bots-pair");
+  expect(s.calls).toContainEqual(["remote", "pair", "--name=-Kim's tablet"]);
+  expect(s.text("bots-pairing-code")).toBe("ABCD-EFGH");
+  expect(s.text("bots-pairing-url")).toBe("http://100.101.102.103:7420/?pair=ABCD-EFGH");
+  expect(s.text("bots-pairing")).toContain("It works once, for one device, and is over in 10m. It is shown this once");
+  expect(s.text("bots-pairing")).not.toContain("opens only here");
+  expect(find(s.draw(), "bots-pair-form")).toBeNull();
+  expect(page.device.value()).toBe("");
+  await s.click("bots-pairing-copy");
+  expect(s.effects.at(-1)).toEqual(["copy", "ABCD-EFGH"]);
+  await s.click("bots-pairing-copy-url");
+  expect(s.effects.at(-1)).toEqual(["copy", "http://100.101.102.103:7420/?pair=ABCD-EFGH"]);
+  // Only the clipboard and the card have it: no notice, and nothing that is told to the other parts.
+  expect(textOf(find(s.draw(), "bots-pairing")).match(/ABCD-EFGH/g)).toHaveLength(2);
+  expect(s.text().replace(s.text("bots-pairing"), "")).not.toContain("ABCD-EFGH");
+  expect(JSON.stringify([...s.data.entries()])).not.toContain("ABCD-EFGH");
+  // Once it is put away, nothing shows it again.
+  await s.click("bots-pairing-done");
+  expect(find(s.draw(), "bots-pairing")).toBeNull();
+  expect(s.text()).not.toContain("ABCD-EFGH");
+  expect(find(s.draw(), "bots-pair-form")).not.toBeNull();
+  // Nor after the page was left.
+  await s.click("bots-pair");
+  expect(s.calls).toContainEqual(["remote", "pair"]);
+  expect(find(s.draw(), "bots-pairing")).not.toBeNull();
+  await s.click("bots-page-safety");
+  await s.click("bots-page-remote");
+  expect(find(s.draw(), "bots-pairing")).toBeNull();
+
+  // A code that is over says so.
+  page.pairing = { code: "WXYZ-2345", url: "http://100.101.102.103:7420/?pair=WXYZ-2345", expires_at: before(0) };
+  expect(s.text("bots-pairing")).toContain("This code is over. Make a new one.");
+  // And it goes with the gateway.
+  await s.click("bots-remote-switch");
+  expect(find(s.draw(), "bots-pairing")).toBeNull();
+  await s.click("bots-remote-switch");
+
+  // Revoking takes two presses.
+  await s.click("bots-device-revoke-dev_phone");
+  expect(s.calls.some((call: string[]) => call[1] === "revoke")).toBe(false);
+  expect(s.text("bots-sure-device-revoke-dev_phone")).toBe("Really revoke?");
+  await s.click("bots-sure-device-revoke-dev_phone");
+  expect(s.calls).toContainEqual(["remote", "revoke", "dev_phone"]);
+  expect(s.text("bots-device-dev_phone")).toBe("My phone Paired 3d ago · revoked just now Revoked");
+  expect(find(s.draw(), "bots-device-revoke-dev_phone")).toBeNull();
+
+  // A command line that says the code only in the address: it is read from there. One that says none shows no card.
+  s.answers["remote pair"] = () => ok({ url: "http://100.101.102.103:7420/?pair=QRST-6789", expires_at: new Date(Date.now() + 60000).toISOString() });
+  await s.click("bots-pair");
+  expect(s.text("bots-pairing-code")).toBe("QRST-6789");
+  await s.click("bots-pairing-done");
+  s.answers["remote pair"] = () => ok({ expires_at: "soon" });
+  await s.click("bots-pair");
+  expect(find(s.draw(), "bots-pairing")).toBeNull();
+  expect(s.text()).toContain("nightherd-botd gave no pairing code.");
+
+  // On this computer alone, the address of a code opens only here.
+  const local = await open({ answers: gateway({ enabled: true, running: true, url: "http://127.0.0.1:7420" }).answers });
+  await local.click("bots-page-remote");
+  await local.click("bots-pair");
+  expect(local.text("bots-pairing")).toContain("The gateway listens on this computer alone, so the address opens only here.");
+});
+
+test("a webhook's secret is shown once, when it is made", async () => {
+  const g = gateway({ enabled: true, running: true, url: "http://127.0.0.1:7420" }), s = await open({ answers: g.answers }), secret = "5ec2e7".repeat(10);
+  await s.click("bots-page-remote");
+  const page = s.view.pages.remote;
+  expect(s.text("bots-webhook-wh_1")).toBe("deploy http://127.0.0.1:7420/hooks/wh_1 · never called Copy address Delete");
+  expect(s.text("bots-remote")).toContain("Calls are refused until remote access is on and takes calls to your webhooks.");
+  await s.click("bots-webhook-copy-wh_1");
+  expect(s.effects.at(-1)).toEqual(["copy", "http://127.0.0.1:7420/hooks/wh_1"]);
+
+  // A name as routines write it.
+  await s.click("bots-webhook-new");
+  expect(find(s.draw(), "bots-webhook-create").click).toBeUndefined();
+  page.hook.type("two words");
+  expect(s.text("bots-webhook-form")).toContain("Up to 64 letters, digits, '-' and '_'.");
+  expect(find(s.draw(), "bots-webhook-create").click).toBeUndefined();
+  page.hook.type("Deploy");
+  expect(s.text("bots-webhook-form")).toContain("There is a webhook deploy already.");
+  expect(find(s.draw(), "bots-webhook-create").click).toBeUndefined();
+  page.hook.type("Build");
+  expect(s.text("bots-webhook-form")).toContain('A routine follows it with "on webhook build".');
+  await s.click("bots-webhook-create");
+  expect(s.calls).toContainEqual(["webhook", "create", "Build"]);
+
+  // Its address and its secret, and how a call is signed.
+  expect(s.text("bots-webhook-created-url")).toBe("http://127.0.0.1:7420/hooks/wh_2");
+  expect(s.text("bots-webhook-created-secret")).toBe(secret);
+  const said = s.text("bots-webhook-created");
+  for (const text of ["Webhook build is made", "The secret is shown this once", "X-Nightherd-Signature: sha256=<HMAC-SHA256 of the body, in hex>", 'A routine follows it with "on webhook build".', "Calls are taken once remote access is on with webhooks."]) expect(said).toContain(text);
+  expect(find(s.draw(), "bots-webhook-form")).toBeNull();
+  expect(page.hook.value()).toBe("");
+  expect(s.text("bots-webhook-wh_2")).toStartWith("build http://127.0.0.1:7420/hooks/wh_2 · never called");
+  await s.click("bots-webhook-copy");
+  expect(s.effects.at(-1)).toEqual(["copy", secret]);
+  await s.click("bots-webhook-copy-url");
+  expect(s.effects.at(-1)).toEqual(["copy", "http://127.0.0.1:7420/hooks/wh_2"]);
+  // The secret is in the banner alone: in no notice, no shared value and no command.
+  expect(s.text().split(secret)).toHaveLength(2);
+  expect(JSON.stringify([...s.data.entries()])).not.toContain(secret);
+  expect(s.calls.some((call: string[]) => call.join(" ").includes(secret))).toBe(false);
+  // Put away, it is gone for good: the list has names and addresses only.
+  await s.click("bots-webhook-done");
+  expect(find(s.draw(), "bots-webhook-created")).toBeNull();
+  expect(s.text()).not.toContain(secret);
+  // Leaving the page puts it away as well.
+  await s.click("bots-webhook-new");
+  page.hook.type("deploy");
+  expect(find(s.draw(), "bots-webhook-create").click).toBeUndefined();
+  page.hook.type("ship");
+  await s.click("bots-webhook-create");
+  expect(s.text("bots-webhook-created-url")).toBe("http://127.0.0.1:7420/hooks/wh_3");
+  expect(s.text("bots-webhook-created-secret")).toBe(secret);
+  await s.click("bots-page-home");
+  await s.click("bots-page-remote");
+  expect(s.text()).not.toContain(secret);
+
+  // What the daemon refuses is said, and the form stays.
+  await s.click("bots-webhook-new");
+  s.answers["webhook create"] = () => no("invalid", "there are 64 webhooks already: delete one first");
+  page.hook.type("more");
+  await s.click("bots-webhook-create");
+  expect(s.text()).toContain("there are 64 webhooks already: delete one first");
+  expect(find(s.draw(), "bots-webhook-form")).not.toBeNull();
+  await s.click("bots-webhook-cancel");
+  expect([find(s.draw(), "bots-webhook-form"), page.hook.value()]).toEqual([null, ""]);
+
+  // Deleting takes two presses.
+  await s.click("bots-webhook-delete-wh_1");
+  expect(s.calls.some((call: string[]) => call[1] === "delete")).toBe(false);
+  await s.click("bots-sure-webhook-delete-wh_1");
+  expect(s.calls).toContainEqual(["webhook", "delete", "wh_1"]);
+  expect(find(s.draw(), "bots-webhook-wh_1")).toBeNull();
+
+  // A daemon from before knows none of it, and says so instead of three errors.
+  const old = await open({ answers: { "remote status": no("usage", "unknown command"), "remote devices": no("usage", "unknown command"), "webhook list": no("usage", "unknown command") } });
+  await old.click("bots-page-remote");
+  expect(old.text("bots-remote")).toBe("The daemon that runs is from before there was remote access. Start it again to use it.");
+  // One part that cannot be read leaves the others.
+  const half = gateway();
+  const part = await open({ answers: { ...half.answers, "remote devices": no("io", "devices.json is damaged") } });
+  await part.click("bots-page-remote");
+  expect(part.text("bots-remote")).toContain("Couldn't load the devices: devices.json is damaged");
+  expect(part.text("bots-webhook-wh_1")).toStartWith("deploy");
+});
+
+// The web app that the gateway serves to a paired device (web/).
+
+test("the web app is a whole shell that keeps nothing a device asked for, and sends its token in a header", async () => {
+  const web = (name: string) => readFile(new URL(`../web/${name}`, import.meta.url), "utf8");
+  const [page, app, worker, style, icon] = await Promise.all(["index.html", "app.js", "sw.js", "app.css", "icon.svg"].map(web));
+  const install = JSON.parse(await web("manifest.webmanifest"));
+
+  // What a phone needs to put it on its home screen.
+  expect(install).toMatchObject({ name: "Nightherd", short_name: "Nightherd", start_url: "/", scope: "/", display: "standalone" });
+  for (const color of [install.background_color, install.theme_color]) expect(color).toMatch(/^#[0-9a-f]{6}$/i);
+  expect(install.icons.length).toBeGreaterThan(0);
+  for (const one of install.icons) expect(one).toMatchObject({ src: "/icon.svg", type: "image/svg+xml" });
+  expect(install.icons.map((one: any) => one.purpose)).toContain("maskable");
+  expect(icon).toStartWith("<svg");
+  expect(style.length).toBeGreaterThan(0);
+
+  // The page: its own files alone, by paths of the gateway, and it fits a phone.
+  expect(page).toMatch(/^<!doctype html>/i);
+  for (const part of ['<link rel="manifest" href="/manifest.webmanifest">', '<link rel="stylesheet" href="/app.css">', '<script src="/app.js" defer></script>', '<meta name="viewport"']) expect(page).toContain(part);
+  expect(page).not.toMatch(/(src|href)="(https?:)?\/\//);
+  expect(page).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/);
+
+  // The scripts are whole programs.
+  for (const script of [app, worker]) expect(() => new Function(script)).not.toThrow();
+  expect(app).toContain('navigator.serviceWorker.register("/sw.js")');
+  for (const path of ["https://", "http://", "//cdn"]) expect(app.replace(/^\s*\/\/.*$/gm, "")).not.toContain(path);
+
+  // The service worker, run with what a browser gives it: it keeps the shell, and leaves the rest to the network.
+  const on: Record<string, Function> = {}, kept: string[] = [], answered: string[] = [];
+  const cache = { addAll: async (paths: string[]) => { kept.push(...paths); }, put: async (path: string) => { kept.push(path); } };
+  const self = { addEventListener: (name: string, f: Function) => { on[name] = f; }, location: { origin: "http://100.101.102.103:7420" }, skipWaiting() {}, clients: { claim() {} } };
+  const caches = { open: async () => cache, keys: async () => [], match: async () => null, delete: async () => true };
+  const fetched = async () => ({ ok: true, clone: () => ({}) });
+  new Function("self", "caches", "fetch", "Response", "URL", worker)(self, caches, fetched, { error: () => ({}) }, URL);
+  expect(Object.keys(on).sort()).toEqual(["activate", "fetch", "install", "notificationclick", "push"]);
+  let installed: Promise<unknown> = Promise.resolve();
+  on.install({ waitUntil: (work: Promise<unknown>) => { installed = work; } });
+  await installed;
+  expect(kept.sort()).toEqual(["/", "/app.css", "/app.js", "/icon.svg", "/manifest.webmanifest"]);
+  const ask = (path: string, method = "GET", origin = self.location.origin) => {
+    const before = answered.length;
+    on.fetch({ request: { method, url: `${origin}${path}` }, respondWith: () => { answered.push(path); } });
+    return answered.length > before;
+  };
+  expect(["/", "/index.html", "/app.js", "/app.css", "/icon.svg", "/manifest.webmanifest"].map((path) => ask(path))).toEqual(Array(6).fill(true));
+  const never = ["/api/overview", "/api/history", "/events", "/events?cursor=12", "/blob/b-1", "/hooks/wh_1", "/api/remote.read_list", "/sw.js", "/other"];
+  expect(never.map((path) => ask(path))).toEqual(Array(never.length).fill(false));
+  expect(ask("/api/send", "POST")).toBe(false);
+  expect(ask("/app.js", "GET", "https://elsewhere.example")).toBe(false);
+  await new Promise((done) => setTimeout(done));
+  for (const path of kept) expect(path).not.toMatch(/^\/(api|blob|events|hooks)/);
+
+  // A push says who waits, never what was said beyond what it was given, and it needs no data at all.
+  const told: any[] = [];
+  const registration = { showNotification: async (title: string, options: any) => { told.push([title, options.body, options.tag]); } };
+  Object.assign(self, { registration });
+  on.push({ data: null, waitUntil() {} });
+  on.push({ data: { json: () => { throw new Error("no JSON"); } }, waitUntil() {} });
+  on.push({ data: { json: () => ({ title: "Ada is waiting", body: "An approval waits for you", kind: "approval" }) }, waitUntil() {} });
+  expect(told).toEqual([["Nightherd", "A bot is waiting for you", "waiting"], ["Nightherd", "A bot is waiting for you", "waiting"], ["Ada is waiting", "An approval waits for you", "approval"]]);
+
+  // The token of a device goes in the Authorization header of what it asks for, never in an address.
+  expect(app).toContain("headers.Authorization = `Bearer ${state.auth.token}`");
+  expect(app).toMatch(/fetch\(`\/events\?cursor=\$\{encodeURIComponent\(cursor\)\}`, \{\s*headers: \{ Authorization: `Bearer \$\{state\.auth\.token\}`/);
+  expect(app).not.toContain("new EventSource");
+  for (const address of app.match(/[`"'][^`"'\n]*\?[^`"'\n]*=[^`"'\n]*[`"']/g) ?? []) expect(address).not.toMatch(/token|auth|bearer|secret/i);
+  expect(app).not.toMatch(/[?&](token|access_token|auth|key)=/i);
+  // The code of a pairing address is taken out of the address bar once it was read.
+  expect(app).toMatch(/history\.replaceState/);
 });

@@ -4379,6 +4379,33 @@ nightherd-botd webhook delete <id>
 `tests/remote.rs` goes from `remote.enable` to the wire: pairing, what a device may and may not ask, revoking, a signed call
 that begins a routine once, the files of the web app, and read cursors.
 
+### In the window
+
+**Remote** stands beside Overview, Automations, Channels, Connectors and Safety (`bots.remote`, or a block with
+`{page: "remote"}`; `defaults/mods/bots/remote.js`). It only runs the commands above and shows what they print:
+
+- **Remote access.** A switch (`remote on`, `remote off`), the address and the port to listen on, with chips for this computer
+  (`127.0.0.1`) and, where `remote status` names one, the tailnet's address, and a switch for calls to webhooks (`remote on
+  --hooks|--no-hooks`, which leaves the address as it is). The state says who reaches the gateway: this computer alone, the
+  tailnet, or the private network. The page judges an address as `settings::private_bind` does (`reachOf`, `bindProblem`), so
+  every address at once (`0.0.0.0`, `::`), a public one and a name are refused before a command is sent; the daemon decides
+  again. A gateway that is on is moved with a button, and one that cannot be had stays where it was.
+- **Pair a device.** An optional name and `remote pair`. The code, the address to open and when it is over are in a card
+  with Copy for each; the card says that the code works once and is shown once.
+- **Connected devices.** `remote devices`: name, when it was paired and last seen, Active or Revoked, and for an active one
+  Revoke (`remote revoke <id>`), which takes two presses.
+- **Webhooks.** `webhook create <name>` from a form that takes the names the daemon takes; the address and the secret are in
+  a card with Copy and how a call is signed. `webhook list` has name, address and when each was last called; Delete takes two
+  presses.
+
+A pairing code and a webhook's secret are held by the page alone, until Done is pressed, the page is left, or (the code) the
+gateway is turned off. They are never in a notice, a shared value or an argument of a command; Copy puts one on the
+clipboard when the person asks. The page draws no QR code: the device opens the address or takes the code typed in.
+
+`scripts/bots.test.ts` covers the page (the addresses it refuses, pairing, revoking, the secret that is shown once, a daemon
+from before) and the files of `web/`: the manifest, the page that loads only its own files, the service worker run against
+the paths it must leave to the network, and the token that goes in a header and never in an address.
+
 ## Roadmap
 
 | Phase | Goal |
@@ -4408,7 +4435,7 @@ that begins a routine once, the files of the web app, and read cursors.
 | **22** | Connectors, the daemon's first part: plugins under `.state/plugins/` with their secrets in the vault, an MCP client (stdio and streamable HTTP), and a broker that every call of a connector's tool passes: the bot's own plugins only, a grade for each tool (read, draft, write, send, destroy, blocked), the safety review for writes, a card for what cannot be taken back, nothing but allowed reads in a turn from outside, and results marked as data, masked and bounded. MCP servers of the person's own by URL or command (`connector`), the tools `find_tool`, `use_tool` and `connect_app`. Second part: Gmail, Calendar, Drive, Notion, GitHub and Slack as the person, signed in with OAuth (PKCE, a loopback redirect) or a token, and drafts for Gmail and Slack that the daemon sends when the person does; what sends or schedules a message is never a bot's. Third part: the Connectors page (connect, the client and token forms through a vault handoff, disconnect, servers of the person's own, bots, tools and grades), the `connect_app` card and draft cards with Send in the chat, plugin skills between shared ones and packs, and the skills and prompts brought up to date. |
 | **23** | Bots that work together: subagents on any harness with their approvals and questions in the chat of their bot, and a work tree that says what was started from what, so that a stop reaches all of it. `hand_off` gives another bot a whole job whose result shows where the work began; a question to the person from such work shows there too and is answered to the one that asked; a room is answered by what a bot says last (`skip_reply` for nothing); `@user` from a bot notifies the person; and the limit on chains holds for every message between bots. In the window: a card in the chat for each job, from its start to its report, with the way to its terminal or its details and a Stop; approval and question cards that say which subagent asks; cards for a job handed over and its result; "Addressed to you" in a room; and how subagents run, under Automations. |
 | **24** | Routines that bots make, with the window's tab, form and chat card: cron in the person's own time zone, `@every`, once at a time, and events from outside through an inbox that keeps each once and gathers them. A routine has an end or none, is quiet and in a session of its own unless said otherwise, reports where it was told to, and is paused after three failures in a row. A bot makes and changes its own routines when the person asks (`create_routine`, `change_routine`), with a card in the chat, and never from a run; a run has no standing permission to send or change anything. |
-| **25** | Remote access, the daemon's half and the web app: a gateway that is off until the person turns it on and listens only on this machine, a private network or a tailnet; devices paired with a one-time code and a token of their own, revoked one by one; a fixed list of what a device may ask, with secrets and permissions left to the desktop; signed webhooks that begin routines; read cursors; and a responsive web app (`web/`) built into the daemon. |
+| **25** | Remote access: a gateway that is off until the person turns it on and listens only on this machine, a private network or a tailnet; devices paired with a one-time code and a token of their own, revoked one by one; a fixed list of what a device may ask, with secrets and permissions left to the desktop; signed webhooks that begin routines; read cursors; a responsive web app (`web/`) built into the daemon; and the Remote page of the window for all of it. |
 
 `nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.

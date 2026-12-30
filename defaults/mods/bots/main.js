@@ -3,7 +3,7 @@
 // passes on what the person does. A bot's status comes live from its terminal,
 // which carries the label herdr.bot=<id>, or from the daemon for a bot that runs
 // without one (`driver` structured or acp): that one has a session there.
-// Props: { bot }, { room } or { page } ("home", "automations", "connectors", "safety", "search") opens one,
+// Props: { bot }, { room } or { page } ("home", "automations", "connectors", "safety", "remote", "search") opens one,
 // "connectors" with { plugin } at that app;
 // { command } names another nightherd-botd. Narrow (a sidebar), the list and
 // what it opens take turns.
@@ -34,6 +34,7 @@ import { HomePage, needs } from "./home.js";
 import { LibraryPage, beginWith, chosen, insert, naming, repertoire } from "./library.js";
 import { avatar, brief, card, dropdown, edge, flip, herd, legible, line, lit, pill, plate, round, toggle, unbreak, under } from "./look.js";
 import { MemoryPage } from "./memory.js";
+import { RemotePage } from "./remote.js";
 import { RoutinesPage, notification } from "./routines.js";
 import { SearchPage } from "./search.js";
 import { SafetyPage, handOver, has, heldFor, nameFor, named, sendSaid } from "./safety.js";
@@ -56,7 +57,7 @@ const FACES = { top: SideTop, side: SideList, foot: SideFoot, head: Head, tabs: 
 const START = { kind: "page", id: "home", t: 0 };
 // `autonomy`: null until the person chooses, which is what the daemon gives a new bot by itself.
 const BLANK = { harness: "claude", members: [], host: null, folder: null, autonomy: null, main: false, packs: ["core", "everyday"], shape: null, color: null };
-const PAGES = { home: ["Overview", "mods/bots/home.svg"], automations: ["Automations", "mods/workspace-chrome/clock.svg"], connectors: ["Connectors", "mods/workspace-chrome/server.svg"], safety: ["Safety", "mods/workspace-chrome/circle-check.svg"], search: ["Search", "mods/workspace-chrome/search.svg"] };
+const PAGES = { home: ["Overview", "mods/bots/home.svg"], automations: ["Automations", "mods/workspace-chrome/clock.svg"], connectors: ["Connectors", "mods/workspace-chrome/server.svg"], safety: ["Safety", "mods/workspace-chrome/circle-check.svg"], remote: ["Remote", "mods/workspace-chrome/monitor.svg"], search: ["Search", "mods/workspace-chrome/search.svg"] };
 const keyOf = (at) => `${at.kind}:${at.id}`;
 const SLACK = 16; // the padding under the last line, which showing it leaves out
 /** What a bot did before this window began is no news. */
@@ -178,7 +179,7 @@ export default class Bots extends View {
     const Part = FACES[this.part];
     this.face = Part ? new Part(this, UI) : null;
     this.talk = Part ? null : new Chat(this, UI);
-    this.pages = !this.part || this.part === "page" ? { home: new HomePage(this, UI), automations: new AutomationsPage(this, UI), connectors: new ConnectorsPage(this, UI), safety: new SafetyPage(this, UI), search: new SearchPage(this, UI) } : null;
+    this.pages = !this.part || this.part === "page" ? { home: new HomePage(this, UI), automations: new AutomationsPage(this, UI), connectors: new ConnectorsPage(this, UI), safety: new SafetyPage(this, UI), remote: new RemotePage(this, UI), search: new SearchPage(this, UI) } : null;
     this.place = null; // the one of them that the person opened
     if (!this.selected) this.page = this.pages?.home ?? null;
     this.leads = Boolean(p.overlay && !p.command && this.node(HOME));
@@ -361,7 +362,7 @@ export default class Bots extends View {
     if (this.onTop()) run("layout.select", { stack: STACK, child: WORK });
   }
 
-  /** `bots.home`, `bots.automations`, `bots.connectors` and the other pages, and `bots.new`, for keys. */
+  /** `bots.home`, `bots.automations`, `bots.connectors`, `bots.remote` and the other pages, and `bots.new`, for keys. */
   command(name, cx) {
     if (PAGES[name]) this.go({ kind: "page", id: name }, cx);
     if (name === "new") this.go({ kind: "page", id: "new-bot" }, cx);
