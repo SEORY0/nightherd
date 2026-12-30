@@ -142,6 +142,9 @@ impl Request {
                 | "change.undo"
                 | "choice.answer"
                 | "choice.skip"
+                // They return once the gateway took its last request.
+                | "remote.enable"
+                | "remote.disable"
         );
         // A connector's server may take a while to start and to answer, and a
         // call may wait for the person at a card (see `service::connectors`).
@@ -267,10 +270,14 @@ pub fn serve_service(service: Arc<Service>, stop: Arc<AtomicBool>) -> io::Result
             .name("nightherd-botd-flush".into())
             .spawn(move || service.run_flusher(&ended))?
     };
+    // The gateway for the person's other devices, if they turned it on.
+    service.remote_start();
     #[cfg(unix)]
     let result = serve_unix(&service, stop);
     #[cfg(windows)]
     let result = serve_windows(&service, stop);
+    // No socket and no thread of it outlives the daemon.
+    service.remote_stop();
     ended.store(true, Ordering::Relaxed);
     let _ = flusher.join();
     result

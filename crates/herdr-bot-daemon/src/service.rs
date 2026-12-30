@@ -57,6 +57,7 @@ mod knowledge;
 mod memory;
 mod overview;
 mod questions;
+mod remote;
 mod review;
 mod rich;
 mod routines;
@@ -424,6 +425,8 @@ pub struct Service {
     collab: collab::Collab,
     /// What came from outside for the routines that wait for it.
     outside: routines::Outside,
+    /// The gateway for the person's other devices, while it runs.
+    remote: remote::Remote,
 }
 
 impl Service {
@@ -494,6 +497,7 @@ impl Service {
             connectors: connectors::Connectors::default(),
             collab: collab::Collab::load(home),
             outside: routines::Outside::default(),
+            remote: remote::Remote::default(),
         };
         // Deliveries of room messages that a crash kept from being queued.
         {
@@ -725,6 +729,17 @@ impl Service {
             "room.send" => self.room_send(params),
             "room.skip" => self.room_skip(params),
             "room.history" => self.room_history(params),
+            "remote.status" => self.remote_status(params),
+            "remote.enable" => self.remote_enable(params),
+            "remote.disable" => self.remote_disable(params),
+            "remote.pair_start" => self.remote_pair_start(params),
+            "remote.pair_cancel" => self.remote_pair_cancel(params),
+            "remote.device_list" => self.remote_device_list(params),
+            "remote.device_revoke" => self.remote_device_revoke(params),
+            "webhook.create" => self.webhook_create(params),
+            "webhook.list" => self.webhook_list(params),
+            "webhook.delete" => self.webhook_delete(params),
+            "push.list" => self.push_list(params),
             "core.status" => Ok(json!({ "core": self.probe_core() })),
             other => Err(ServiceError::new("unknown_op", format!("unknown op {other:?}"))),
         }

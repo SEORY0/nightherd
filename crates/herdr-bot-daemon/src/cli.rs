@@ -25,6 +25,7 @@ mod harness;
 mod library;
 mod mcp;
 mod memory;
+mod remote;
 mod channels;
 mod routines;
 mod safety;
@@ -349,7 +350,13 @@ impl Context {
 
 fn body(response: Response) -> Result<Value> {
     if response.ok {
-        return Ok(response.body);
+        let mut body = response.body;
+        // An answer may have a `code` of its own (a pairing code). Read from the
+        // daemon it is taken for the word of an error, so it is put back.
+        if let (Some(code), Some(fields)) = (response.code, body.as_object_mut()) {
+            fields.insert("code".to_owned(), Value::String(code));
+        }
+        return Ok(body);
     }
     Err(Failure::Failed(
         response.code.unwrap_or_else(|| "failed".into()),
@@ -451,7 +458,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
         out(&HELP.replace(
             "%MORE%",
             &format!(
-                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
                 chat::HELP,
                 choices::HELP,
                 approvals::HELP,
@@ -464,6 +471,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
                 tasks::HELP,
                 routines::HELP,
                 channels::HELP,
+                remote::HELP,
                 background::HELP
             ),
         ));
@@ -516,6 +524,8 @@ fn run(mut args: Vec<String>) -> Result<()> {
         "review",
         "settings",
         "autostart",
+        "remote",
+        "webhook",
     ]
     .contains(&command.as_str());
     let action = if group && !args.is_empty() {
@@ -583,6 +593,8 @@ fn run(mut args: Vec<String>) -> Result<()> {
         ("activity", _) => background::activity(context, args),
         ("settings", _) => background::settings(context, &action, args),
         ("autostart", _) => background::autostart(context, &action, args),
+        ("remote", _) => remote::run(context, &action, args),
+        ("webhook", _) => remote::webhook(context, &action, args),
         ("mcp", _) => mcp::run(context, args),
         ("tool", _) => tools::run(context, args),
         (_, "") if group => usage(format!("{command} needs a subcommand")),
@@ -1339,6 +1351,19 @@ mod tests {
     fn parse(args: &[&str]) -> Result<Args> {
         let args = args.iter().map(|a| a.to_string()).collect();
         Args::parse(args, &["name", "label"], &["now"])
+    }
+
+    #[test]
+    fn a_code_in_an_answer_from_the_daemon_is_kept() {
+        // As `remote pair` is answered over the socket.
+        let text = r#"{"ok":true,"code":"ABCD-EFGH","url":"http://127.0.0.1:7420/?pair=ABCD-EFGH","expires_at":"t"}"#;
+        let answer = body(serde_json::from_str(text).unwrap()).ok().unwrap();
+        assert_eq!(answer["code"], "ABCD-EFGH");
+        // And as `--json` prints it again.
+        assert_eq!(json!(Response::ok(answer))["code"], "ABCD-EFGH");
+        // The word of an error stays what it is.
+        let refused = serde_json::from_str(r#"{"ok":false,"code":"not_ready","error":"off"}"#).unwrap();
+        assert!(matches!(body(refused), Err(Failure::Failed(code, _)) if code == "not_ready"));
     }
 
     #[test]
