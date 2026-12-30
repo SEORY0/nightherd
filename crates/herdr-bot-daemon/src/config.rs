@@ -95,6 +95,10 @@ pub struct BotConfig {
     /// `Service::packs_recover`); after that, a list without it is meant.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub packs_settled: bool,
+    /// The plugins it may use: ids of what the person connected (see
+    /// `connectors`). Only the person changes it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<String>,
     /// The daemon runs harmless tools that the bot calls from blocks in its
     /// answers (see `harness::terminal::blocks`): for a program in a terminal
     /// that has neither MCP nor a shell. Only the person turns it on.
@@ -193,6 +197,7 @@ impl BotConfig {
             shape: None,
             packs: crate::library::usual(),
             packs_settled: true,
+            plugins: Vec::new(),
             reply_tools: false,
             created_at: None,
             updated_at: None,

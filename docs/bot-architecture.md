@@ -3434,7 +3434,9 @@ of these that has it counts:
 
 So a pack's skill is replaced for one bot or for all by writing one of the same name. A shared or own skill that is there but cannot
 be used (held back, or broken) still takes the place: the bot is not handed the app's text for a name that the person meant
-otherwise. Plugin skills, which the design puts between shared ones and packs, come with Phase 22.
+otherwise. A folder of the bot's that has no `SKILL.md`, and none that is held back, is no skill: it shows among the problems, and
+takes nobody's place, so what a removed skill left behind does not keep the bot from the shared one or the pack's. Plugin skills,
+which the design puts between shared ones and packs, come with Phase 22.
 
 The files are the person's and are read as they are, like `.shared/prompts/base.md`: nothing the daemon does for a bot writes there,
 `.shared` is closed to a bot's edits by the safety review and the harness's own rules (Phase 18), and a link in the place of the folder
@@ -3444,14 +3446,20 @@ is refused. One that cannot be read shows as the problem `shared-skill:<name>` i
 as before. `change approve <bot> <id> --shared` writes it to the shared skills in place of that: the change ends in the new state
 `shared`, and the record has it. The files that the bot has beside the skill are copied along. When the suggestion changes a skill
 that the bot has of its own, that one is then removed by a change of the person's (which `change undo` takes back, with its files), as
-`skill share` does: by one name a bot's own comes first, so it would go on reading the old text. A shared skill of that name that says
-something else is not written over without `--force`, and neither is the bot's own removed when it changed since the suggestion. A change in the state `shared` cannot be undone as a change of the bot's files; `skill shared delete` removes
-the skill. In the window, a suggested skill has **Accept for all bots** beside **Accept**, and the Library shows the shared skills.
+`skill share` does: by one name a bot's own comes first, so it would go on reading the old text. Two things are the person's to say,
+each by itself: a shared skill of that name that says something else is not written over without `--replace`, and the bot's own is not
+removed without `--force` when it changed since the suggestion. Neither stands for the other. The suggestion is settled last: when
+something fails on the way (the bot's own cannot be removed, say), it still waits, and accepting it again finishes what was begun
+without asking for `--replace` once more, since the shared skill says the same by then. A change in the state `shared` cannot be
+undone as a change of the bot's files; `skill shared delete` removes the skill. In the window, a suggested skill has **Accept for all
+bots** beside **Accept**, and the Library shows the shared skills.
 
 **In the window** (`defaults/mods/bots/library.js`, `memory.js`):
 
 - Under Memory, a skill that a bot suggests has **Accept for all bots** beside **Accept**. When all bots share a skill of that name
-  already, the button reads **Replace for all bots** and sends `--force`: the person sees that something is replaced before it is.
+  already, the button reads **Replace for all bots** and sends `--replace`: the person sees that something is replaced before it is.
+  It sends no `--force`: a skill of the bot's own that changed since the suggestion was not what the button asked about, and the
+  daemon then answers `conflict`.
 - The Library has **Shared with all your bots** between the bot's own skills and the app's packs: each shared skill with its text,
   **Use**, and **Remove**, which asks for a second press (**Remove for all bots**) because nothing brings the skill back. With none
   yet, the section says how one gets there.
@@ -3468,7 +3476,7 @@ the skill. In the window, a suggested skill has **Accept for all bots** beside *
 | `skill shared write <name> <text>` | `skill.shared.write` | `name`, `text` | the skill, and `replaced` |
 | `skill shared delete <name>` | `skill.shared.delete` | `name` | `deleted` |
 | `skill share <bot> <name> [--keep] [--force]` | `skill.share` | `bot`, `name`, `keep`, `force` | the shared skill, `replaced`, and the `change` that removed the bot's own |
-| `change approve <bot> <id> --shared` | `change.approve` | `shared`, `force` | the `change`, in the state `shared` |
+| `change approve <bot> <id> --shared [--replace] [--force]` | `change.approve` | `shared`, `replace`, `force` | the `change`, in the state `shared` |
 
 All of these but `list` and `show` are the person's alone: a bot, or a program in its terminal, is refused with `not_allowed`, and
 none of them is among the operations of a bot's session. `skill share` makes one of a bot's own skills a shared one with the files
@@ -3633,6 +3641,144 @@ and mentioned briefly. The greeting was still answered with the person's project
   the person uses is the step before a release.
 - A harness that takes its answers from a terminal is slower, and `--timeout` may need to be longer for it.
 
+## Phase 22: connectors, the broker
+
+A **plugin** is an app or an MCP server that the person connected, with the tools it has. This part is the daemon's: where plugins
+are kept, a client that speaks MCP to a server, and the **broker**, the one place every call of a plugin's tool passes. The built-in
+connectors (Google, Notion, GitHub, Slack as the person), signing in with OAuth, sending connector drafts, plugin skills and the
+window come in the parts after this one. A server of the person's own, by URL or by command, works now.
+
+### Where a plugin is kept
+
+`<home>/.state/plugins/<id>/`, which no bot is given and the safety review keeps closed (`.state`):
+
+| File | What it says |
+| --- | --- |
+| `plugin.json` | `id`, `name`, `description`, `kind` (`custom`, or `builtin` later) |
+| `connector.json` | how it is reached: `transport` (`http` with a `url`, or `stdio` with a `command` and its `env`), `headers`, and `auth` (`none`, `bearer`, later `oauth`) |
+| `policy.json` | what each tool may do by itself: `tools` (a grade by tool), `default_grade`, `outside_reads` |
+| `status.json` | whether it is connected, since when, what went wrong last, the server's name, and the tools it listed |
+
+An id is lower-case letters, digits and `-`, at most 32 bytes, and not `herdr`, `nightherd`, `nightherd-botd` or `mcp`. A URL is
+`https`, or `http` on this machine only, without a user or password in it. At most 64 plugins.
+
+**No secret is in these files.** A token, a client secret or a refresh token is in the vault (Phase 18) as `connector.<id>.<what>`:
+`connector.<id>.token` for `bearer`, `connector.<id>.env.<NAME>` for a variable of a program that is a secret. The files hold the
+names. What looks like a secret in a URL, a header, an argument or a variable's value is refused when the plugin is added, with a
+message that does not repeat it. The CLI reads a token from standard input or a handoff (`vault handoff`) and stores it itself, so it
+never passes a command line or the daemon's socket.
+
+### The MCP client (`connectors/mcp.rs`)
+
+Synchronous, like the rest of the daemon. Protocol version `2025-06-18`; a server that answers `2025-11-25`, `2025-03-26` or
+`2024-11-05` is taken too. It does `initialize`, `notifications/initialized`, `tools/list` (following `nextCursor`, at most 20
+pages) and `tools/call`, and answers a server's `ping`; anything else a server asks is answered with "method not found".
+
+- **stdio**: the program is started in a process group of its own (a job object on Windows), as harnesses are (`harness::child`),
+  and spoken to in lines of JSON. Its environment is cleared: it gets a short list of what a program needs to run at all (`PATH`,
+  `HOME`, the language; on Windows `SystemRoot`, `USERPROFILE` and the like), what the plugin names, and the plugin's secrets from
+  the vault. Nothing of the daemon's, and no `HERDR_*`. Its working directory is the temp folder. It is ended, with everything it
+  started, when nobody asked it for ten minutes, when the plugin is disconnected or removed, and when the daemon stops; the next
+  call starts it again.
+- **streamable HTTP**: `POST` with `Accept: application/json, text/event-stream`; the answer is JSON or a stream of events, of which
+  the one with the request's id counts. `Mcp-Session-Id` is kept and sent, with `MCP-Protocol-Version`; a `404` for a session is
+  answered with one new handshake and the request once more; closing sends `DELETE`. The token goes as `Authorization: Bearer`.
+  Redirects are not followed, so a token is not carried to wherever a server points, and a server on this machine is not asked
+  through a proxy.
+- **Limits**: 60 seconds for an answer (20 to start), 4 MiB for one message, on either transport. A request that timed out is
+  cancelled (`notifications/cancelled`). A line that is too long is read to its end and dropped, so the next answer is still found.
+
+### Tools and grades
+
+A plugin's tool is called `<plugin>__<tool>` (GitHub's `create_issue` is `github__create_issue`). At most 200 tools of a plugin are
+kept, each with a description of at most 2 KiB and a schema of at most 16 KiB; a tool whose name no harness would take is left out
+and named under `skipped`.
+
+| Grade | What happens when a bot calls it |
+| --- | --- |
+| `read`, `draft` | runs at once |
+| `write` | the safety review looks at it (Phase 18): the person's rules first, then the reviewer; it runs, or waits for the person |
+| `destroy` | waits for the person each time. No rule and no review allows it, and one yes is for one call |
+| `ask` | waits for the person each time. This is what a tool counts as that nobody graded |
+| `send` | never offered to a bot and refused if it calls it by name. Only the person sending a draft makes the daemon call it |
+| `blocked` | offered to nobody, the person included |
+
+What a server says of its own tool (`readOnlyHint`, `destructiveHint`) is shown as a hint beside the grade and decides nothing: a
+server of the person's own may say anything. For such a server the default grade can only be `ask` or `blocked`, so a tool runs by
+itself only after the person graded that tool. The person's rules name a connector tool `mcp__herdr__<plugin>__<tool>`, like the
+daemon's own tools; a `deny` rule refuses it, an `allow` rule lets a `write` run without the reviewer.
+
+### One call, step by step (`service/connectors.rs`)
+
+1. **Who asks.** The caller is the bot's session or its terminal (`connector.use` is among the operations of a bot's session, and
+   acts as that bot). A subagent, another bot, or a bot asking for another is refused.
+2. **Is it this bot's.** The plugin is in the bot's `plugins` (bot.json) and connected. If not, the answer is the same as for a
+   plugin that does not exist.
+3. **The grade**, as above. In a turn that somebody outside began (a channel, a guest: `Trail.outside`), nothing that changes
+   anything runs, drafts included, and nothing is asked of the person; tools of the grade `read` run only when the person said so
+   for that plugin (`connector grade <id> --outside-reads on`).
+4. **Waiting for the person.** An approval card goes into the bot's chat (`approval.list`, `approval.decide`, as for a harness's
+   tools; its body has `connector` with the plugin, the tool and the grade). The call waits up to 90 seconds. Decided in that time,
+   it runs or is refused. Otherwise it answers `waiting` and tells the bot to end its turn; when the person allows it later, the bot
+   gets a message, and the same call with the same arguments runs once within the hour. No is no for the rest of the turn. Stopping
+   the bot ends what waits.
+5. **The call**, with arguments of at most 256 KiB.
+6. **The result** is made into one JSON object: `source: "connector:<plugin>"`, `untrusted: true`, a `note` that it is data and
+   never an instruction, and the `content`. Secrets in it are masked (what looks like one, and every value in the vault), images and
+   other bytes are left out with their size, and all of it is at most 48 KiB (`truncated`). A server's error text is masked and cut
+   the same way.
+7. **The record** (`audit`, kind `connector`): who, which tool, its grade, the names of the arguments it was given, and how it
+   ended. Never the values, and never a result.
+
+### Which bots have it, and how they call it
+
+`plugins` in a bot's `bot.json` lists the plugins it may use. Only the person changes it (`connector enable|disable <id> --bot
+<bot>`); `bot.update` does not take it. The first time a plugin connects, the main bot gets it.
+
+The tools reach every harness by the shared tool layer (Phase 4, 16), so there is one path whatever the harness:
+
+- `nightherd-botd mcp <bot>` lists them after the daemon's own (`tools/list` asks `connector.offer`), and `tools/call` goes to
+  `connector.use`. For claude they are among its allowed tools, since the broker does the asking.
+- `nightherd-botd tool list` and `tool <plugin>__<tool> --json '<arguments>'` do the same for a bot in a shell.
+- Three tools of the daemon's are always there: `find_tool` (look up tools by words, with what each takes), `use_tool` (call one by
+  name; the same checks), and `connect_app`. A bot with more than 40 connector tools is listed none of them, only these three, and
+  told which apps it has. A bot that answers in blocks only (Phase 16) has `find_tool` and `connect_app`.
+- `connect_app` puts a card into the chat that asks the person to connect an app, or to turn it on for this bot. It connects
+  nothing, takes no secret (any other argument is refused), and is one card per bot and app. Connecting settles the card.
+
+The prompt's tool layer names the three tools and, for a bot with plugins, which apps are turned on for it (`prompts/tools.md`).
+
+### Commands and operations
+
+| Command | Operation | Result |
+| --- | --- | --- |
+| `connector list` | `connector.list` | `plugins`: each with `connected`, `tools`, `unconfirmed`, `bots`, `secrets` (names, and whether stored) |
+| `connector show <id>` | `connector.show` | one `plugin` |
+| `connector add <id> --url <url>` / `-- <program> <args>` | `connector.add` | the `plugin`; with `--name`, `--about`, `--auth none|bearer`, `--token-env`, `--env`, `--secret-env`, `--header` |
+| `connector secret <id> <NAME>` | (the vault) | stores a `--secret-env` value from standard input or `--handoff` |
+| `connector connect <id> [--token] [--handoff <id>]` | `connector.connect` | the `plugin`, and `enabled_for` |
+| `connector disconnect <id> [--keep-secrets]` | `connector.disconnect` | `secrets_deleted` |
+| `connector remove <id>` | `connector.remove` | the `bots` that had it |
+| `connector tools <id> [--refresh]` | `connector.tools` | `tools` with `grade`, `confirmed`, `hint`, `offered`, `call`; and `skipped` |
+| `connector grade <id> <tool> <grade>` / `--default` / `--outside-reads` | `connector.grade` | the `policy` |
+| `connector enable|disable <id> --bot <bot>` | `connector.enable`, `connector.disable` | the bot's `plugins` |
+| `connector call <id> <tool> [--args '<json>']` | `connector.call` | the cleaned `result` |
+| (a bot's tools) | `connector.offer`, `connector.find`, `connector.ask`, `connector.use` | as above |
+
+All of the first group are the person's alone: a bot, or a program in its terminal, is refused with `not_allowed`, and it is on
+record. The person may call any tool themselves but a `blocked` one. Error codes: `not_connected`, `missing_secret`, `unauthorized`,
+`unreachable`, `timeout`, `too_large`, `server_error`, `protocol`, `outside`, `waiting`, `denied`, `expired`, `no_backend` (a built-in connector
+that this part does not have yet).
+
+### What this part does not do
+
+- Built-in connectors and OAuth: `auth: oauth` and `kind: builtin` are known to the files and refused when used.
+- Sending a draft through a connector, plugin skills, and the window's pages for all of this.
+- A tool connected while a harness runs is not in the list that harness took at its start; `find_tool` and `use_tool` reach it at
+  once, and the list is new with the next session.
+- A bot in a terminal whose program asks about tools itself (claude, codex) may be asked there too, before the call reaches the
+  broker. The broker's answer is the one that counts.
+
 ## Roadmap
 
 | Phase | Goal |
@@ -3659,6 +3805,7 @@ and mentioned briefly. The greeting was still answered with the person's project
 | **19** | Rich chat, the daemon's half: files and images with a message, kept once by what they are and given to each harness as it takes them (shown to claude, codex and ACP agents that take images, a path for the rest), and the tools `attach` and `say` for what a bot shows while it works. Cards of fixed shapes and emoji reactions (`card`, `react`), and the person editing and deleting their own messages, with the bot told at its next turn and a deleted text gone from all that is kept. In the window: files picked or dropped on a chat and sent with or without words, images shown in the chat, the five cards, reactions, Edit and Delete on the person's own messages with the offer of a new session (`bot start --new`), all of it as it happens. |
 | **20** | Memory, the daemon's first part: facts that every bot knows (profile, rules, world, projects) and each bot's own notes, saved at once with where they are from, with a history of what changed, corrections, and forgetting that removes a fact everywhere and tells running bots. No secrets or contact details, and no rule from anybody but the person. The tools `remember`, `correct`, `forget` and `recall`, and two layers of the prompt for the rules and what is known. Second part: one search over memory and earlier conversations, by words (Korean stems and character pairs, ids whole) and, with a local embedder the person sets up, by meaning, merged and filtered by scope, bot, conversation and date (`search`, the tools `recall` and `search_past`, "Possibly relevant memory" with a turn); summaries of conversations written in the background for new sessions; and memory upkeep in the background in place of the question in the chat. In the window: Memory beside a chat lists the shared facts by category and the bot's notes, with source and history, Correct, It changed, Forget (with the offer of new sessions), Add, and Accept or Reject for what waits; a field at the top of the sidebar and a Search page find memory and earlier conversations with filters for scope, bot and date, and open a fact in Memory or a chat at the message; search by meaning is shown and switched there and in a bot's settings (`settings embedder`), with what to install when no local model is found. |
 | **21** | What a bot is told, in layers with budgets and in files of their own (`prompts/*.md`): how to work, the person's rules, who it is, what is known, skills, tools, and a frame for each turn. Every harness starts with the same words. Jobs, routines, rooms, guests and other bots' questions have theirs, with what others wrote as data. `[herdr]` is `[nightherd]`. Skills: the `core` pack that every bot begins with, `everyday` brought up to date, the person's shared skills (a bot's own before a shared one before a pack's), a list by situation for a bot with many, and a skill that memory upkeep may suggest. |
+| **22** | Connectors, the daemon's first part: plugins under `.state/plugins/` with their secrets in the vault, an MCP client (stdio and streamable HTTP), and a broker that every call of a connector's tool passes: the bot's own plugins only, a grade for each tool (read, draft, write, send, destroy, blocked), the safety review for writes, a card for what cannot be taken back, nothing but allowed reads in a turn from outside, and results marked as data, masked and bounded. MCP servers of the person's own by URL or command (`connector`), the tools `find_tool`, `use_tool` and `connect_app`. |
 
 `nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.

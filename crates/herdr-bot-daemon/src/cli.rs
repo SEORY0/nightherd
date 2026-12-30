@@ -19,6 +19,7 @@ mod approvals;
 mod background;
 mod chat;
 mod choices;
+mod connectors;
 mod knowledge;
 mod harness;
 mod library;
@@ -447,11 +448,12 @@ fn run(mut args: Vec<String>) -> Result<()> {
         out(&HELP.replace(
             "%MORE%",
             &format!(
-                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
                 chat::HELP,
                 choices::HELP,
                 approvals::HELP,
                 safety::HELP,
+                connectors::HELP,
                 knowledge::HELP,
                 memory::HELP,
                 library::HELP,
@@ -503,6 +505,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
         "routine",
         "channel",
         "vault",
+        "connector",
         "draft",
         "blob",
         "message",
@@ -564,6 +567,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
         ("routine", _) => routines::run(context, &action, args),
         ("channel", _) => channels::run(context, &action, args),
         ("vault", _) => safety::vault(context, &action, args),
+        ("connector", _) => connectors::run(context, &action, args),
         ("draft", _) => safety::draft(context, &action, args),
         ("blob", _) => chat::blob(context, &action, args),
         ("message", _) => chat::message(context, &action, args),

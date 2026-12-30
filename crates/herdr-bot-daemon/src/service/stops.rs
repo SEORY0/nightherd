@@ -115,6 +115,8 @@ impl Service {
     /// that work afterwards.
     pub(super) fn mark_stop(&self, bot: &str) -> Result<Marked, ServiceError> {
         registry::load(&self.home, bot)?;
+        // What it asked to be allowed of a connected app is not waited for either.
+        self.connector_approvals_expire(bot);
         // From here on it is being stopped, and not yet stopped.
         self.tell(bot, "stopping", json!({}));
         let now = self.now();
@@ -320,6 +322,7 @@ impl Service {
         only: Option<&[String]>,
     ) -> Result<Stopped, ServiceError> {
         let config = registry::load(&self.home, bot)?;
+        self.connector_approvals_expire(bot);
         let deadline = Instant::now() + self.options.delivery_wait;
         let slot = Flushing::begin(&self.flushing, bot)
             .or_else(|| Flushing::wait(&self.flushing, bot, deadline));

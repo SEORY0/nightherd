@@ -41,6 +41,8 @@ Memory and skills
   change approve|reject <bot> <id>
       [--shared]            approve a skill that a bot suggested as a shared one
                             of all your bots, in place of that bot's own
+      [--replace]           with --shared: replace a shared one of that name
+                            that says something else
   change undo <bot> <id>|soul|memory|skill:<name>
                             one change, or the newest to that file
       [--force]             approve or undo although the file changed since
@@ -132,10 +134,10 @@ pub(super) fn run(context: &mut Context, group: &str, action: &str, args: Vec<St
             })
         }
         ("change", "approve" | "reject") => {
-            let switches: &[&str] = if action == "approve" { &["force", "shared"] } else { &[] };
+            let switches: &[&str] = if action == "approve" { &["force", "replace", "shared"] } else { &[] };
             let ([bot, id], args) = plain(context, args, ["bot", "id"], &[], switches)?;
             let mut request = Request::new(format!("change.{action}")).with("bot", bot).with("id", id);
-            for switch in ["force", "shared"] {
+            for switch in ["force", "replace", "shared"] {
                 if args.switch(switch) {
                     request = request.with(switch, true);
                 }

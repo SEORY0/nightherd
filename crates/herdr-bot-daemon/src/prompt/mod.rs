@@ -224,6 +224,8 @@ fn tools(config: &BotConfig, command: &str, reach: Reach) -> (String, bool) {
         (true, false) => part("tools", "screen").to_owned(),
         (false, _) => String::new(),
     };
+    // The apps the person turned on for this bot, by their ids.
+    let apps = (!config.plugins.is_empty() && has(catalog::FIND_TOOL)).then(|| fill(part("tools", "apps"), &[("apps", &config.plugins.join(", "))]));
     let render = |short: bool| {
         let mut lines = Vec::new();
         let mut named = Vec::new();
@@ -237,7 +239,9 @@ fn tools(config: &BotConfig, command: &str, reach: Reach) -> (String, bool) {
                 continue;
             }
             if !short {
+                let apps = apps.clone().filter(|_| names.contains(&catalog::FIND_TOOL));
                 lines.push(format!("- {}: {about}", names.join(" / ")));
+                lines.extend(apps);
             } else if named.is_empty() {
                 named = names;
                 // Where the first of them stood.
@@ -249,7 +253,10 @@ fn tools(config: &BotConfig, command: &str, reach: Reach) -> (String, bool) {
         if short {
             let names = fill(part("tools", "short"), &[("names", &named.join(", ")), ("command", command)]);
             if let Some(line) = lines.iter_mut().find(|line| line.is_empty() && !named.is_empty()) {
-                *line = names;
+                *line = match &apps {
+                    Some(apps) => format!("{names}\n{apps}"),
+                    None => names,
+                };
             }
         }
         fill(&lines.join("\n"), &[("how", &how), ("reply", &reply), ("last", &last)])
@@ -705,7 +712,6 @@ mod tests {
                 "create_routine",
                 "change_routine",
                 "hand_off",
-                "connect_app",
                 "skip_reply",
                 "ask_person_via_parent",
                 "connector",

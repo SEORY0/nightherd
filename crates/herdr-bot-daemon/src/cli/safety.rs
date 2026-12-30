@@ -229,7 +229,7 @@ fn rule_line(rule: &Value) -> String {
 
 /// The secret from standard input: all of it when it is piped, a line that
 /// is not shown when it is typed. The line's end is not part of it.
-fn secret(prompt: &str) -> Result<String> {
+pub(super) fn secret(prompt: &str) -> Result<String> {
     let stdin = std::io::stdin();
     let read = if stdin.is_terminal() {
         super::channels::typed(prompt)

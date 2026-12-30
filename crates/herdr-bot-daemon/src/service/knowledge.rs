@@ -373,13 +373,19 @@ impl Service {
     }
 
     /// With `shared`, a skill that a bot suggested becomes a shared one of
-    /// all bots in place of that bot's own.
+    /// all bots in place of that bot's own. `replace` then lets it take the
+    /// place of a shared one of that name; `force` is only about the bot's
+    /// own file having changed since.
     pub(super) fn change_approve(&self, params: Params) -> Reply {
         let shared = params.flag("shared")?;
-        let answer = self.decide(params, &["bot", "id", "force", "shared", "caller"], |store, home, bot, params, now| {
+        // `replace` is about the shared skill of that name: there is none to replace otherwise.
+        if !shared && params.flag("replace")? {
+            return Err(ServiceError::new("invalid", "replace is for a skill that becomes a shared one (shared)"));
+        }
+        let answer = self.decide(params, &["bot", "id", "force", "replace", "shared", "caller"], |store, home, bot, params, now| {
             let (id, force) = (params.text("id")?, params.flag("force")?);
             Ok(match shared {
-                true => store.changes.share(home, bot, &id, force, now)?,
+                true => store.changes.share(home, bot, &id, params.flag("replace")?, force, now)?,
                 false => store.changes.approve(home, bot, &id, force, now)?,
             })
         })?;

@@ -1973,7 +1973,9 @@ test("a skill that a bot suggests can be accepted for all bots", async () => {
   expect(textOf(find(twice.draw(), "bots-share-c-9"))).toBe("Replace for all bots");
   expect(find(twice.draw(), "bots-share-c-9").tip).toContain("takes its place");
   await twice.click("bots-share-c-9");
-  expect(twice.calls).toContainEqual(["change", "approve", "ada", "c-9", "--shared", "--force"]);
+  expect(twice.calls).toContainEqual(["change", "approve", "ada", "c-9", "--shared", "--replace"]);
+  // Replacing is all that press said: it does not also remove an own skill that changed since.
+  expect(twice.calls.some((call) => call.includes("--force"))).toBe(false);
   // A daemon from before has no shared skills: the suggestion is accepted for the bot, or not.
   const old = await open({ props: { bot: "ada" }, look: { bots: [{ ...ada, pending_changes: 1 }] }, answers: { ...answers, "skill list": lists() } });
   await old.click("bots-tab-memory");

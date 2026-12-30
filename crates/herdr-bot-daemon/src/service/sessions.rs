@@ -1592,7 +1592,8 @@ impl Service {
             Settings::load(&self.home).is_ok_and(|settings| settings.coding.agent.is_some());
         if tool
             .strip_prefix(OWN_TOOLS)
-            .is_some_and(|name| replies::unasked(coding).any(|harmless| harmless == name))
+            // A connector's tool is decided about where it is called (see `connectors`), once.
+            .is_some_and(|name| replies::unasked(coding).any(|harmless| harmless == name) || super::connectors::brokered(name))
         {
             if let Err(e) = live.session.decide(&req, Decision::Allow) {
                 eprintln!("nightherd-botd: cannot allow {bot} its own tool {tool}: {e}");
@@ -1682,7 +1683,7 @@ impl Service {
     /// What the person wrote to the bot lately, the oldest first, for the
     /// reviewing model; or what else began the turn, and whose words those are.
     /// Never what a tool returned or the bot wrote.
-    fn person_said(&self, bot: &str, turn: Option<&str>) -> (Vec<String>, &'static str) {
+    pub(super) fn person_said(&self, bot: &str, turn: Option<&str>) -> (Vec<String>, &'static str) {
         let clip = |text: &str| -> String { text.chars().take(MAX_SAID_CHARS).collect() };
         let store = self.store();
         let began = turn.filter(|turn| validate_message_id(turn).is_ok()).and_then(|turn| store.get(bot, turn));
@@ -1895,6 +1896,8 @@ impl Service {
         // And what bots ask in their terminals, as far as their programs say so.
         let asked = params.has("bot");
         if let Some(waiting) = waiting.as_array_mut() {
+            // What a bot wants of a connected app waits the same way.
+            waiting.extend(self.connector_approvals(&bots));
             waiting.extend(self.terminal_approvals(&bots, asked));
         }
         Ok(json!({ "approvals": waiting }))
@@ -1915,6 +1918,9 @@ impl Service {
             let asked = decided["approval"]["reason"].as_str().unwrap_or("what it asks in its terminal");
             self.audited(crate::audit::PERSON, Some(bot), "approval", format!("in its terminal: {asked}"), outcome);
             return Ok(decided);
+        }
+        if let Some(decided) = self.connector_decide(&id, allow, reason.clone()) {
+            return decided;
         }
         self.pump();
         let gone = || {
@@ -1974,7 +1980,10 @@ impl Service {
         let waiting = approvals.iter().map(|approval| {
             json!({ "kind": "approval", "id": approval.id, "bot": approval.bot, "title": approval.tool, "text": about(approval), "at": approval.at })
         });
-        waiting.collect()
+        let mut waiting: Vec<_> = waiting.collect();
+        drop(approvals);
+        waiting.extend(self.connector_approvals_waiting());
+        waiting
     }
 
     /// Those that the person was not told of yet, each with its id for [`Self::approval_told`].
@@ -1986,7 +1995,10 @@ impl Service {
             let notice = json!({ "kind": "asks", "bot": config.id, "name": config.name, "text": text, "approval": approval.id });
             Some((format!("{APPROVAL}{}", approval.id), notice))
         });
-        untold.collect()
+        let mut untold: Vec<_> = untold.collect();
+        drop(approvals);
+        untold.extend(self.connector_approval_notices());
+        untold
     }
 
     pub(super) fn approval_told(&self, id: &str) {
@@ -2000,6 +2012,7 @@ impl Service {
         {
             approval.told = true;
         }
+        self.connector_approval_told(id);
     }
 }
 

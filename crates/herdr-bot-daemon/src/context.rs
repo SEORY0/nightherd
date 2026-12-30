@@ -54,14 +54,21 @@ pub struct SkillList {
     /// Shared skills that cannot be used, by name.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub shared_problems: Vec<Problem>,
+    /// Folders of the bot's that have no SKILL.md and none that is held back:
+    /// what is left of a skill, and not one. They are among the problems, and
+    /// take nobody's place.
+    #[serde(skip)]
+    pub leftover: Vec<String>,
 }
 
 impl SkillList {
     /// Whether the bot has one of its own by this name, in whatever state.
+    /// A folder without a SKILL.md is none: a shared skill of that name, or
+    /// a pack's, is not kept from the bot by what a removed one left behind.
     pub fn own(&self, name: &str) -> bool {
         self.skills.iter().any(|skill| skill.name == name)
             || self.held.iter().any(|held| held == name)
-            || self.problems.iter().any(|problem| problem.id == name)
+            || self.problems.iter().any(|problem| problem.id == name && !self.leftover.contains(&problem.id))
     }
 
     /// Whether there is one of this name before the app's: the bot's own, or
@@ -109,7 +116,10 @@ pub fn skill_list(home: &BotHome, store: &mut Store, bot: &str, now: u64) -> io:
             match text {
                 Some(text) => Ok(Some(Skill::read(&name, &text, path)?)),
                 None if held => Ok(None),
-                None => Err(io::Error::new(io::ErrorKind::NotFound, format!("no {}", skills::FILE))),
+                None => {
+                    list.leftover.push(name.clone());
+                    Err(io::Error::new(io::ErrorKind::NotFound, format!("no {}", skills::FILE)))
+                }
             }
         });
         match used {

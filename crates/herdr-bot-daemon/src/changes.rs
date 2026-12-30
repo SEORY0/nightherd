@@ -460,10 +460,18 @@ impl Changes {
     /// it is written to the shared skills, with the files the bot has beside
     /// it. A skill of that name that the bot has of its own is then removed,
     /// as an applied change of the person's: by one name its own comes first,
-    /// so it would go on reading the old one. One of that name that is shared
-    /// already and says something else, or the bot's own having changed since
-    /// the suggestion, needs `force`.
-    pub fn share(&mut self, home: &BotHome, bot: &str, id: &str, force: bool, now: u64) -> io::Result<Change> {
+    /// so it would go on reading the old one.
+    ///
+    /// Two things are the person's to say, each by itself: `replace`, for a
+    /// skill of that name that is shared already and says something else, and
+    /// `force`, for the bot's own having changed since the suggestion. Neither
+    /// stands for the other.
+    ///
+    /// The suggestion is settled last. Whatever fails before leaves it
+    /// waiting, and accepting it again goes on where that stopped: the shared
+    /// skill says the same by then, and what is removed already is not there
+    /// to remove.
+    pub fn share(&mut self, home: &BotHome, bot: &str, id: &str, replace: bool, force: bool, now: u64) -> io::Result<Change> {
         let subject = self.waiting(bot, id)?.subject.clone();
         let Subject::Skill(name) = &subject else {
             return Err(invalid(format!("{subject} is the bot's own; only a skill can be shared with all bots")));
@@ -493,19 +501,25 @@ impl Changes {
                 return Err(changed_since(&subject));
             }
         }
-        skills::shared_write(home, name, text, force)?;
+        skills::shared_write(home, name, text, replace).map_err(|e| match e.kind() {
+            // What `shared_write` asks for is called `replace` here.
+            io::ErrorKind::StaleNetworkFileHandle => io::Error::new(
+                e.kind(),
+                format!("there is a shared skill {name} already, and it says something else; look at it, or use replace"),
+            ),
+            _ => e,
+        })?;
         // Not through a link: that is not the bot's folder.
         if fs::symlink_metadata(&own).is_ok_and(|m| m.is_dir()) {
             skills::copy_beside(&own, &home.shared_skills_dir().join(name))?;
         }
-        change.approved = true;
-        change.state = ChangeState::Shared;
-        let change = self.record(bot, change, now)?;
         if current.is_some() {
             let summary = Some("made a shared skill of all bots".to_owned());
             self.propose(home, bot, subject, Edit::Remove, BY_USER, summary, false, now)?;
         }
-        Ok(change)
+        change.approved = true;
+        change.state = ChangeState::Shared;
+        self.record(bot, change, now)
     }
 
     /// The person turns a proposal down. An edit made around the daemon is taken back.

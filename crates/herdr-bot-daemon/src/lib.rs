@@ -12,6 +12,7 @@ pub mod cards;
 pub mod changes;
 pub mod channels;
 pub mod config;
+pub mod connectors;
 pub mod cloud;
 pub mod context;
 pub mod core;

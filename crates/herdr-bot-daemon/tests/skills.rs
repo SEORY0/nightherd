@@ -329,9 +329,16 @@ fn a_suggested_skill_waits_for_the_person_who_can_make_it_shared() {
     );
     assert_eq!(asked, Err("conflict".into()));
     assert_eq!(rig.read(".shared/skills/pack-list/SKILL.md"), text);
-    rig.ok(
+    // Saying that the bot's own file may have changed says nothing about the shared one.
+    let asked = rig.ask(
         "change.approve",
         json!({"bot": "a", "id": id, "shared": true, "force": true}),
+    );
+    assert_eq!(asked, Err("conflict".into()));
+    assert_eq!(rig.read(".shared/skills/pack-list/SKILL.md"), text);
+    rig.ok(
+        "change.approve",
+        json!({"bot": "a", "id": id, "shared": true, "replace": true}),
     );
     assert_eq!(rig.read(".shared/skills/pack-list/SKILL.md"), better);
 
@@ -742,4 +749,210 @@ fn memory_upkeep_may_suggest_a_skill_which_waits_for_the_person() {
         (0, before)
     );
     assert_eq!(pending("a").len(), 0);
+}
+
+/// Replacing the shared skill of that name and removing the bot's own that
+/// changed since are two things the person says, and neither says the other.
+#[test]
+fn replacing_a_shared_skill_and_removing_a_changed_own_one_are_said_apart() {
+    let rig = Rig::new();
+    rig.bot("a", json!({}));
+    let old = skill("pack-list", "Write the packing list for a trip", "");
+    let ours = skill("pack-list", "How this household packs", "");
+    let better = skill("pack-list", "Write the packing list, by weather", "");
+    let edited = skill("pack-list", "The person's own edit", "");
+    rig.ok(
+        "skill.write",
+        json!({"bot": "a", "name": "pack-list", "text": old}),
+    );
+    rig.ok(
+        "skill.shared.write",
+        json!({"name": "pack-list", "text": ours}),
+    );
+    let params = json!({"bot": "a", "name": "pack-list", "text": better});
+    let id = rig.ok("skill.propose", params)["change"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    rig.ok(
+        "skill.write",
+        json!({"bot": "a", "name": "pack-list", "text": edited}),
+    );
+    let approve = |more: Value| {
+        let mut params = json!({"bot": "a", "id": id, "shared": true});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        rig.ask("change.approve", params)
+    };
+    let untouched = || {
+        assert_eq!(rig.read(".shared/skills/pack-list/SKILL.md"), ours);
+        assert_eq!(rig.read("a/skills/pack-list/SKILL.md"), edited);
+        let pending = rig.ok("change.list", json!({"bot": "a", "state": "pending"}));
+        assert_eq!(pending["changes"].as_array().unwrap().len(), 1);
+    };
+    // What the window sends for "Replace for all bots": the bot's own, changed since, stays.
+    assert_eq!(approve(json!({"replace": true})), Err("conflict".into()));
+    untouched();
+    // And force alone does not write over what all bots share.
+    assert_eq!(approve(json!({"force": true})), Err("conflict".into()));
+    untouched();
+    assert_eq!(approve(json!({})), Err("conflict".into()));
+    untouched();
+    // Each refusal says which of the two it is about.
+    let why = |more: Value| {
+        let mut request = herdr_bot_daemon::Request::new("change.approve");
+        request.params = json!({"bot": "a", "id": id, "shared": true})
+            .as_object()
+            .unwrap()
+            .clone();
+        request.params.extend(more.as_object().unwrap().clone());
+        rig.service().handle(&request).error.unwrap()
+    };
+    assert!(why(json!({"replace": true})).contains("changed since"));
+    assert!(why(json!({"force": true})).contains("use replace"));
+    // Replacing is about a shared skill: there is nothing to replace in the bot's own.
+    let own = rig.ask(
+        "change.approve",
+        json!({"bot": "a", "id": id, "replace": true}),
+    );
+    assert_eq!(own, Err("invalid".into()));
+    untouched();
+    // Both said, it is done.
+    let done = approve(json!({"replace": true, "force": true})).unwrap();
+    assert_eq!(done["change"]["state"], "shared");
+    assert_eq!(rig.read(".shared/skills/pack-list/SKILL.md"), better);
+    assert!(
+        !rig.home()
+            .bot("a")
+            .unwrap()
+            .skills
+            .join("pack-list")
+            .exists()
+    );
+}
+
+/// What a removed skill left behind is no skill, and keeps the bot from none.
+#[test]
+fn a_folder_without_a_skill_file_takes_nobodys_place() {
+    let rig = Rig::new();
+    rig.bot("a", json!({"packs": ["everyday"]}));
+    rig.write("a/skills/decide/notes/coins.md", "Heads.");
+    // The pack's skill of that name.
+    let text = told(&rig, "a");
+    assert!(
+        text.contains("- decide: Help the person make a decision"),
+        "{text}"
+    );
+    assert!(shown(&rig, "a", "decide").unwrap().get("pack").is_some());
+    // And the shared one, which comes before the pack's.
+    let ours = skill("decide", "How this household decides", "");
+    rig.ok(
+        "skill.shared.write",
+        json!({"name": "decide", "text": ours}),
+    );
+    let text = told(&rig, "a");
+    assert!(
+        text.contains("- decide: How this household decides")
+            && !text.contains("Help the person make a decision"),
+        "{text}"
+    );
+    let read = shown(&rig, "a", "decide").unwrap();
+    assert_eq!(
+        (&read["text"], &read["shared"]),
+        (&json!(ours), &json!(true))
+    );
+    let list = rig.ok("skill.list", json!({"bot": "a"}));
+    assert_eq!(list["shared"][0]["name"], "decide");
+    // The person still sees that the folder is there, and it is not taken for a skill.
+    assert_eq!(list["problems"][0]["id"], "decide");
+    assert_eq!(list["skills"], json!([]));
+    // One that is there but broken still takes the place, as before.
+    rig.write("a/skills/decide/SKILL.md", "no skill at all");
+    let list = rig.ok("skill.list", json!({"bot": "a"}));
+    assert!(list.get("shared").is_none(), "{list}");
+    assert!(!told(&rig, "a").contains("- decide: "));
+}
+
+/// The suggestion is settled last: when the bot's own cannot be removed, it
+/// still waits, and accepting it again finishes what was begun.
+#[test]
+fn a_share_that_stops_halfway_is_finished_by_accepting_again() {
+    let rig = Rig::new();
+    rig.bot("a", json!({}));
+    rig.bot("b", json!({}));
+    let old = skill("pack-list", "Write the packing list for a trip", "");
+    let ours = skill("pack-list", "How this household packs", "");
+    let better = skill("pack-list", "Write the packing list, by weather", "");
+    rig.ok(
+        "skill.write",
+        json!({"bot": "a", "name": "pack-list", "text": old}),
+    );
+    rig.write("a/skills/pack-list/lists/winter.md", "Gloves.");
+    rig.ok(
+        "skill.shared.write",
+        json!({"name": "pack-list", "text": ours}),
+    );
+    let params = json!({"bot": "a", "name": "pack-list", "text": better});
+    let id = rig.ok("skill.propose", params)["change"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Where a removed skill's folder is kept, there is a file: its own cannot be moved away.
+    let kept = rig.home().state_dir().join("changes/removed");
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::write(kept.join("a"), "in the way").unwrap();
+    let asked = rig.ask(
+        "change.approve",
+        json!({"bot": "a", "id": id, "shared": true, "replace": true}),
+    );
+    assert!(asked.is_err(), "{asked:?}");
+    // The shared skill is written, its own is still there, and the suggestion still waits.
+    assert_eq!(rig.read(".shared/skills/pack-list/SKILL.md"), better);
+    assert_eq!(rig.read("a/skills/pack-list/SKILL.md"), old);
+    let pending = rig.ok("change.list", json!({"bot": "a", "state": "pending"}));
+    assert_eq!(pending["changes"][0]["id"], json!(id));
+    assert_eq!(shown(&rig, "a", "pack-list").unwrap()["text"], old);
+
+    // Accepted again, also after a restart, it is finished. Nothing is replaced this time: it says the same.
+    std::fs::remove_file(kept.join("a")).unwrap();
+    let mut rig = rig;
+    rig.restart();
+    let done = rig.ok(
+        "change.approve",
+        json!({"bot": "a", "id": id, "shared": true}),
+    );
+    assert_eq!(done["change"]["state"], "shared");
+    assert!(
+        !rig.home()
+            .bot("a")
+            .unwrap()
+            .skills
+            .join("pack-list")
+            .exists()
+    );
+    assert_eq!(
+        rig.read(".shared/skills/pack-list/lists/winter.md"),
+        "Gloves."
+    );
+    for bot in ["a", "b"] {
+        let read = shown(&rig, bot, "pack-list").unwrap();
+        assert_eq!(
+            (&read["text"], &read["shared"]),
+            (&json!(better), &json!(true)),
+            "{bot}"
+        );
+    }
+    let pending = rig.ok("change.list", json!({"bot": "a", "state": "pending"}));
+    assert_eq!(pending["changes"], json!([]));
+    // Its own was removed once, by a change that brings it back.
+    let changes = rig.ok("change.list", json!({"bot": "a"}));
+    let removed: Vec<_> = changes["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|change| change["summary"] == "made a shared skill of all bots")
+        .collect();
+    assert_eq!(removed.len(), 1, "{changes}");
 }
