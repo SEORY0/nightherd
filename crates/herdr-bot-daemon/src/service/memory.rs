@@ -261,6 +261,20 @@ impl Service {
         turn
     }
 
+    /// The turn `bot` is at, and whether a routine's run began it or was
+    /// taken into it. Never called with the store held.
+    pub(super) fn turn_now(&self, bot: &str) -> (Turn, bool) {
+        let mixed = self.mixed_first(&Actor::Bot(bot.to_owned()));
+        let store = self.store();
+        let turn = self.turn_at(&store, bot, mixed.clone());
+        let first = mixed.map(Some).or_else(|| store.mixed_turn(bot)).flatten();
+        let began = turn.began.as_deref().and_then(|id| store.get(bot, id));
+        let taken = first.map(|first| store.taken_since(bot, &first)).unwrap_or_default();
+        let by_routine = |message: &crate::store::Message| message.kind == Kind::Routine;
+        let routine = began.is_some_and(by_routine) || taken.iter().any(|(message, _)| by_routine(message));
+        (turn, routine)
+    }
+
     /// What was said in the turn `bot` is at, each as the search names it
     /// (`<conv>#<entry>`): the messages that began it or were taken into it,
     /// and what the bot said in it so far. For a search of earlier

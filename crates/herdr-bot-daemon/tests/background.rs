@@ -77,7 +77,7 @@ fn a_shell_that_is_the_bots_own_program_is_left_alone() {
 fn a_routine_cut_off_by_a_reboot_fails_and_goes_on_at_its_next_time() {
     let rig = Rig::new();
     let first = rig.bot("a", json!({}));
-    let made = rig.ok("routine.create", json!({"bot": "a", "prompt": "Sum up", "when": "every 1h", "retries": 0}));
+    let made = rig.ok("routine.create", json!({"bot": "a", "prompt": "Sum up", "when": "every 1h", "retries": 0, "fresh": false, "quiet": false}));
     let id = made["routine"]["id"].clone();
     let tick = || {
         for run in rig.service().routine_tick() {
@@ -238,7 +238,7 @@ fn activity_tells_what_was_done_the_latest_first() {
     let all = |params: Value| rig.ok("activity", params);
     assert_eq!(all(json!({})), json!({"activity": [], "done": 0, "failed": 0, "more": false}));
 
-    let made = rig.ok("routine.create", json!({"bot": "a", "prompt": "Sum up", "when": "every 1h", "name": "Hourly"}));
+    let made = rig.ok("routine.create", json!({"bot": "a", "prompt": "Sum up", "when": "every 1h", "name": "Hourly", "fresh": false, "quiet": false}));
     let id = made["routine"]["id"].clone();
     let tick = || {
         for run in rig.service().routine_tick() {

@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -21,18 +21,24 @@ use super::sessions::APPROVAL;
 use super::subagents::{GONE_MS, IDLE_MS, SILENT_MS};
 use super::{Flushing, Params, Reply, Service, ServiceError, to_json};
 use crate::audit;
-use crate::config::{BotConfig, Driver, is_known_harness};
+use crate::config::{Autonomy, BotConfig, Driver, is_known_harness};
 use crate::core::{BOT_LABEL, CoreEvent, DAEMON_LABEL, Seen, Status, TASK_LABEL, Terminal};
 use crate::guard;
 use crate::harness::SessionStatus;
 use crate::process;
 use crate::prompt::situation;
 use crate::registry;
-use crate::routines::{Cause, NOTHING_NEW, Routine, RoutineState, Run, RunState, says_nothing};
+use crate::rooms::NewRoomMessage;
+use crate::routines::{
+    Cause, DELIVER_DM, DELIVER_ORIGIN, DELIVER_ROOM, MAX_CONSECUTIVE_FAILURES, NOTHING_NEW, Outcome, Routine, RoutineOrigin, RoutineState,
+    Run, RunState, TriggerMeta, says_nothing,
+};
 use crate::schedule::{self, Due, On, Trigger, When};
-use crate::store::{Event, Kind, MAX_TEXT_BYTES, NewMessage, NewReply, State, Store};
+use crate::store::{Event, Kind, MAX_TEXT_BYTES, NewMessage, NewReply, State, Store, new_id, new_message_id};
 use crate::tasks::{self, Task, TaskState};
 use crate::time;
+use crate::timeline::{Kind as EntryKind, NewEntry, bot_conv, room_conv};
+use crate::triggers::{self, Debounce, EventInbox, InboxEvent, MAX_PAYLOAD_BYTES};
 
 /// Checks run on the person's machine, without an agent.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -51,8 +57,20 @@ const NOTIFY_AGAIN_MS: u64 = 10 * 60_000;
 const WATCH_AGAIN_MS: u64 = 5_000;
 const DEFAULT_RUNS: usize = 20;
 /// What a person or a bot can say about a routine.
-const SETTINGS: [&str; 12] =
-    ["name", "prompt", "when", "time_zone", "check", "grace_s", "retries", "fresh", "quiet", "notify", "cooldown_s", "max_per_day"];
+const SETTINGS: [&str; 16] = [
+    "name", "prompt", "when", "time_zone", "check", "grace_s", "retries", "fresh", "quiet", "notify", "cooldown_s", "max_per_day",
+    "expires_at", "max_runs", "deliver_to", "debounce_s",
+];
+/// What `routine.change` does with a routine.
+const ACTIONS: [&str; 4] = ["update", "pause", "resume", "delete"];
+/// Where stand-ins for the sources of events leave them, one JSON file each.
+const DROP_DIR: &str = "drop";
+/// Files taken from there in one look, and how long one can be.
+const MAX_DROPS: usize = 200;
+const MAX_DROP_BYTES: u64 = 2 * MAX_PAYLOAD_BYTES as u64;
+/// The app whose connection the events of a source come from.
+const SOURCE_APPS: [(&str, &str); 3] = [("slack", "slack"), ("github", "github"), ("mail", "gmail")];
+const IN_A_RUN: &str = "a routine's run makes and changes no routines; say in your result what you would set up, and the person decides";
 
 /// Taken while the system shows notices; no run or task has this id.
 const NOTIFYING: &str = "notify";
@@ -71,33 +89,125 @@ pub(super) struct Watching {
     again_ms: u64,
 }
 
+/// What came from outside (see `triggers`): the inbox, opened when it is
+/// first asked for, and the events that wait to begin a run together.
+/// Neither is held while the store is waited for.
+#[derive(Default)]
+pub(super) struct Outside {
+    inbox: Mutex<Option<EventInbox>>,
+    gathered: Mutex<Debounce>,
+}
+
+/// Who makes or changes a routine.
+enum Maker {
+    Person,
+    /// A bot, in a turn that the person began in this conversation.
+    Bot(Option<RoutineOrigin>),
+}
+
 impl Service {
     // What a person or a bot asks for
 
-    /// The person makes one, and it is on.
+    /// The person makes one, and it is on. So is one that a bot makes in a
+    /// turn that the person began: they see a card of it where they asked,
+    /// and can pause or delete it there. One with a check of its own, or
+    /// that needs an app the bot does not have, waits for the person.
     pub(super) fn routine_create(&self, params: Params) -> Reply {
-        self.person_only(&params)?;
-        self.routine_add(params, RoutineState::Active)
+        let Some(owner) = self.owner(&params)? else {
+            return self.routine_add(params, RoutineState::Active, Maker::Person);
+        };
+        let turn = self.in_persons_turn(&owner, "routine.create")?;
+        if params.text("bot")? != owner.1 {
+            return Err(ServiceError::new("not_allowed", format!("{} can only make routines of its own", owner.1)));
+        }
+        let config = registry::load(&self.home, &owner.1)?;
+        let waits = self.needs_the_person(&params, &config)?;
+        let state = if waits.is_some() { RoutineState::Proposed } else { RoutineState::Active };
+        let origin = turn.conv.map(|conv| RoutineOrigin { conv, entry: turn.entry });
+        let mut made = self.routine_add(params, state, Maker::Bot(origin))?;
+        if let Some(why) = waits.filter(|_| made["routine"]["state"] == "proposed") {
+            made["waits_for"] = json!(why);
+        }
+        Ok(made)
     }
 
     /// A bot makes one, for itself. It does nothing until the person accepts it.
     pub(super) fn routine_propose(&self, params: Params) -> Reply {
         match self.owner(&params)? {
+            Some((TASK_LABEL, id)) if self.is_run(&id) => Err(self.refuse_in_run((TASK_LABEL, &id), "routine.propose")),
             Some((TASK_LABEL, _)) => Err(ServiceError::new("not_allowed", "a subagent cannot propose routines; say so in your report")),
             Some((_, own)) if params.text("bot")? != own => {
                 Err(ServiceError::new("not_allowed", format!("{own} can only propose routines of its own")))
             }
-            _ => self.routine_add(params, RoutineState::Proposed),
+            Some((label, own)) if self.turn_now(&own).1 => Err(self.refuse_in_run((label, &own), "routine.propose")),
+            _ => self.routine_add(params, RoutineState::Proposed, Maker::Person),
         }
     }
 
-    fn routine_add(&self, params: Params, state: RoutineState) -> Reply {
-        params.only(&[&SETTINGS[..], &["bot", "client_id", "caller"]].concat())?;
+    /// Whether a subagent is the run of a routine.
+    fn is_run(&self, task: &str) -> bool {
+        self.store().tasks.find(task).is_some_and(|task| task.run.is_some())
+    }
+
+    fn refuse_in_run(&self, who: (&str, &str), op: &str) -> ServiceError {
+        self.refused(who, op, IN_A_RUN);
+        ServiceError::new("not_allowed", IN_A_RUN)
+    }
+
+    /// Before a bot makes or changes a routine: only in a turn that the
+    /// person began themselves. Not in a routine's run, not for what
+    /// somebody outside wrote, and not for another bot.
+    fn in_persons_turn(&self, owner: &(&'static str, String), op: &str) -> Result<super::memory::Turn, ServiceError> {
+        let (label, id) = (owner.0, owner.1.as_str());
+        if label == TASK_LABEL {
+            if self.is_run(id) {
+                return Err(self.refuse_in_run((label, id), op));
+            }
+            let why = "a subagent makes and changes no routines; say so in your report";
+            self.refused((label, id), op, why);
+            return Err(ServiceError::new("not_allowed", why));
+        }
+        let (turn, routine) = self.turn_now(id);
+        let why = if routine {
+            IN_A_RUN
+        } else if turn.outside {
+            "this turn began with a message from outside, and what is written there makes and changes no routines; tell the person what \
+             you would set up"
+        } else if !turn.person {
+            "a routine is made or changed only in a turn that the person began themselves, not for another bot or a note of \
+             Nightherd's; tell the person what you would set up"
+        } else {
+            return Ok(turn);
+        };
+        self.refused((label, id), op, why);
+        Err(ServiceError::new("not_allowed", why))
+    }
+
+    /// Why a routine that a bot makes waits for the person, if it does: it
+    /// runs a script of its own, or needs an app that is not the bot's yet.
+    fn needs_the_person(&self, params: &Params, config: &BotConfig) -> Result<Option<String>, ServiceError> {
+        if params.optional::<String>("check")?.is_some_and(|check| !check.trim().is_empty()) {
+            return Ok(Some("it runs a shell script of its own as a check".into()));
+        }
+        let mut apps = params.optional::<Vec<String>>("apps")?.unwrap_or_default();
+        let zone = schedule::zone(&params.optional::<String>("time_zone")?.unwrap_or_else(schedule::local_zone_name))?;
+        if let When::External(trigger) = When::parse(&schedule::resolve_once(&params.text("when")?, self.now(), &zone)?)? {
+            apps.extend(source_app(&trigger.source).map(str::to_owned));
+        }
+        let missing = apps.iter().find(|app| !config.plugins.contains(app));
+        Ok(missing.map(|app| format!("it needs the app {app:?}, which is not turned on for {}", config.id)))
+    }
+
+    fn routine_add(&self, params: Params, state: RoutineState, maker: Maker) -> Reply {
+        params.only(&[&SETTINGS[..], &["bot", "client_id", "apps", "caller"]].concat())?;
         let bot = params.text("bot")?;
         let config = registry::load(&self.home, &bot)?;
-        let when = params.text("when")?;
-        // Checked here too, for the defaults that depend on it.
-        let event = matches!(When::parse(&when)?, When::Event(_));
+        let time_zone = params.optional::<String>("time_zone")?.unwrap_or_else(schedule::local_zone_name);
+        // Checked here too, for the defaults that depend on it. A single time
+        // is written out first: "in 20m" counts from now.
+        let when = schedule::resolve_once(&params.text("when")?, self.now(), &schedule::zone(&time_zone)?)?;
+        let parsed = When::parse(&when)?;
+        let (event, external) = (matches!(parsed, When::Event(_)), matches!(parsed, When::External(_)));
         let mut routine = Routine {
             id: String::new(),
             client_id: params.optional("client_id")?,
@@ -105,22 +215,26 @@ impl Service {
             name: String::new(),
             prompt: params.text("prompt")?,
             when,
-            time_zone: schedule::local_zone(),
+            time_zone,
             check: None,
             grace_s: 3_600,
             retries: 1,
-            fresh: false,
-            quiet: false,
+            // By itself, and silent while nothing is new, unless said otherwise.
+            fresh: true,
+            quiet: true,
             notify: true,
-            cooldown_s: if event { 300 } else { 0 },
-            max_per_day: if event { 20 } else { 300 },
+            cooldown_s: if event { 300 } else if external { 60 } else { 0 },
+            max_per_day: if event { 20 } else if external { 50 } else { 300 },
             state,
             since_ms: 0,
             day: None,
             day_runs: 0,
             told: false,
             trigger: None,
-            origin: None,
+            origin: match &maker {
+                Maker::Bot(origin) => origin.clone(),
+                Maker::Person => None,
+            },
             deliver_to: None,
             expires_at: None,
             max_runs: None,
@@ -130,16 +244,31 @@ impl Service {
             created_at: String::new(),
             updated_at: String::new(),
         };
-        apply(&mut routine, &params)?;
-        runs_alone(&routine, &config)?;
-        let actor = self.actor(&params);
-        let mut store = self.store();
-        let (routine, duplicate) = store.routines.add(routine, self.now())?;
-        if !duplicate {
-            let outcome = if state == RoutineState::Proposed { "proposed" } else { "created" };
-            self.audited(&actor, Some(&routine.bot), "routine", format!("{} ({}): {}", routine.name, routine.id, routine.when), outcome);
+        self.apply(&mut routine, &params)?;
+        self.room_is_there(&params)?;
+        // A bot that cannot run beside itself keeps its routines in its own
+        // session, unless a session of its own was asked for.
+        if !params.has("fresh") && self.fresh_driver(&config).is_err() {
+            routine.fresh = false;
         }
-        Ok(json!({ "routine": self.routine_json(&store, &routine)?, "duplicate": duplicate }))
+        self.runs_alone(&routine, &config)?;
+        // It is about what comes from now on.
+        self.follows_the_newest(&mut routine);
+        let actor = self.actor(&params);
+        let (routine, duplicate, json) = {
+            let mut store = self.store();
+            let (routine, duplicate) = store.routines.add(routine, self.now())?;
+            let json = self.routine_json(&store, &routine)?;
+            (routine, duplicate, json)
+        };
+        if !duplicate {
+            let outcome = if routine.state == RoutineState::Proposed { "proposed" } else { "created" };
+            self.audited(&actor, Some(&routine.bot), "routine", described(&routine), outcome);
+            if matches!(maker, Maker::Bot(_)) {
+                self.routine_card(&routine, &json, true);
+            }
+        }
+        Ok(json!({ "routine": json, "duplicate": duplicate }))
     }
 
     pub(super) fn routine_list(&self, params: Params) -> Reply {
@@ -168,23 +297,106 @@ impl Service {
     pub(super) fn routine_update(&self, params: Params) -> Reply {
         params.only(&[&SETTINGS[..], &["id", "caller"]].concat())?;
         self.person_only(&params)?;
-        self.routine_change(&params, |known, now| {
+        self.routine_edit(&params.text("id")?, &params, audit::PERSON)
+    }
+
+    /// Pauses, resumes, edits or deletes a routine: `action`, or an edit
+    /// when there is none. The person may do all of it. A bot may do it to
+    /// its own routines in a turn that the person began, except for the
+    /// shell check, which is the person's to set.
+    pub(super) fn routine_change(&self, params: Params) -> Reply {
+        params.only(&[&SETTINGS[..], &["id", "action", "caller"]].concat())?;
+        let id = params.text("id")?;
+        let action = params.optional::<String>("action")?.unwrap_or_else(|| "update".into());
+        if !ACTIONS.contains(&action.as_str()) {
+            return Err(ServiceError::new("invalid", format!("a routine can be changed with {}, not with {action:?}", ACTIONS.join(", "))));
+        }
+        let given = SETTINGS.iter().any(|setting| params.has(setting));
+        if action != "update" && given {
+            return Err(ServiceError::new("invalid", format!("{action} takes no settings; change them with update")));
+        }
+        if action == "update" && !given {
+            return Err(ServiceError::new("invalid", "say what to change, or an action: pause, resume or delete"));
+        }
+        let owner = self.owner(&params)?;
+        if let Some(owner) = &owner {
+            self.in_persons_turn(owner, "routine.change")?;
+            let refuse = |why: String| {
+                self.refused((owner.0, &owner.1), "routine.change", &why);
+                Err(ServiceError::new("not_allowed", why))
+            };
+            let known = self.store().routines.get(&id)?.clone();
+            if known.bot != owner.1 {
+                return refuse(format!("only {} or the person can change it", known.bot));
+            }
+            if params.has("check") {
+                return refuse("only the person sets or changes the shell check of a routine; ask them".into());
+            }
+            if action == "resume" && known.state == RoutineState::Proposed {
+                return refuse("it waits for the person to accept it".into());
+            }
+            // What it would follow must be the bot's to read already.
+            if params.has("when") {
+                let zone = schedule::zone(&params.optional::<String>("time_zone")?.unwrap_or(known.time_zone))?;
+                let when = When::parse(&schedule::resolve_once(&params.text("when")?, self.now(), &zone)?)?;
+                let config = registry::load(&self.home, &owner.1)?;
+                let app = match &when {
+                    When::External(trigger) => source_app(&trigger.source).filter(|app| !config.plugins.iter().any(|on| on == app)),
+                    _ => None,
+                };
+                if let Some(app) = app {
+                    return refuse(format!("it would need the app {app:?}, which is not turned on for {}; ask the person", owner.1));
+                }
+            }
+        }
+        let actor = self.actor(&params);
+        match action.as_str() {
+            "pause" => self.routine_paused(&id, &actor),
+            "resume" => self.routine_resumed(&id, &actor),
+            "delete" => self.routine_deleted(&id, &actor),
+            _ => self.routine_edit(&id, &params, &actor),
+        }
+    }
+
+    fn routine_edit(&self, id: &str, params: &Params, actor: &str) -> Reply {
+        self.room_is_there(params)?;
+        let changed = self.routine_alter(id, |known, now| {
             let mut routine = known.clone();
-            apply(&mut routine, &params)?;
-            runs_alone(&routine, &registry::load(&self.home, &routine.bot)?)?;
+            self.apply(&mut routine, params)?;
+            self.runs_alone(&routine, &registry::load(&self.home, &routine.bot)?)?;
             if (&routine.when, &routine.time_zone) != (&known.when, &known.time_zone) {
+                routine.since_ms = now;
+                // What was gathered was for what it followed before.
+                self.outside.gathered.lock().unwrap().forget(id);
+                if routine.trigger.as_ref().map(|t| &t.source) != known.trigger.as_ref().map(|t| &t.source) {
+                    self.follows_the_newest(&mut routine);
+                }
+            }
+            // One that got more runs or more time goes on.
+            let bounds = |routine: &Routine| (routine.max_runs, routine.expires_at.clone(), routine.when.clone());
+            if routine.state == RoutineState::Completed && !routine.over(now) && bounds(&routine) != bounds(known) {
+                routine.state = RoutineState::Active;
                 routine.since_ms = now;
             }
             Ok(routine)
-        })
+        })?;
+        let routine = &changed["routine"];
+        let word = |key: &str| routine[key].as_str().unwrap_or_default();
+        self.audited(actor, routine["bot"].as_str(), "routine", format!("{} ({}): {}", word("name"), word("id"), word("when")), "changed");
+        Ok(changed)
     }
 
     /// Accepts what a bot proposed.
     pub(super) fn routine_approve(&self, params: Params) -> Reply {
         params.only(&["id", "caller"])?;
         self.person_only(&params)?;
-        let accepted = self.routine_change(&params, |routine, now| match routine.state {
-            RoutineState::Proposed => Ok(Routine { state: RoutineState::Active, since_ms: now, told: true, ..routine.clone() }),
+        let accepted = self.routine_alter(&params.text("id")?, |routine, now| match routine.state {
+            RoutineState::Proposed => {
+                let mut routine = Routine { state: RoutineState::Active, since_ms: now, told: true, ..routine.clone() };
+                // A single time that was said as "in 20m" counts from when it was proposed.
+                self.follows_the_newest(&mut routine);
+                Ok(routine)
+            }
             _ => Err(ServiceError::new("conflict", "it is accepted already")),
         })?;
         let routine = &accepted["routine"];
@@ -196,52 +408,397 @@ impl Service {
     pub(super) fn routine_resume(&self, params: Params) -> Reply {
         params.only(&["id", "caller"])?;
         self.person_only(&params)?;
-        self.routine_change(&params, |routine, now| match routine.state {
+        self.routine_resumed(&params.text("id")?, audit::PERSON)
+    }
+
+    fn routine_resumed(&self, id: &str, actor: &str) -> Reply {
+        let mut turned_on = false;
+        let resumed = self.routine_alter(id, |routine, now| match routine.state {
             RoutineState::Proposed => Err(ServiceError::new("conflict", "it waits to be accepted; approve it")),
             RoutineState::Completed => Err(ServiceError::new("conflict", "it is over: it had its runs, or its time passed")),
             RoutineState::Active => Ok(routine.clone()),
-            // What came meanwhile is not made up for.
-            RoutineState::Paused => Ok(Routine { state: RoutineState::Active, since_ms: now, ..routine.clone() }),
-        })
+            // What came meanwhile is not made up for, and what failed before no longer counts.
+            RoutineState::Paused => {
+                turned_on = true;
+                let mut routine = Routine { state: RoutineState::Active, since_ms: now, consecutive_failures: 0, ..routine.clone() };
+                if let Some(trigger) = &mut routine.trigger {
+                    trigger.cursor = None;
+                }
+                self.follows_the_newest(&mut routine);
+                Ok(routine)
+            }
+        })?;
+        if turned_on {
+            let routine = &resumed["routine"];
+            let word = |key: &str| routine[key].as_str().unwrap_or_default();
+            self.audited(actor, routine["bot"].as_str(), "routine", format!("{} ({})", word("name"), word("id")), "resumed");
+        }
+        Ok(resumed)
     }
 
     /// Also by the bot itself, for its own.
     pub(super) fn routine_pause(&self, params: Params) -> Reply {
         params.only(&["id", "caller"])?;
-        let owner = self.owner(&params)?;
-        self.routine_change(&params, |routine, _| {
-            if owner.is_some_and(|(label, owner)| label != BOT_LABEL || owner != routine.bot) {
-                return Err(ServiceError::new("not_allowed", format!("only {} or the person can pause it", routine.bot)));
+        let id = params.text("id")?;
+        if let Some((label, owner)) = self.owner(&params)? {
+            let bot = self.store().routines.get(&id)?.bot.clone();
+            if label != BOT_LABEL || owner != bot {
+                return Err(ServiceError::new("not_allowed", format!("only {bot} or the person can pause it")));
             }
-            match routine.state {
-                RoutineState::Proposed => Err(ServiceError::new("conflict", "it is not on yet")),
-                RoutineState::Completed => Err(ServiceError::new("conflict", "it is over already")),
-                _ => Ok(Routine { state: RoutineState::Paused, ..routine.clone() }),
-            }
-        })
+        }
+        self.routine_paused(&id, &self.actor(&params))
     }
 
-    fn routine_change(&self, params: &Params, change: impl FnOnce(&Routine, u64) -> Result<Routine, ServiceError>) -> Reply {
-        let id = params.text("id")?;
+    fn routine_paused(&self, id: &str, actor: &str) -> Reply {
+        let mut turned_off = false;
+        let paused = self.routine_alter(id, |routine, _| match routine.state {
+            RoutineState::Proposed => Err(ServiceError::new("conflict", "it is not on yet")),
+            RoutineState::Completed => Err(ServiceError::new("conflict", "it is over already")),
+            state => {
+                turned_off = state == RoutineState::Active;
+                Ok(Routine { state: RoutineState::Paused, ..routine.clone() })
+            }
+        })?;
+        self.outside.gathered.lock().unwrap().forget(id);
+        if turned_off {
+            let routine = &paused["routine"];
+            let word = |key: &str| routine[key].as_str().unwrap_or_default();
+            self.audited(actor, routine["bot"].as_str(), "routine", format!("{} ({})", word("name"), word("id")), "paused");
+        }
+        Ok(paused)
+    }
+
+    /// Changes a routine as `change` says, and shows it so where it was made.
+    fn routine_alter(&self, id: &str, change: impl FnOnce(&Routine, u64) -> Result<Routine, ServiceError>) -> Reply {
         let now = self.now();
-        let mut store = self.store();
-        let changed = change(store.routines.get(&id)?, now)?;
-        let routine = store.routines.change(&id, now, |routine| *routine = changed)?;
-        Ok(json!({ "routine": self.routine_json(&store, &routine)? }))
+        let (routine, json) = {
+            let mut store = self.store();
+            let changed = change(store.routines.get(id)?, now)?;
+            let routine = store.routines.change(id, now, |routine| *routine = changed)?;
+            let json = self.routine_json(&store, &routine)?;
+            (routine, json)
+        };
+        self.routine_card(&routine, &json, false);
+        Ok(json!({ "routine": json }))
     }
 
     /// Also turns down a proposal. What it has under way is taken back.
     pub(super) fn routine_delete(&self, params: Params) -> Reply {
         params.only(&["id", "caller"])?;
         self.person_only(&params)?;
-        let id = params.text("id")?;
-        self.stop_runs(&id, "the routine was deleted")?;
-        let known = self.store().routines.find(&id).map(|routine| (routine.bot.clone(), routine.name.clone()));
-        self.store().routines.delete(&id, self.now())?;
-        if let Some((bot, name)) = known {
-            self.audited(audit::PERSON, Some(&bot), "routine", format!("{name} ({id})"), "deleted");
+        self.routine_deleted(&params.text("id")?, audit::PERSON)
+    }
+
+    fn routine_deleted(&self, id: &str, actor: &str) -> Reply {
+        self.stop_runs(id, "the routine was deleted")?;
+        let known = self.store().routines.find(id).cloned();
+        self.store().routines.delete(id, self.now())?;
+        self.outside.gathered.lock().unwrap().forget(id);
+        if let Some(routine) = known {
+            self.audited(actor, Some(&routine.bot), "routine", format!("{} ({id})", routine.name), "deleted");
+            // Its card stays, and says that it is gone.
+            let (conv, entry) = card_place(&routine);
+            if let Ok(Some(shown)) = self.timeline.get(&conv, &entry) {
+                let mut body = shown.body;
+                body["state"] = json!("deleted");
+                body["actions"] = json!([]);
+                body["text"] = json!(format!("Routine \"{}\": deleted", routine.name));
+                body["next_at"] = Value::Null;
+                if let Err(e) = self.timeline.update(&conv, &entry, body, &self.at()) {
+                    eprintln!("nightherd-botd: cannot change the card of routine {id}: {e}");
+                }
+            }
         }
         Ok(json!({ "deleted": id }))
+    }
+
+    /// Shows a routine that a bot made in the conversation where it was
+    /// asked for: what it is called, when it runs, where its reports go, and
+    /// what the person can do about it there. `new` makes the card; without
+    /// it only a card that is there is brought up to date.
+    fn routine_card(&self, routine: &Routine, json: &Value, new: bool) {
+        let (conv, entry) = card_place(routine);
+        let state = json["state"].as_str().unwrap_or_default();
+        let actions: &[&str] = match routine.state {
+            RoutineState::Proposed => &["approve", "delete"],
+            RoutineState::Active => &["pause", "delete"],
+            RoutineState::Paused => &["resume", "delete"],
+            RoutineState::Completed => &["delete"],
+        };
+        let mut body = json!({
+            "type": "routine", "routine": routine.id, "bot": routine.bot, "name": routine.name, "when": routine.when,
+            "time_zone": routine.time_zone, "state": state, "quiet": routine.quiet, "fresh": routine.fresh,
+            "deliver_to": routine.deliver_to.as_deref().unwrap_or(DELIVER_DM), "actions": actions,
+            // A line for a window that knows nothing of this card.
+            "text": format!("Routine \"{}\" ({}): {state}", routine.name, routine.when),
+        });
+        // A change replaces the keys it names: what is no longer so is said as nothing.
+        for key in ["next_at", "expires_at", "max_runs", "runs_left", "trigger", "warning"] {
+            body[key] = json[key].clone();
+        }
+        body["check"] = json!(routine.check.is_some());
+        match self.timeline.get(&conv, &entry) {
+            Ok(Some(known)) if known.body == body => {}
+            Ok(Some(_)) => {
+                if let Err(e) = self.timeline.update(&conv, &entry, body, &self.at()) {
+                    eprintln!("nightherd-botd: cannot change the card of routine {}: {e}", routine.id);
+                }
+            }
+            Ok(None) if new => {
+                if let Some(body) = body.as_object_mut() {
+                    body.retain(|_, value| !value.is_null());
+                }
+                let turn = routine.origin.as_ref().and_then(|origin| origin.entry.as_deref()).and_then(|entry| entry.strip_prefix("m-"));
+                let new = NewEntry {
+                    id: Some(entry),
+                    author: "system".into(),
+                    kind: EntryKind::System,
+                    turn: turn.map(str::to_owned).filter(|_| conv == bot_conv(&routine.bot)),
+                    reply_to: None,
+                    body,
+                };
+                self.chat_add_to(&conv, new);
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("nightherd-botd: cannot show routine {} in {conv}: {e}", routine.id),
+        }
+    }
+
+    // What comes from outside
+
+    /// What a routine can follow, and which of the apps that events come
+    /// from are turned on for `bot`.
+    pub(super) fn trigger_list(&self, params: Params) -> Reply {
+        params.only(&["bot", "caller"])?;
+        let bot = match (self.owner(&params)?, params.optional::<String>("bot")?) {
+            (Some((TASK_LABEL, _)), _) => return Err(ServiceError::new("not_allowed", "a subagent has no routines")),
+            (Some((_, own)), named) if named.as_ref().is_some_and(|named| *named != own) => {
+                return Err(ServiceError::new("not_allowed", format!("{own} can only look at its own")));
+            }
+            (Some((_, own)), _) => Some(own),
+            (None, named) => named,
+        };
+        let on = match &bot {
+            Some(bot) => Some(registry::load(&self.home, bot)?.plugins),
+            None => None,
+        };
+        let connected = |app: &str| self.plugins().load(app).is_ok_and(|plugin| plugin.usable());
+        let mut triggers = triggers::available_triggers();
+        for trigger in &mut triggers {
+            let Some(app) = trigger["source"].as_str().and_then(source_app) else { continue };
+            trigger["app"] = json!(app);
+            trigger["connected"] = json!(connected(app));
+            if let Some(on) = &on {
+                trigger["enabled"] = json!(on.iter().any(|known| known == app));
+            }
+        }
+        let apps: Vec<Value> = SOURCE_APPS
+            .iter()
+            .map(|(source, app)| {
+                let enabled = on.as_ref().map(|on| on.iter().any(|known| known == app));
+                json!({ "source": source, "app": app, "connected": connected(app), "enabled": enabled })
+            })
+            .collect();
+        Ok(json!({ "triggers": triggers, "bot": bot, "connectors": apps, "enabled": on }))
+    }
+
+    /// Something happened outside, as its source or a stand-in for it says:
+    /// it is recorded once, and gathered for the routines that wait for it.
+    /// The person's, and the daemon's own: no bot says what happened outside.
+    pub(super) fn trigger_emit(&self, params: Params) -> Reply {
+        params.only(&["source", "event", "ext_id", "payload", "caller"])?;
+        self.person_only(&params)?;
+        let source = params.text("source")?;
+        let event = params.optional::<String>("event")?.unwrap_or_else(|| schedule::WEBHOOK_EVENT.to_owned());
+        let payload = params.optional::<Value>("payload")?.unwrap_or_else(|| json!({}));
+        let (recorded, routines) = self.take_event(&source, &event, params.optional("ext_id")?, payload)?;
+        Ok(match recorded {
+            Some(event) => json!({ "event": event, "duplicate": false, "routines": routines }),
+            None => json!({ "duplicate": true, "routines": [] }),
+        })
+    }
+
+    /// Records an event, unless its source told it before, and gathers it
+    /// for each routine it fits. Returns it, and those routines.
+    fn take_event(&self, source: &str, event: &str, ext_id: Option<String>, payload: Value) -> Result<(Option<InboxEvent>, Vec<String>), ServiceError> {
+        if !payload.is_object() {
+            return Err(ServiceError::new("invalid", "what an event carries is a JSON object"));
+        }
+        let now = self.now();
+        // One that its source gave no id is never the same as another.
+        let ext_id = ext_id.unwrap_or_else(|| new_id('x', now));
+        let recorded = self.with_inbox(|inbox| inbox.record_at(source, event, &ext_id, payload, now))?;
+        let Some(event) = recorded else {
+            return Ok((None, Vec::new()));
+        };
+        let following: Vec<Routine> = {
+            let store = self.store();
+            store.routines.all().filter(|r| r.state == RoutineState::Active && r.trigger.is_some() && !r.over(now)).cloned().collect()
+        };
+        let mut fits = Vec::new();
+        let mut gathered = self.outside.gathered.lock().unwrap();
+        for routine in following {
+            if let Ok(When::External(trigger)) = When::parse(&routine.when)
+                && triggers::matches(&trigger, &event)
+            {
+                gathered.push(&routine.id, event.clone(), now);
+                fits.push(routine.id);
+            }
+        }
+        Ok((Some(event), fits))
+    }
+
+    fn with_inbox<T>(&self, ask: impl FnOnce(&mut EventInbox) -> std::io::Result<T>) -> Result<T, ServiceError> {
+        let mut inbox = self.outside.inbox.lock().unwrap();
+        if inbox.is_none() {
+            *inbox = Some(EventInbox::open(self.home.state_dir().join("inbox"))?);
+        }
+        Ok(ask(inbox.as_mut().expect("it was just opened"))?)
+    }
+
+    /// A routine that follows events from outside begins after the newest
+    /// that is there, unless it has a place already: it is about what comes.
+    fn follows_the_newest(&self, routine: &mut Routine) {
+        let zone = schedule::zone(&routine.time_zone);
+        let when = zone.and_then(|zone| schedule::resolve_once(&routine.when, self.now(), &zone)).and_then(|when| When::parse(&when));
+        let Ok(When::External(trigger)) = when else { return };
+        let known = routine.trigger.take().filter(|known| known.source == trigger.source);
+        let mut meta = TriggerMeta { ..TriggerMeta::of(&trigger) };
+        if let Some(known) = known {
+            (meta.cursor, meta.debounce_s) = (known.cursor, known.debounce_s);
+        }
+        if meta.cursor.is_none() {
+            meta.cursor = self.with_inbox(|inbox| inbox.newest(&trigger.source)).ok().flatten();
+        }
+        routine.trigger = Some(meta);
+    }
+
+    /// Takes in what stand-ins for the sources left in the inbox's `drop`
+    /// folder: one JSON file per event, `{ source, event, ext_id, payload }`.
+    /// A file is gone once it was read; one that is no event is kept beside,
+    /// under a name that is not looked at again.
+    fn take_drops(&self) {
+        let dir = self.home.state_dir().join("inbox").join(DROP_DIR);
+        let Ok(files) = std::fs::read_dir(&dir) else { return };
+        let mut paths: Vec<PathBuf> = files.filter_map(|file| Some(file.ok()?.path())).collect();
+        paths.retain(|path| path.extension().is_some_and(|extension| extension == "json"));
+        paths.sort();
+        for path in paths.into_iter().take(MAX_DROPS) {
+            let taken = (|| -> Result<(), ServiceError> {
+                if std::fs::metadata(&path)?.len() > MAX_DROP_BYTES {
+                    return Err(ServiceError::new("invalid", "it is too long for an event"));
+                }
+                let dropped: Value = serde_json::from_slice(&std::fs::read(&path)?).map_err(|e| ServiceError::new("invalid", e.to_string()))?;
+                let word = |key: &str| dropped[key].as_str().map(str::to_owned);
+                let source = word("source").ok_or_else(|| ServiceError::new("invalid", "it names no source"))?;
+                let event = word("event").unwrap_or_else(|| schedule::WEBHOOK_EVENT.to_owned());
+                let payload = match &dropped["payload"] {
+                    Value::Null => json!({}),
+                    payload => payload.clone(),
+                };
+                self.take_event(&source, &event, word("ext_id"), payload).map(drop)
+            })();
+            let cleared = match taken {
+                Ok(()) => std::fs::remove_file(&path),
+                Err(e) => {
+                    eprintln!("nightherd-botd: {} is no event: {}", path.display(), e.message);
+                    std::fs::rename(&path, path.with_extension("rejected"))
+                }
+            };
+            if let Err(e) = cleared {
+                eprintln!("nightherd-botd: cannot clear {}: {e}", path.display());
+                break;
+            }
+        }
+    }
+
+    /// Makes runs of the events that were gathered and stopped coming. A
+    /// routine that has a run under way, or had one a moment ago, goes on
+    /// gathering: its next run stands for all that came meanwhile.
+    fn events_tick(&self) {
+        self.take_drops();
+        let now = self.now();
+        let following: Vec<Routine> = {
+            let store = self.store();
+            store.routines.all().filter(|r| r.state == RoutineState::Active && r.trigger.is_some() && !r.over(now)).cloned().collect()
+        };
+        for routine in following {
+            let (Ok(When::External(trigger)), Some(meta)) = (When::parse(&routine.when), &routine.trigger) else {
+                continue;
+            };
+            // Also what was recorded before a restart, or by another process.
+            let events = self.with_inbox(|inbox| inbox.list(&meta.source, meta.cursor.as_deref(), usize::MAX));
+            let events = events.unwrap_or_else(|e| {
+                eprintln!("nightherd-botd: routine {}: cannot read the events of {}: {}", routine.id, meta.source, e.message);
+                Vec::new()
+            });
+            {
+                let mut gathered = self.outside.gathered.lock().unwrap();
+                for event in events.into_iter().filter(|event| triggers::matches(&trigger, event)) {
+                    gathered.push(&routine.id, event, now);
+                }
+                if !gathered.ready(&routine.id, meta.debounce_s, now) {
+                    continue;
+                }
+            }
+            let mut store = self.store();
+            // Paused, changed or deleted meanwhile.
+            if store.routines.find(&routine.id).is_none_or(|known| known.state != RoutineState::Active || known.when != routine.when) {
+                continue;
+            }
+            let runs = store.routines.runs(&routine.id);
+            let last = runs.iter().rfind(|run| run.state != RunState::Skipped).and_then(|run| time::parse(&run.created_at));
+            if runs.iter().any(|run| run.state.open()) || last.is_some_and(|last| now < last + routine.cooldown_s * 1000) {
+                continue;
+            }
+            let Some(events) = self.outside.gathered.lock().unwrap().take(&routine.id, meta.debounce_s, now) else {
+                continue;
+            };
+            let newest = events.last().map(|event| event.id.clone());
+            let begun = if routine.started_today(now) >= routine.max_per_day {
+                let why = format!("the limit of {} runs a day is reached", routine.max_per_day);
+                store.routines.skip(&routine, Cause::Event, now, &why, now)
+            } else {
+                let events = events.iter().map(InboxEvent::for_run).collect();
+                store.routines.add_event_run(&routine, now, events, now).map(drop)
+            };
+            let done = begun.and_then(|()| store.routines.set_cursor(&routine.id, newest.as_deref(), now));
+            if let Err(e) = done {
+                eprintln!("nightherd-botd: routine {}: {e}", routine.id);
+            }
+        }
+    }
+
+    /// Ends the routines that had their runs or whose time passed, and those
+    /// for a single time that came and went without a run.
+    fn end_over(&self) {
+        let now = self.now();
+        let ended = {
+            let mut store = self.store();
+            let mut ended = store.routines.complete_over(now).unwrap_or_else(|e| {
+                eprintln!("nightherd-botd: cannot end the routines that are over: {e}");
+                Vec::new()
+            });
+            let once: Vec<Routine> = store.routines.all().filter(|r| r.state == RoutineState::Active).cloned().collect();
+            for routine in once {
+                let (Ok(when), Ok(zone)) = (When::parse(&routine.when), schedule::zone(&routine.time_zone)) else {
+                    continue;
+                };
+                let open = store.routines.runs(&routine.id).iter().any(|run| run.state.open());
+                if when.is_once() && !open && when.next(routine.since_ms, &zone).is_none() {
+                    match store.routines.change(&routine.id, now, |routine| routine.state = RoutineState::Completed) {
+                        Ok(routine) => ended.push(routine),
+                        Err(e) => eprintln!("nightherd-botd: routine {}: {e}", routine.id),
+                    }
+                }
+            }
+            let shown: Vec<_> = ended.iter().filter_map(|routine| Some((routine.clone(), self.routine_json(&store, routine).ok()?))).collect();
+            shown
+        };
+        for (routine, json) in ended {
+            self.outside.gathered.lock().unwrap().forget(&routine.id);
+            self.routine_card(&routine, &json, false);
+        }
     }
 
     /// Now, whatever the time and the limits say.
@@ -311,15 +868,20 @@ impl Service {
     /// The next times of something that is not a routine yet.
     pub(super) fn routine_preview(&self, params: Params) -> Reply {
         params.only(&["when", "time_zone"])?;
-        let when = When::parse(&params.text("when")?)?;
-        let zone_name = params.optional::<String>("time_zone")?.unwrap_or_else(schedule::local_zone);
+        let zone_name = params.optional::<String>("time_zone")?.unwrap_or_else(schedule::local_zone_name);
         let zone = schedule::zone(&zone_name)?;
+        // "in 20m" and "at 09:00" as the time they come to, counted from now.
+        let resolved = schedule::resolve_once(&params.text("when")?, self.now(), &zone)?;
+        let when = When::parse(&resolved)?;
         let times = std::iter::successors(when.next(self.now(), &zone), |at| when.next(*at, &zone));
         let times: Vec<u64> = times.take(3).collect();
         let next: Vec<_> = times.iter().map(|at| time::rfc3339(*at)).collect();
         // By the clock the routine goes by, which need not be the reader's.
         let local: Vec<_> = times.iter().map(|at| schedule::local_day_time(*at, &zone)).collect();
-        Ok(json!({ "next": next, "local": local, "event": matches!(when, When::Event(_)), "time_zone": zone_name }))
+        Ok(json!({
+            "next": next, "local": local, "event": when.is_event(), "once": when.is_once(), "external": matches!(when, When::External(_)),
+            "when": resolved, "time_zone": zone_name,
+        }))
     }
 
     /// What the person's screen should say, each thing once however many windows ask.
@@ -351,6 +913,7 @@ impl Service {
             let (title, text) = match notice["kind"].as_str() {
                 Some("proposed") => (format!("@{} suggests a routine", word("bot")), format!("{} ({})", word("name"), word("text"))),
                 Some("failed") => (format!("{} failed (@{})", word("name"), word("bot")), word("text")),
+                Some("paused") => (format!("{} is paused after it failed again (@{})", word("name"), word("bot")), word("text")),
                 Some("outgoing") if notice["state"] == "waiting" => (format!("A message to {} waits for you", word("name")), word("text")),
                 Some("outgoing") => (format!("A message to {} was not sent", word("name")), word("text")),
                 Some("asks") => (format!("{} needs you (@{})", word("name"), word("bot")), word("text")),
@@ -399,8 +962,11 @@ impl Service {
             };
             let failed = run.state == RunState::Failed;
             let text = if failed { &run.error } else { &run.answer };
+            // The failure that paused its routine says so.
+            let last = store.routines.runs(&routine.id).last().is_some_and(|last| last.id == run.id);
+            let paused = failed && last && routine.state == RoutineState::Paused && routine.consecutive_failures >= MAX_CONSECUTIVE_FAILURES;
             let notice = json!({
-                "kind": if failed { "failed" } else { "done" },
+                "kind": if paused { "paused" } else if failed { "failed" } else { "done" },
                 "bot": run.bot, "routine": run.routine, "name": routine.name, "text": text.as_deref().map(plain),
             });
             notices.push((run.id, notice));
@@ -454,6 +1020,17 @@ impl Service {
         let runs = store.routines.runs(&routine.id);
         json["last_run"] = runs.last().map(run_json).transpose()?.unwrap_or_default();
         json["runs_today"] = json!(routine.started_today(self.now()));
+        // Whether it ends by itself, and how much of it is left.
+        json["lifetime"] = json!(if routine.bounded() { "bounded" } else { "perpetual" });
+        if let Some(left) = routine.runs_left() {
+            json["runs_left"] = json!(left);
+        }
+        if let Some(at) = routine.expires_ms() {
+            json["expires_at_utc"] = json!(time::rfc3339(at));
+        }
+        if routine.state == RoutineState::Active && routine.trigger.is_some() {
+            json["events_waiting"] = json!(self.outside.gathered.lock().unwrap().waiting(&routine.id));
+        }
         if routine.state == RoutineState::Active {
             let next = When::parse(&routine.when)?.next(routine.since_ms, &schedule::zone(&routine.time_zone)?);
             json["next_at"] = json!(next.map(time::rfc3339));
@@ -469,6 +1046,9 @@ impl Service {
 
     /// Makes runs of the times that came, and returns the runs that want a step.
     pub fn routine_tick(&self) -> Vec<String> {
+        // First: one that is over begins nothing more.
+        self.end_over();
+        self.events_tick();
         let now = self.now();
         let mut store = self.store();
         let active: Vec<_> = store.routines.all().filter(|r| r.state == RoutineState::Active).cloned().collect();
@@ -692,16 +1272,26 @@ impl Service {
         }
         // The last with something in it: a quiet one that found nothing has no answer.
         let last = store.routines.runs(&routine.id).iter().rfind(|r| r.state == RunState::Done && r.answer.is_some()).cloned();
+        // As it is now: what the last run said is kept with it.
+        let routine = &store.routines.get(&routine.id)?.clone();
         let text = prompt(routine, &run, last.as_ref(), now);
         // The same key after a crash in between: it is not started twice.
         let key = run_key(&run);
         let (message_id, task) = if routine.fresh {
             // The bot may have been changed since the routine was made.
-            if let Err(e) = runs_alone(routine, &config).and_then(|()| Ok(self.may_reach(&config)?)) {
-                drop(store);
-                return self.run_failed(routine, &run, &e.message);
-            }
-            let task = job(routine, &config, &run, text, key, self.home.bot(&routine.bot)?.dir)?;
+            let driver = match self.fresh_driver(&config) {
+                // In a terminal its own program decides, so it has to be one that asks.
+                Ok(driver) if !driver.structured() => self.may_reach(&config).map(|()| driver).map_err(ServiceError::from),
+                found => found,
+            };
+            let driver = match driver {
+                Ok(driver) => driver,
+                Err(e) => {
+                    drop(store);
+                    return self.run_failed(routine, &run, &e.message);
+                }
+            };
+            let task = job(routine, &config, &run, text, key, self.home.bot(&routine.bot)?.dir, driver)?;
             match store.tasks.add(task, now) {
                 Ok((task, _)) => (None, Some(task.id)),
                 // The bot has too many subagents. It is no failure to wait for one to end.
@@ -876,24 +1466,114 @@ impl Service {
             let last = last.and_then(|r| r.answer.as_deref());
             answer.as_ref().is_none_or(|a| says_nothing(a) || last == Some(&*clip(a.trim(), MAX_ANSWER)))
         };
-        // A bot in its own session has answered in its transcript already.
-        if let Some(text) = answer.as_ref().filter(|_| run.task.is_some() && !nothing_new) {
-            let found = NewReply { id: Some(format!("run-{}", run.id)), text: text.clone(), by_routine: true, ..NewReply::default() };
-            let mut store = self.store();
-            // Stopped, or gone with its bot, whose transcript must not begin again.
-            if !store.routines.run(&run.id).is_ok_and(|run| run.state.open()) {
-                return Ok(());
-            }
-            store.reply(&run.bot, found, self.now())?;
-        }
-        self.change_open(run, |run| {
+        // What there is to tell. A quiet run that found nothing tells nobody anything.
+        let report = answer.as_ref().filter(|a| !nothing_new && !says_nothing(a));
+        let delivered_to = match report {
+            Some(text) => match self.deliver(routine, run, text)? {
+                Some(to) => Some(to),
+                // Stopped, or gone with its bot, whose transcript must not begin again.
+                None => return Ok(()),
+            },
+            None => None,
+        };
+        let ended = self.end_open(run, |run| {
             run.state = RunState::Done;
             run.answer = answer.as_ref().filter(|a| !says_nothing(a)).map(|a| clip(a.trim(), MAX_ANSWER));
             run.nothing_new = nothing_new;
             run.unsure = unsure;
             run.error = None;
+            run.delivered_to = delivered_to;
             run.tell = routine.notify && !nothing_new;
-        })
+        })?;
+        if ended {
+            self.run_counted(routine, Outcome { failed: false, report: report.map(String::as_str) }, None)?;
+        }
+        Ok(())
+    }
+
+    /// Puts what a run has to say where the routine's reports go: the chat
+    /// with its bot, the conversation it was asked for in, or a room. A room
+    /// that is gone, or that the bot is no longer in, leaves it in the chat
+    /// with a note. Returns where it went; nothing for a run that is over.
+    fn deliver(&self, routine: &Routine, run: &Run, text: &str) -> Result<Option<String>, ServiceError> {
+        let wanted = match routine.deliver_to.as_deref() {
+            Some(DELIVER_ORIGIN) => routine.origin.as_ref().and_then(|origin| origin.conv.strip_prefix(room_conv("").as_str())).map(str::to_owned),
+            Some(to) => to.strip_prefix(DELIVER_ROOM).map(str::to_owned),
+            None => None,
+        };
+        let now = self.now();
+        let mut store = self.store();
+        if !store.routines.run(&run.id).is_ok_and(|run| run.state.open()) {
+            return Ok(None);
+        }
+        let mut note = None;
+        if let Some(room) = wanted {
+            // No further bot is reached from a report: nobody asked them.
+            let hop = store.rooms.get(&room).map(|room| room.max_hops);
+            let posted = hop.map_err(ServiceError::from).and_then(|hop| {
+                let new = NewRoomMessage {
+                    message_id: new_message_id(now),
+                    client_id: Some(format!("run-{}", run.id)),
+                    from: routine.bot.clone(),
+                    text: text.to_owned(),
+                    hop,
+                    turn_id: None,
+                    via: None,
+                    attachments: Vec::new(),
+                };
+                self.post(&mut store, &room, new)
+            });
+            match posted {
+                Ok(_) => return Ok(Some(format!("{DELIVER_ROOM}{room}"))),
+                Err(e) => note = Some(format!("_The room {room} could not take this report ({}), so it is here._", e.message)),
+            }
+        }
+        // A bot in its own session has answered in its transcript already.
+        if run.task.is_some() || note.is_some() {
+            let text = match &note {
+                Some(note) => format!("{text}\n\n{note}"),
+                None => text.to_owned(),
+            };
+            let found = NewReply { id: Some(format!("run-{}", run.id)), text, by_routine: true, ..NewReply::default() };
+            store.reply(&run.bot, found, now)?;
+        }
+        Ok(Some(DELIVER_DM.to_owned()))
+    }
+
+    /// A run of a routine ended: counts it, ends a routine that had its
+    /// runs, and pauses one that failed too often in a row. The person is
+    /// told of that once, in the chat with its bot, with why it failed.
+    fn run_counted(&self, routine: &Routine, outcome: Outcome, error: Option<&str>) -> Result<(), ServiceError> {
+        let now = self.now();
+        let (after, json) = {
+            let mut store = self.store();
+            // Deleted while it ran.
+            let Some(before) = store.routines.find(&routine.id).map(|known| known.state) else {
+                return Ok(());
+            };
+            let after = store.routines.record_outcome(&routine.id, outcome, now)?;
+            if after.state == before {
+                return Ok(());
+            }
+            if after.state == RoutineState::Paused {
+                let why = error.unwrap_or("its run failed");
+                let text = format!(
+                    "The routine \"{}\" failed {MAX_CONSECUTIVE_FAILURES} times in a row and is paused now. The last time: {}\n\nResume \
+                     it once that is fixed.",
+                    after.name,
+                    clip(why, 500)
+                );
+                store.notice(&after.bot, &new_message_id(now), &text, now)?;
+            }
+            let json = self.routine_json(&store, &after)?;
+            (after, json)
+        };
+        if after.state == RoutineState::Paused {
+            self.outside.gathered.lock().unwrap().forget(&after.id);
+            self.audited(audit::DAEMON, Some(&after.bot), "routine", format!("{} ({}): failed {MAX_CONSECUTIVE_FAILURES} times in a row", after.name, after.id), "paused");
+        }
+        self.routine_card(&after, &json, false);
+        Ok(())
     }
 
     /// Another attempt later, or the end.
@@ -901,7 +1581,14 @@ impl Service {
         let again = run.attempt <= routine.retries;
         let wait = (RETRY_BASE_MS << (run.attempt - 1).min(8)).min(RETRY_MAX_MS);
         let at = self.now() + wait;
-        self.change_open(run, |run| {
+        // The run that pauses its routine is told of whatever the routine says of notices: once, with why.
+        let pauses = !again && {
+            let store = self.store();
+            store.routines.find(&routine.id).is_some_and(|known| {
+                known.state == RoutineState::Active && known.consecutive_failures + 1 >= MAX_CONSECUTIVE_FAILURES
+            })
+        };
+        let ended = self.end_open(run, |run| {
             run.error = Some(clip(error, 1_000));
             if again {
                 run.state = RunState::Due;
@@ -912,18 +1599,128 @@ impl Service {
                 run.check = None;
             } else {
                 run.state = RunState::Failed;
-                run.tell = routine.notify;
+                run.tell = routine.notify || pauses;
             }
-        })
+        })?;
+        if ended && !again {
+            self.run_counted(routine, Outcome { failed: true, report: None }, Some(error))?;
+        }
+        Ok(())
     }
 
     /// Changes a run, unless it was stopped meanwhile.
     fn change_open(&self, run: &Run, change: impl FnOnce(&mut Run)) -> Result<(), ServiceError> {
+        self.end_open(run, change).map(drop)
+    }
+
+    /// The same, and whether it was still open to be changed.
+    fn end_open(&self, run: &Run, change: impl FnOnce(&mut Run)) -> Result<bool, ServiceError> {
         let mut store = self.store();
-        if store.routines.run(&run.id)?.state.open() {
+        let open = store.routines.run(&run.id)?.state.open();
+        if open {
             store.routines.change_run(&run.id, self.now(), change)?;
         }
+        Ok(open)
+    }
+
+    /// Takes what a person or a bot said about a routine. A single time is
+    /// written out as the time it comes to.
+    fn apply(&self, routine: &mut Routine, params: &Params) -> Result<(), ServiceError> {
+        fn set<T: serde::de::DeserializeOwned>(params: &Params, key: &str, place: &mut T) -> Result<(), ServiceError> {
+            if let Some(value) = params.optional(key)? {
+                *place = value;
+            }
+            Ok(())
+        }
+        set(params, "name", &mut routine.name)?;
+        set(params, "prompt", &mut routine.prompt)?;
+        set(params, "when", &mut routine.when)?;
+        set(params, "time_zone", &mut routine.time_zone)?;
+        set(params, "grace_s", &mut routine.grace_s)?;
+        set(params, "retries", &mut routine.retries)?;
+        set(params, "fresh", &mut routine.fresh)?;
+        set(params, "quiet", &mut routine.quiet)?;
+        set(params, "notify", &mut routine.notify)?;
+        set(params, "cooldown_s", &mut routine.cooldown_s)?;
+        set(params, "max_per_day", &mut routine.max_per_day)?;
+        if params.has("check") {
+            routine.check = params.optional("check")?;
+        }
+        // Each of these is taken away by saying it empty.
+        if params.has("expires_at") {
+            routine.expires_at = params.optional::<String>("expires_at")?.filter(|at| !at.trim().is_empty());
+        }
+        if params.has("max_runs") {
+            routine.max_runs = params.optional::<u32>("max_runs")?.filter(|runs| *runs > 0);
+        }
+        if params.has("deliver_to") {
+            routine.deliver_to = params.optional::<String>("deliver_to")?.filter(|to| !to.trim().is_empty());
+        }
+        let zone = schedule::zone(&routine.time_zone)?;
+        if params.has("when") {
+            routine.when = schedule::resolve_once(&routine.when, self.now(), &zone)?;
+        }
+        let when = When::parse(&routine.when)?;
+        // A single time has one run, unless more were asked for; what is
+        // no longer a single time has no such bound left over.
+        if params.has("when") && !params.has("max_runs") && !when.is_once() && routine.max_runs == Some(1) && routine.total_runs == 0 {
+            routine.max_runs = None;
+        }
+        match (&when, params.optional::<u64>("debounce_s")?) {
+            (When::External(trigger), debounce) => {
+                let known = routine.trigger.take().filter(|known| known.source == trigger.source);
+                let mut meta = TriggerMeta::of(trigger);
+                if let Some(known) = known {
+                    (meta.cursor, meta.debounce_s) = (known.cursor, known.debounce_s);
+                }
+                meta.debounce_s = debounce.unwrap_or(meta.debounce_s);
+                routine.trigger = Some(meta);
+            }
+            (_, Some(_)) => {
+                return Err(ServiceError::new("invalid", "only events from outside are gathered; a debounce is for a routine that follows them"));
+            }
+            _ => {}
+        }
         Ok(())
+    }
+
+    /// The room that reports are to go to is there. Asked before the store is held.
+    fn room_is_there(&self, params: &Params) -> Result<(), ServiceError> {
+        let to = params.optional::<String>("deliver_to")?;
+        match to.as_deref().and_then(|to| to.trim().strip_prefix(DELIVER_ROOM)) {
+            Some(room) if self.store().rooms.get(room).is_err() => {
+                Err(ServiceError::new("not_found", format!("there is no room {room:?} for its reports to go to")))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// How a run beside the bot's own session is started: behind the
+    /// adapter of its harness where there is one, with the daemon's safety
+    /// review looking at what it does, and in a terminal otherwise. There
+    /// its own program decides, so one that skips approvals is refused.
+    fn fresh_driver(&self, config: &BotConfig) -> Result<Driver, ServiceError> {
+        let known = self.harnesses()?;
+        // A bot that runs without a terminal itself can do so beside itself.
+        let own = config.driver.filter(|driver| driver.structured());
+        let driver = match own.map(|own| self.job_driver(config, Some(own), &known)) {
+            Some(Ok(driver)) => driver,
+            _ => self.job_driver(config, None, &known)?,
+        };
+        if !driver.structured() && tasks::approves_itself(&config.argv()?) {
+            let error = "this bot runs in a terminal without asking for approval; its routines have to run in its own session, not fresh";
+            return Err(ServiceError::new("not_allowed", error));
+        }
+        Ok(driver)
+    }
+
+    /// A fresh run starts an agent that nobody watches, so it has to be one
+    /// that something looks at.
+    fn runs_alone(&self, routine: &Routine, config: &BotConfig) -> Result<(), ServiceError> {
+        match routine.fresh {
+            true => self.fresh_driver(config).map(drop),
+            false => Ok(()),
+        }
     }
 }
 
@@ -933,37 +1730,28 @@ enum Check {
     Failed(String),
 }
 
-fn apply(routine: &mut Routine, params: &Params) -> Result<(), ServiceError> {
-    fn set<T: serde::de::DeserializeOwned>(params: &Params, key: &str, place: &mut T) -> Result<(), ServiceError> {
-        if let Some(value) = params.optional(key)? {
-            *place = value;
-        }
-        Ok(())
-    }
-    set(params, "name", &mut routine.name)?;
-    set(params, "prompt", &mut routine.prompt)?;
-    set(params, "when", &mut routine.when)?;
-    set(params, "time_zone", &mut routine.time_zone)?;
-    set(params, "grace_s", &mut routine.grace_s)?;
-    set(params, "retries", &mut routine.retries)?;
-    set(params, "fresh", &mut routine.fresh)?;
-    set(params, "quiet", &mut routine.quiet)?;
-    set(params, "notify", &mut routine.notify)?;
-    set(params, "cooldown_s", &mut routine.cooldown_s)?;
-    set(params, "max_per_day", &mut routine.max_per_day)?;
-    if params.has("check") {
-        routine.check = params.optional("check")?;
-    }
-    Ok(())
+/// The app whose connection the events of `source` come from, if one does.
+fn source_app(source: &str) -> Option<&'static str> {
+    SOURCE_APPS.iter().find(|(known, _)| *known == source).map(|(_, app)| *app)
 }
 
-/// A fresh run starts an agent that nobody watches, so one that skips approvals is refused.
-fn runs_alone(routine: &Routine, config: &BotConfig) -> Result<(), ServiceError> {
-    if routine.fresh && tasks::approves_itself(&config.argv()?) {
-        let error = "this bot runs without asking for approval; its routines have to run in its own session, not fresh";
-        return Err(ServiceError::new("not_allowed", error));
+/// A routine in a line, for the record: never its prompt or its check.
+fn described(routine: &Routine) -> String {
+    let mut line = format!("{} ({}): {}", routine.name, routine.id, routine.when);
+    if let Some(to) = &routine.deliver_to {
+        line.push_str(&format!(", reports to {to}"));
     }
-    Ok(())
+    if let Some(origin) = &routine.origin {
+        line.push_str(&format!(", asked for in {}", origin.conv));
+    }
+    line
+}
+
+/// Where the card of a routine is: the conversation it was asked for in,
+/// or the chat with its bot.
+fn card_place(routine: &Routine) -> (String, String) {
+    let conv = routine.origin.as_ref().map_or_else(|| bot_conv(&routine.bot), |origin| origin.conv.clone());
+    (conv, format!("routine-{}", routine.id))
 }
 
 /// Records a run, or why there is none.
@@ -1034,8 +1822,9 @@ pub(super) fn plain(text: &str) -> String {
     lines.map(|line| line.trim().to_owned()).filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
-/// What the bot reads when a routine is due. What the check printed and what
-/// happened are JSON, so they cannot pass for the text around them.
+/// What the bot reads when a routine is due. What happened, what the check
+/// printed and what the last run said are JSON, so they cannot pass for the
+/// text around them.
 fn prompt(routine: &Routine, run: &Run, last: Option<&Run>, now: u64) -> String {
     let zone = schedule::zone(&routine.time_zone).unwrap_or(jiff::tz::TimeZone::UTC);
     let cause = match run.cause {
@@ -1046,35 +1835,64 @@ fn prompt(routine: &Routine, run: &Run, last: Option<&Run>, now: u64) -> String 
     let name = json!(routine.name).to_string();
     let time = schedule::local_time(now, &zone);
     let quiet = routine.quiet.then_some(NOTHING_NEW);
-    let told = |facts: Option<&str>| situation::routine(&name, &cause, &time, routine.prompt.trim(), facts, quiet);
+    let previous_time = last.and_then(|run| time::parse(&run.created_at)).map(|at| schedule::local_time(at, &zone));
+    let told = |event: Option<&str>, previous: Option<&str>| {
+        situation::routine(&situation::Routine {
+            name: &name,
+            cause: &cause,
+            time: &time,
+            previous_time: previous_time.as_deref(),
+            prompt: routine.prompt.trim(),
+            event_json: event,
+            previous_json: previous,
+            nothing_new: quiet,
+        })
+    };
     let output = run.check.as_deref();
-    let result = last.filter(|_| routine.fresh).and_then(|run| run.answer.as_deref());
-    // Escapes can make the block much longer than what is in it: then the bot gets the start of it.
+    // The bot's own session has what it said before; a new one has only this.
+    let result = routine.last_report.as_deref().or(last.and_then(|run| run.answer.as_deref())).filter(|_| routine.fresh);
+    // Escapes can make a block much longer than what is in it: then the bot gets the start of it.
     let mut most = MAX_TEXT_BYTES;
     while most > 0 {
         let mut facts = Map::new();
-        if let Some(event) = &run.event {
+        if !run.events.is_empty() {
+            // All that came together, each cut to its share.
+            let share = (most / run.events.len()).max(200);
+            let events = run.events.iter().map(|event| match event.to_string().len() <= share {
+                true => event.clone(),
+                false => json!({ "id": event["id"], "kind": event["kind"], "received_at": event["received_at"], "cut": clip(&event["payload"].to_string(), share) }),
+            });
+            facts.insert("events".into(), events.collect());
+        } else if let Some(event) = &run.event {
             facts.insert("event".into(), event.clone());
         }
-        for (key, text, most) in [("check_output", output, most), ("last_result", result, most.min(2_000))] {
-            if let Some(text) = text {
-                facts.insert(key.into(), json!(clip(text, most)));
-            }
+        if let Some(text) = output {
+            facts.insert("check_output".into(), json!(clip(text, most)));
         }
-        if facts.is_empty() {
+        let previous = result.map(|text| situation::block(&json!({ "last_result": clip(text, most.min(2_000)) })));
+        if facts.is_empty() && previous.is_none() {
             break;
         }
-        let text = told(Some(&situation::block(&Value::Object(facts))));
+        let event = (!facts.is_empty()).then(|| situation::block(&Value::Object(facts)));
+        let text = told(event.as_deref(), previous.as_deref());
         if text.len() <= MAX_TEXT_BYTES {
             return text;
         }
         most /= 2;
     }
-    told(None)
+    told(None, None)
 }
 
-/// The bot itself, in a session of its own for one run.
-fn job(routine: &Routine, config: &BotConfig, run: &Run, text: String, key: String, dir: PathBuf) -> Result<Task, ServiceError> {
+/// The bot itself, in a session of its own for one run: behind the adapter
+/// of its harness, where the daemon's safety review looks at what it does,
+/// or in a terminal.
+fn job(routine: &Routine, config: &BotConfig, run: &Run, text: String, key: String, dir: PathBuf, driver: Driver) -> Result<Task, ServiceError> {
+    let structured = driver.structured();
+    // Nobody watches it: where the bot's own program would decide by itself, the review does.
+    let autonomy = match config.autonomy {
+        autonomy if autonomy.loose() => Autonomy::Balanced,
+        autonomy => autonomy,
+    };
     Ok(Task {
         id: String::new(),
         client_id: Some(key),
@@ -1087,12 +1905,12 @@ fn job(routine: &Routine, config: &BotConfig, run: &Run, text: String, key: Stri
         coding: false,
         cloud: None,
         working_directory: config.working_directory.clone().unwrap_or(dir),
-        // The fresh run of a routine is the bot itself in a terminal, as before.
-        driver: Some(crate::config::Driver::Terminal),
-        command: None,
-        model: None,
-        autonomy: None,
-        plugins: Vec::new(),
+        driver: Some(driver),
+        command: config.command.clone().filter(|_| structured),
+        model: config.model.clone().filter(|_| structured),
+        autonomy: structured.then_some(autonomy),
+        // The apps of its bot, by their grades (see `service::connectors`).
+        plugins: if structured { config.plugins.clone() } else { Vec::new() },
         origin_conv: Some(crate::timeline::bot_conv(&routine.bot)),
         work_tree: Some(crate::work::run(&run.id)),
         progress: None,

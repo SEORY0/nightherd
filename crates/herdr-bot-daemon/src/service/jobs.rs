@@ -406,7 +406,11 @@ impl Service {
             // One whose job does not say asks about everything.
             autonomy: task.autonomy.unwrap_or(Autonomy::Ask),
             // It gets the job, and nothing of its bot's persona, memory or skills.
-            prompt: None,
+            // A routine's run is the bot itself, in a session of its own.
+            prompt: match task.run {
+                Some(_) => self.run_prompt(task),
+                None => None,
+            },
             mcp: Some(mcp),
             resume: None,
             env,
@@ -424,6 +428,18 @@ impl Service {
             events: Mutex::new(events),
             state: Mutex::new(JobState::default()),
         }))
+    }
+
+    /// What the bot is told of who it is, for the session of a routine's run.
+    /// Without it the run still has the routine's own words.
+    fn run_prompt(&self, task: &Task) -> Option<harness::SystemPrompt> {
+        let config = crate::registry::load(&self.home, &task.bot).ok()?;
+        let text = self.context(&mut self.store(), &config).ok()?.text;
+        if text.is_empty() {
+            return None;
+        }
+        let file = crate::context::prompt_file(&self.home, &task.id, &text).ok()?;
+        Some(harness::SystemPrompt { file, text })
     }
 
     /// The job was sent: notices when its session is gone without a report,

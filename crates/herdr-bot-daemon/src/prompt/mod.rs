@@ -547,7 +547,8 @@ mod tests {
             assert!(catalog::find(name).is_some(), "{name} is no tool");
         }
         // And all of them, for a bot that has to hand in its answers itself.
-        let all: Vec<_> = catalog::all().iter().map(|tool| tool.name).collect();
+        // Not those that only go by an earlier name.
+        let all: Vec<_> = catalog::all().iter().map(|tool| tool.name).filter(|name| !catalog::EARLIER.contains(name)).collect();
         assert_eq!(named.len(), all.len(), "{named:?}");
         assert!(all.iter().all(|name| named.iter().any(|n| n == name)));
         assert!(guide.contains("- stop_all: halt all of your work when the person wants everything stopped."));
@@ -652,7 +653,7 @@ mod tests {
         assert!(BASE.contains("go into the chat as attachments"));
         assert!(BASE.contains("Use a card when") && BASE.contains("React with an emoji only when"));
         // Handing work over is the tools' and the role's to say, since Phase 23.
-        for later in ["connector", "connected app", "browser", "create_routine", "hand_off"] {
+        for later in ["connector", "connected app", "browser", "change_routine", "hand_off"] {
             assert!(!BASE.contains(later), "{later}");
         }
         let path = base_path(&home);
@@ -713,8 +714,6 @@ mod tests {
         for name in template::names() {
             let text = template::file(name);
             for later in [
-                "create_routine",
-                "change_routine",
                 // A subagent and a bot that works for another one ask with ask_person.
                 "ask_person_via_parent",
                 "connector",
@@ -723,7 +722,7 @@ mod tests {
                 assert!(!text.contains(later), "{name}: {later}");
             }
             // A word like a tool's name is one, or a key, or a field of what is told as JSON.
-            let fields = ["recent_messages", "check_output", "last_result"];
+            let fields = ["recent_messages", "check_output", "last_result", "event_json", "previous_json", "previous_time"];
             let words = text.split(|c: char| !(c.is_ascii_lowercase() || c == '_'));
             for word in words.filter(|word| word.contains('_') && !word.starts_with('_') && !word.ends_with('_')) {
                 let key = text.contains(&format!("{{{{{word}}}}}")) || text.contains(&format!("{{{{{word}?}}}}"));

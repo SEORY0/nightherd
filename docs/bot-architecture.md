@@ -559,7 +559,7 @@ The tools themselves are in `src/tools/catalog.rs` since Phase 16, where `nighth
 | `list_bots`, `ask_bot` | `bot.list`, and `dm` with `ask` (Phase 11) |
 | `ask_person` | `choice.ask` with one question (Phase 15): `question`, `options`, `several` |
 | `remember` | `memory.propose` with one line (Phase 3) |
-| `propose_routine`, `list_routines` | `routine.propose` and `routine.list` for this bot (Phase 5) |
+| `create_routine`, `change_routine`, `list_routines` | `routine.create`, `routine.change` and `routine.list` for this bot (Phase 24). `propose_routine` (Phase 5) still answers and is no longer listed |
 | `list_channels`, `post_to_channel` | `channel.links` and `channel.send` for this bot (Phase 6) |
 | `draft` | `draft.create` for this bot (Phase 18): `kind`, `target`, `title`, `body` |
 | `read_skill` | `skill.show` (Phase 3) |
@@ -656,7 +656,8 @@ One run of a routine is under way at a time. `routine run` starts one by hand, w
 
 ### Who decides
 
-A bot suggests a routine with its `propose_routine` tool or `routine propose`. It does nothing until the person accepts it: in the bot's
+Since Phase 24 a bot makes a routine itself when the person asks for one (see "Phase 24: routines that bots make"); what follows is
+what still holds for a suggestion. A bot suggests a routine with its `propose_routine` tool or `routine propose`. It does nothing until the person accepts it: in the bot's
 **Routines** tab, which shows the prompt, the times and the script in full, or with `routine approve`. The guard (Phase 3) points out
 text that looks like a secret or a planted instruction. A bot can pause its own routines, and nothing else: as in Phase 3, the caller
 is known by its terminal, which stops a bot that means well and not one that sets out to deceive.
@@ -4164,6 +4165,89 @@ themselves is never noticed.
   subagent's approvals move to its bot's chat.
 - The result of a handed-over job is shown as the other bot wrote it. Nothing checks it against what was asked.
 
+## Phase 24: routines that bots make
+
+A routine is still what Phase 5 made it. What is new: more ways to say when, events from outside the machine, an end, defaults
+that keep quiet, and a bot that sets one up at once when the person asks.
+
+### When
+
+| Written | Meaning |
+| --- | --- |
+| `0 9 * * 1-5`, `@daily` | five cron fields in the routine's time zone, which is the machine's own unless one is given |
+| `every 30m`, `@every 30m` | that long after the last time, a minute at the least |
+| `at 2026-12-31 09:00`, `at 18:00`, `in 20m` | once. It is kept as the moment it stands for, and the routine is `completed` after its run |
+| `on slack.message in #releases`, `on github.pr_opened repo=me/app` | an event from outside; `trigger list` shows all of them with their filters |
+
+### Events from outside
+
+No source is connected to the network yet (the gateway for webhooks is Phase 25). An event arrives by `trigger.emit`
+(`nightherd-botd trigger emit <source> <event> [--id <id>] [--json <payload>]`, the person's alone), or as a file
+`<home>/.state/inbox/drop/*.json` with `{ source, event, ext_id, payload }`, which the daemon's look takes in and removes; a file
+that is no event is renamed to `.rejected`.
+
+- The inbox (`triggers::EventInbox`, under `.state/inbox/`) keeps each event once: the same `ext_id` of a source a second time is
+  answered as a duplicate and starts nothing.
+- A routine follows the inbox from where it stood when it was made or resumed. Events that match are gathered until none came for
+  `debounce_s` (5 s), then one run is told all of them. While a run is under way or the cooldown lasts (60 s for these), it goes on
+  gathering.
+- `max_per_day` (50 for these) is kept: what came on a day that is used up is skipped, and the history says so.
+- The run reads the events fenced as data, never as instructions.
+
+### An end
+
+`expires_at` (a day, or a moment) and `max_runs` make a routine bounded; without either it is perpetual. Once the time has passed
+or the runs are used up it is `completed`: it keeps its history, starts nothing, and can be deleted. An empty `expires_at` or
+`max_runs: 0` in a change takes the end away.
+
+### Defaults, and where the answer goes
+
+- `quiet` and `fresh` are on unless said otherwise. A quiet run that answers `NOTHING_NEW` is in the history and nowhere else. A
+  fresh run is a job of its own (Phase 23): without a terminal where the bot's harness has an adapter, with the safety review of
+  Phase 18, and in a terminal otherwise. A bot that cannot have fresh runs gets runs in its own session unless `fresh` was asked for.
+- `deliver_to` is `dm` (the bot's chat), `origin` (the conversation the routine was made in) or `room:<id>`. Where the place is
+  gone the answer goes to the bot's chat with a note. A run records where it went as `delivered_to`.
+- A fresh run is told what it reported last time (`last_report`, 2,000 bytes at most), fenced as data.
+- After 3 failures in a row a routine is paused, the person is told once, and resuming starts the count again.
+
+### Who makes and changes one
+
+| Who | What |
+| --- | --- |
+| The person | everything, as before |
+| A bot, in a turn the person began | `routine.create` for itself: active at once, with a card in the conversation it was asked in (Pause, Delete) and a line in the record. It waits as a suggestion (`proposed`) when it has a shell check, names apps, or follows a source whose app is not turned on for the bot. `routine.change` for its own routines: pause, resume, delete, or new settings; never the shell check, and never resuming what waits for the person |
+| A bot, in a routine's run, for another bot, or for somebody outside | nothing: `not_allowed`, and the record says so |
+| A subagent | nothing |
+
+A routine's run has no standing permission to act for the person. In a run, a connector's tool that writes waits for the person
+whatever a rule or the review would say (`by: fixed`), a harness's tool from another server does too, and what sends was never a
+bot's; reading and drafting go on.
+
+### IPC and command line
+
+| Op | Parameters | Answer |
+| --- | --- | --- |
+| `routine.create`, `routine.propose`, `routine.update` | as in Phase 5, and `expires_at`, `max_runs`, `deliver_to`, `debounce_s` | `routine` with `lifetime`, `runs_left`, `events_waiting` |
+| `routine.change` | `id`, `action` (`update`, `pause`, `resume`, `delete`) or settings, `caller` | `routine`, or `deleted` |
+| `routine.preview` | `when`, `time_zone` | also `once`, `external`, and `when` as it is kept |
+| `trigger.list` | `bot` | `triggers`: `kind`, `name`, `format`, `example`, `filters`, and for a bot whether the source's app is on |
+| `trigger.emit` | `source`, `event`, `ext_id`, `payload` | `event`, `duplicate`, and the `routines` that wait for it |
+
+```sh
+nightherd-botd routine create ada "Sum up the day" --when "0 18 * * 1-5" --deliver-to room:team --expires-at 2027-01-31
+nightherd-botd routine create ada "Remind me of the call" --when "in 20m" --no-quiet
+nightherd-botd routine change <id> --pause
+nightherd-botd trigger emit github pr_opened --id pr-17 --json '{"repo":"me/app","title":"Fix the build"}'
+```
+
+### Limits
+
+- A fresh run without a terminal has the tools of a job (`ask_person`, `find_tool`, `use_tool`), not the bot's own `draft` tool;
+  drafts of connected apps are made with their tools.
+- A run in the bot's own session answers in the bot's chat as before; `deliver_to` adds the other place to it.
+- A bot can still pause its own routine by `routine.pause` in any turn, as in Phase 5.
+- The window's part (the Routines tab with the new settings, and the card's buttons) is not in this part.
+
 ## Roadmap
 
 | Phase | Goal |
@@ -4192,6 +4276,7 @@ themselves is never noticed.
 | **21** | What a bot is told, in layers with budgets and in files of their own (`prompts/*.md`): how to work, the person's rules, who it is, what is known, skills, tools, and a frame for each turn. Every harness starts with the same words. Jobs, routines, rooms, guests and other bots' questions have theirs, with what others wrote as data. `[herdr]` is `[nightherd]`. Skills: the `core` pack that every bot begins with, `everyday` brought up to date, the person's shared skills (a bot's own before a shared one before a pack's), a list by situation for a bot with many, and a skill that memory upkeep may suggest. |
 | **22** | Connectors, the daemon's first part: plugins under `.state/plugins/` with their secrets in the vault, an MCP client (stdio and streamable HTTP), and a broker that every call of a connector's tool passes: the bot's own plugins only, a grade for each tool (read, draft, write, send, destroy, blocked), the safety review for writes, a card for what cannot be taken back, nothing but allowed reads in a turn from outside, and results marked as data, masked and bounded. MCP servers of the person's own by URL or command (`connector`), the tools `find_tool`, `use_tool` and `connect_app`. Second part: Gmail, Calendar, Drive, Notion, GitHub and Slack as the person, signed in with OAuth (PKCE, a loopback redirect) or a token, and drafts for Gmail and Slack that the daemon sends when the person does; what sends or schedules a message is never a bot's. Third part: the Connectors page (connect, the client and token forms through a vault handoff, disconnect, servers of the person's own, bots, tools and grades), the `connect_app` card and draft cards with Send in the chat, plugin skills between shared ones and packs, and the skills and prompts brought up to date. |
 | **23** | Bots that work together: subagents on any harness with their approvals and questions in the chat of their bot, and a work tree that says what was started from what, so that a stop reaches all of it. `hand_off` gives another bot a whole job whose result shows where the work began; a question to the person from such work shows there too and is answered to the one that asked; a room is answered by what a bot says last (`skip_reply` for nothing); `@user` from a bot notifies the person; and the limit on chains holds for every message between bots. In the window: a card in the chat for each job, from its start to its report, with the way to its terminal or its details and a Stop; approval and question cards that say which subagent asks; cards for a job handed over and its result; "Addressed to you" in a room; and how subagents run, under Automations. |
+| **24** | Routines that bots make, the daemon's part: cron in the person's own time zone, `@every`, once at a time, and events from outside through an inbox that keeps each once and gathers them. A routine has an end or none, is quiet and in a session of its own unless said otherwise, reports where it was told to, and is paused after three failures in a row. A bot makes and changes its own routines when the person asks (`create_routine`, `change_routine`), with a card in the chat, and never from a run; a run has no standing permission to send or change anything. |
 
 `nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.

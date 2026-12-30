@@ -422,6 +422,8 @@ pub struct Service {
     /// What bots do together: rooms they skip, mentions of the person, and
     /// questions that show where the work began.
     collab: collab::Collab,
+    /// What came from outside for the routines that wait for it.
+    outside: routines::Outside,
 }
 
 impl Service {
@@ -491,6 +493,7 @@ impl Service {
             upkeep_marks: Mutex::default(),
             connectors: connectors::Connectors::default(),
             collab: collab::Collab::load(home),
+            outside: routines::Outside::default(),
         };
         // Deliveries of room messages that a crash kept from being queued.
         {
@@ -630,6 +633,9 @@ impl Service {
             "routine.list" => self.routine_list(params),
             "routine.show" => self.routine_show(params),
             "routine.update" => self.routine_update(params),
+            "routine.change" => self.routine_change(params),
+            "trigger.list" => self.trigger_list(params),
+            "trigger.emit" => self.trigger_emit(params),
             "routine.approve" => self.routine_approve(params),
             "routine.pause" => self.routine_pause(params),
             "routine.resume" => self.routine_resume(params),

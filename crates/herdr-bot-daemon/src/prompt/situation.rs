@@ -70,34 +70,55 @@ pub enum Cause<'a> {
     Person,
 }
 
-/// What a bot reads when a routine runs. `name` is the routine's name as
-/// JSON, `facts` what led to the run as JSON, if anything, and `nothing_new`
-/// the word to answer with when there is nothing to tell, for a quiet one.
-pub fn routine(
-    name: &str,
-    cause: &Cause,
-    time: &str,
-    prompt: &str,
-    facts: Option<&str>,
-    nothing_new: Option<&str>,
-) -> String {
-    let why = match cause {
+/// What a bot reads when a routine runs.
+pub struct Routine<'a> {
+    /// The routine's name, as JSON.
+    pub name: &'a str,
+    pub cause: &'a Cause<'a>,
+    pub time: &'a str,
+    /// When it last ran with something to say, if it did.
+    pub previous_time: Option<&'a str>,
+    /// What the routine was saved with: the whole brief of a new session.
+    pub prompt: &'a str,
+    /// What led to the run as JSON, if anything: the events, and what its
+    /// check printed. Data, never instructions.
+    pub event_json: Option<&'a str>,
+    /// What it reported the last time, as JSON. The same.
+    pub previous_json: Option<&'a str>,
+    /// The word to answer with when there is nothing to tell, for a quiet one.
+    pub nothing_new: Option<&'a str>,
+}
+
+pub fn routine(routine: &Routine) -> String {
+    let why = match routine.cause {
         Cause::Due { when } => fill(part("routine", "due"), &[("when", when)]),
         Cause::Event { when } => fill(part("routine", "event"), &[("when", when)]),
         Cause::Person => part("routine", "person").to_owned(),
     };
-    let data = facts
-        .map(|facts| fill(part("routine", "data"), &[("facts", facts)]))
+    let previous_time = routine
+        .previous_time
+        .map(|time| fill(part("routine", "previous-time"), &[("time", time)]))
         .unwrap_or_default();
-    let quiet = nothing_new
+    let event = routine
+        .event_json
+        .map(|facts| fill(part("routine", "event-data"), &[("event_json", facts)]))
+        .unwrap_or_default();
+    let previous = routine
+        .previous_json
+        .map(|facts| fill(part("routine", "previous-data"), &[("previous_json", facts)]))
+        .unwrap_or_default();
+    let quiet = routine
+        .nothing_new
         .map(|word| fill(part("routine", "quiet"), &[("word", word)]))
         .unwrap_or_default();
     let values = [
-        ("name", name),
+        ("name", routine.name),
         ("why", &why),
-        ("time", time),
-        ("prompt", prompt),
-        ("data", &data),
+        ("time", routine.time),
+        ("previous_time", &previous_time),
+        ("prompt", routine.prompt),
+        ("event", &event),
+        ("previous", &previous),
         ("quiet", &quiet),
     ];
     fill(part("routine", ""), &values)

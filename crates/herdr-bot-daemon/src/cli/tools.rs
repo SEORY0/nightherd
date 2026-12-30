@@ -47,6 +47,8 @@ pub(super) fn run(context: &mut Context, args: Vec<String>) -> Result<()> {
             Settings::load(&context.home).is_ok_and(|settings| settings.coding.agent.is_some());
         let mut lines = catalog::all()
             .iter()
+            // One under an earlier name still works, and is not shown.
+            .filter(|tool| !catalog::EARLIER.contains(&tool.name))
             .map(catalog::Tool::line)
             .collect::<Vec<_>>();
         let mut tools = catalog::listed(coding, true);

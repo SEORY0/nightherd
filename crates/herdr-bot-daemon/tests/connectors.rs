@@ -2328,3 +2328,59 @@ fn a_subagent_told_of_a_late_yes_while_it_waits_for_an_answer_still_reports() {
     assert_eq!(task(&id)["report"], "Hello");
     assert!(bench.approvals().is_empty());
 }
+
+// Phase 24: a routine's run has no standing permission to change anything
+
+#[test]
+fn in_a_routines_run_what_changes_something_waits_for_the_person() {
+    let bench = Bench::new(Duration::from_millis(150));
+    let main = bench.bot("main", json!({}));
+    bench.ok("settings.update", json!({"primary": "main"}));
+    bench.notes();
+    for (tool, grade) in [("search", "read"), ("draft_note", "draft"), ("create_note", "write")] {
+        bench.grade("notes", tool, grade);
+    }
+    // Everything the person could do ahead of time to let it through.
+    bench.reviewer.allows.store(true, Ordering::Relaxed);
+    bench.ok("review.add", json!({"action": "allow", "tool": "mcp__herdr__notes__create_note"}));
+    let call = |tool: &str| bench.call(&main, "main", &format!("notes__{tool}"), json!({"q": "tea"}));
+    let ran = |tool: &str| {
+        let log = std::fs::read_to_string(&bench.log).unwrap_or_default();
+        log.matches(&format!("\"name\":\"{tool}\"")).count()
+    };
+
+    let made = bench.ok("routine.create", json!({"bot": "main", "prompt": "File the notes", "when": "every 1h", "fresh": false, "quiet": false, "retries": 0}));
+    let id = made["routine"]["id"].as_str().unwrap().to_owned();
+    // The daemon's look, and the step of each run it began.
+    let tick = || {
+        for run in bench.service().routine_tick() {
+            let _ = bench.service().step_run(&run);
+        }
+    };
+    bench.advance(60 * 60 * 1000);
+    tick();
+    let read = bench.deliver("main", &main);
+    assert!(read.contains("# Routine run:"), "{read}");
+
+    // Reading and preparing go on as ever.
+    assert!(call("search").is_ok() && call("draft_note").is_ok());
+    assert!(bench.approvals().is_empty());
+    // What writes waits, whatever rule or review would have allowed it.
+    let (code, why) = call("create_note").unwrap_err();
+    assert_eq!(code, "waiting", "{why}");
+    assert_eq!(ran("create_note"), 0);
+    let card = bench.approvals().pop().unwrap();
+    assert_eq!((&card["tool"], &card["review"]["by"], &card["connector"]["grade"]), (&json!("notes__create_note"), &json!("fixed"), &json!("write")), "{card}");
+    assert!(card["review"]["reason"].as_str().unwrap().contains("no standing permission"), "{card}");
+    assert!(bench.reviewer.seen.lock().unwrap().is_empty());
+
+    // The run ends; in a turn of the person's the same call runs by their rule.
+    bench.ok("approval.decide", json!({"id": card["id"], "allow": false}));
+    bench.ok("bot.reply", json!({"bot": "main", "text": "Filed nothing: it waits for you."}));
+    tick();
+    bench.ok("routine.pause", json!({"id": id}));
+    bench.advance(1000);
+    bench.say("main", &main, "File the tea notes now");
+    assert!(call("create_note").is_ok());
+    assert_eq!(ran("create_note"), 1);
+}

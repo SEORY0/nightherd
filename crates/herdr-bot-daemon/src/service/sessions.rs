@@ -1755,6 +1755,14 @@ impl Service {
             coding,
         };
         let verdict = review::decide(&asked, &review::load(&self.home));
+        // Whether this is the run of a routine: its own session, or a turn of the bot that one began.
+        let in_run = match &job {
+            Some(job) => job.run.is_some(),
+            None => {
+                let store = self.store();
+                turn.as_deref().and_then(|turn| store.get(bot, turn)).is_some_and(|began| began.kind == Kind::Routine)
+            }
+        };
         match verdict.outcome {
             Reviewed::Allow => self.review_allows(asker, &approval, verdict.into()),
             Reviewed::Deny => self.review_denies(asker, &approval, verdict.into()),
@@ -1765,6 +1773,14 @@ impl Service {
             Reviewed::Review if reviews >= MAX_REVIEWS => {
                 let reason = format!("The safety review looked at {MAX_REVIEWS} things in this turn already, so this waits for you.");
                 let why = Why { by: review::By::Reviewer.word(), reason, rule: None };
+                self.approval_waits(asker, Approval { review: Some(why), ..approval })
+            }
+            // A routine runs by itself: what nothing here knows, such as a
+            // tool of another server that may send, is not the model's to
+            // let through. It has no standing permission for that.
+            Reviewed::Review if in_run && foreign_tool(&approval.tool) && !approval.tool.starts_with(OWN_TOOLS) => {
+                let reason = "A routine runs by itself, and nothing says what this tool of another server does, so it waits for you.".to_owned();
+                let why = Why { by: review::By::Fixed.word(), reason, rule: None };
                 self.approval_waits(asker, Approval { review: Some(why), ..approval })
             }
             Reviewed::Review => {
@@ -2218,4 +2234,10 @@ fn about(approval: &Approval) -> String {
         Some(reason) => preview(reason),
         None => preview(&args),
     }
+}
+
+/// A tool of an MCP server that is not the daemon's own.
+fn foreign_tool(tool: &str) -> bool {
+    let name = tool.to_lowercase();
+    name.starts_with("mcp__") || name.starts_with("mcp:")
 }
