@@ -266,6 +266,26 @@ impl Drafts {
         Ok(draft)
     }
 
+    /// How a send ended. Only a draft that is still on its way takes it:
+    /// whatever else became of it meanwhile stays, and `false` says so.
+    pub fn arrived(
+        &mut self,
+        id: &str,
+        now: u64,
+        state: DraftState,
+        outcome: &str,
+    ) -> io::Result<(Draft, bool)> {
+        let known = self.get(id)?;
+        if known.state != DraftState::Sending {
+            return Ok((known.clone(), false));
+        }
+        let draft = self.change(id, now, |draft| {
+            draft.state = state;
+            draft.outcome = Some(outcome.to_owned());
+        })?;
+        Ok((draft, true))
+    }
+
     /// A bot is gone, and a new one of that name is another.
     pub fn forget_bot(&mut self, bot: &str) -> io::Result<()> {
         let before = self.drafts.len();
@@ -362,9 +382,12 @@ pub fn entry_body(draft: &Draft) -> Map<String, Value> {
     if cut {
         body.insert("text_clipped".into(), json!(true));
     }
-    // The app that sends it when the person does.
+    // The app that sends it when the person does, and all that the app is
+    // given beside the target, the title and the text: the card shows what
+    // goes out, not a part of it.
     if let Some(link) = &draft.connector {
         body.insert("via".into(), json!(link.plugin));
+        body.insert("with".into(), Value::Object(link.args.clone()));
     }
     body
 }
@@ -469,6 +492,62 @@ mod tests {
         assert_eq!(entry.body["text"], "See you at eleven.");
         assert_eq!(entry.body["draft_kind"], "email");
         assert_eq!(entry.body["outcome"], "marked as sent");
+    }
+
+    #[test]
+    fn the_card_has_all_that_goes_with_a_draft_and_loses_what_is_taken_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut all = drafts(tmp.path());
+        let args = json!({"cc": ["lee@example.com"], "bcc": ["boss@example.com"], "replyToMessageId": "m-1"});
+        let link = Link {
+            plugin: "gmail".into(),
+            tool: "send_message".into(),
+            args: args.as_object().cloned().unwrap(),
+        };
+        let new = NewDraft {
+            connector: Some(link),
+            ..mail("ada", "See you at ten.")
+        };
+        let (draft, _) = all.create(new, 1_000).unwrap();
+        let card = |all: &Drafts| all.timeline.entries("bot:ada").unwrap()[0].body.clone();
+        assert_eq!((&card(&all)["via"], &card(&all)["with"]), (&json!("gmail"), &args));
+        // Taken out of the draft, it is gone from the card too.
+        all.change(&draft.id, 2_000, |draft| {
+            let link = draft.connector.as_mut().unwrap();
+            link.args.remove("bcc");
+            link.args.remove("replyToMessageId");
+        })
+        .unwrap();
+        assert_eq!(card(&all)["with"], json!({"cc": ["lee@example.com"]}));
+        all.change(&draft.id, 3_000, |draft| draft.connector.as_mut().unwrap().args.clear()).unwrap();
+        assert_eq!(card(&all)["with"], json!({}));
+        // A draft that no app sends has neither.
+        let (plain, _) = all.create(mail("bo", "text"), 4_000).unwrap();
+        let body = entry_body(&plain);
+        assert!(!body.contains_key("via") && !body.contains_key("with"));
+    }
+
+    #[test]
+    fn how_a_send_ended_is_kept_only_while_the_draft_is_on_its_way() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut all = drafts(tmp.path());
+        let (draft, _) = all.create(mail("ada", "text"), 1_000).unwrap();
+        all.change(&draft.id, 2_000, |draft| draft.state = DraftState::Sending).unwrap();
+        let (sent, applied) = all.arrived(&draft.id, 3_000, DraftState::Sent, "sent with Gmail").unwrap();
+        assert!(applied);
+        assert_eq!((sent.state, sent.outcome.as_deref()), (DraftState::Sent, Some("sent with Gmail")));
+        // Not on its way: what it is stays, whatever the send says.
+        let (other, _) = all.create(mail("ada", "more"), 4_000).unwrap();
+        all.change(&other.id, 5_000, |draft| {
+            draft.state = DraftState::Discarded;
+            draft.outcome = Some("discarded by the person".into());
+        })
+        .unwrap();
+        let (kept, applied) = all.arrived(&other.id, 6_000, DraftState::Failed, "not sent").unwrap();
+        assert!(!applied);
+        assert_eq!((kept.state, kept.outcome.as_deref()), (DraftState::Discarded, Some("discarded by the person")));
+        assert_eq!(all.get(&other.id).unwrap().updated, time::rfc3339(5_000));
+        assert!(all.arrived("d-none", 7_000, DraftState::Sent, "x").is_err());
     }
 
     #[test]

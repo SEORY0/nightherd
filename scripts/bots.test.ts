@@ -4249,7 +4249,7 @@ test("with a daemon from before, memory is the page of notes and the sidebar sti
 // their tools may do, the card of a bot that asks for one, and drafts that an app sends when the person does.
 import * as connectorsModule from "../defaults/mods/bots/connectors.js";
 const { APPS, GRADES, addArgs, connectOf, connectSaid, gradeSaid, gradesFor, idFor, listed, missing, noteOf, serverOf, stateOf, wayOf, wordsOf } = connectorsModule as any;
-const { draftGoes, sendSaid, viaName } = safetyModule as any;
+const { draftGoes, draftWith, sendSaid, viaName } = safetyModule as any;
 
 const HANDOFF = "f".repeat(32), HANDED = `/bots/.state/vault/handoff/${HANDOFF}`;
 const plug = (id: string, name: string, more: object = {}) => ({
@@ -4358,11 +4358,20 @@ test("the card of a bot that asks for an app, and a draft that an app sends, are
   // Where a draft goes, and who else gets it.
   const viaMail = draftOf(mail({ connector: { plugin: "gmail", tool: "send_message", args: { cc: ["lee@example.com", "kim@example.com"], bcc: "boss@example.com", replyToMessageId: "m1" } } }));
   expect(viaMail).toMatchObject({ via: "gmail", more: { bcc: "boss@example.com" } });
-  expect(draftGoes(viaMail)).toEqual(["Send hands it to Gmail, from your account to mina@example.com", "Cc: lee@example.com, kim@example.com", "Bcc: boss@example.com", "As a reply in its thread"]);
+  expect(draftGoes(viaMail)).toEqual(["Send hands it to Gmail, from your account to mina@example.com", "Cc: lee@example.com, kim@example.com", "Bcc: boss@example.com", "As a reply to the message m1, in its thread"]);
+  // All that goes with it, none left out: what the card of a chat has (`with`) as what the list of drafts has, and what nobody has words for under its own name.
+  const entry = draftOf({ id: "d-2", draft_kind: "email", target: "mina@example.com", text: "See you at ten.", state: "pending", via: "gmail", with: { replyToMessageId: "m1", includeSignature: false, bcc: ["boss@example.com"], cc: ["lee@example.com"], sendAt: "tomorrow", labels: [], note: null } }, "ada");
+  expect(draftWith(entry)).toEqual([
+    { name: "cc", says: "Cc: lee@example.com" }, { name: "bcc", says: "Bcc: boss@example.com" }, { name: "replyToMessageId", says: "As a reply to the message m1, in its thread" },
+    { name: "includeSignature", says: "Without your signature" }, { name: "sendAt", says: "sendAt: tomorrow" },
+  ]);
+  expect(draftWith({ ...entry, more: { includeSignature: true, reply_broadcast: "yes", odd: { a: 1 } } }).map((one: any) => one.says)).toEqual(["With your signature", "reply_broadcast: yes", 'odd: {"a":1}']);
+  expect([draftWith(draftOf(mail())), draftWith(null), draftWith({ ...entry, more: {} })]).toEqual([[], [], []]);
   const viaSlack = draftOf({ id: "d-3", draft_kind: "slack", target: "C123", text: "Standup at ten.", state: "pending", via: "slack" }, "ada");
   expect(viaSlack).toMatchObject({ via: "slack", more: null, kind: "slack" });
   expect(draftGoes(viaSlack)).toEqual(["Send posts it with Slack, as you to C123"]);
-  expect(draftGoes({ ...viaSlack, more: { thread_ts: "1700.1", reply_broadcast: true } })).toEqual(["Send posts it with Slack, as you to C123, in a thread", "Also shown in the channel"]);
+  expect(draftGoes({ ...viaSlack, more: { thread_ts: "1700.1", reply_broadcast: true } })).toEqual(["Send posts it with Slack, as you to C123", "In the thread of the message 1700.1", "Also shown in the channel"]);
+  expect(draftGoes({ ...viaSlack, more: { thread_ts: "1700.1", reply_broadcast: false } })[2]).toBe("In the thread only, not in the channel besides");
   expect([draftGoes(draftOf(mail())), draftGoes(null)]).toEqual([[], []]);
   expect([viaName("gmail"), viaName("slack"), viaName("notes")]).toEqual(["Gmail", "Slack", "notes"]);
 
@@ -4724,8 +4733,21 @@ test("a bot's card that asks for an app leads to the connectors page, and a draf
   const m = await open({ props: { bot: "ada" }, answers: { ...safe([listedDraft]), ...c.answers, "draft send": ok({ draft: {}, duplicate: false }), "draft done": ok({ draft: {}, duplicate: false }), "draft discard": ok({ draft: {}, duplicate: false }) } });
   await c.follow(m);
   await c.happen(m, added(entryOf(2, "d-1", "bot:ada", "draft", body)));
-  expect(m.text("bots-draft-chat-d-1")).toBe("Ada · email draft to mina@example.com Waits for you Friday See you at ten. Send hands it to Gmail, from your account to mina@example.com Cc: lee@example.com Discard Edit Send");
+  expect(m.text("bots-draft-chat-d-1")).toBe("Ada · email draft to mina@example.com Waits for you Friday See you at ten. Send hands it to Gmail, from your account to mina@example.com Cc: lee@example.com Remove Discard Edit Send");
   expect(find(m.draw(), "bots-draft-copy-chat-d-1")).toBeNull();
+  // The card of the chat has all that goes with the draft, and each of it can be taken out before it is sent.
+  await c.happen(m, changed("d-1", { with: { cc: ["lee@example.com"], bcc: ["boss@example.com"], replyToMessageId: "m-17" } }));
+  expect(m.text("bots-draft-goes-chat-d-1")).toBe("Send hands it to Gmail, from your account to mina@example.com Cc: lee@example.com Remove Bcc: boss@example.com Remove As a reply to the message m-17, in its thread Remove");
+  m.answers["draft edit"] = ok({ draft: {} });
+  await m.click("bots-draft-without-bcc-chat-d-1");
+  expect(m.calls).toContainEqual(["draft", "edit", "d-1", "--without=bcc"]);
+  await c.happen(m, changed("d-1", { with: { cc: ["lee@example.com"], replyToMessageId: "m-17" } }));
+  expect(m.text("bots-draft-goes-chat-d-1")).not.toContain("Bcc");
+  // On its way it still says what goes with it, and nothing of it can be taken out any more.
+  await c.happen(m, changed("d-1", { state: "sending" }));
+  expect(m.text("bots-draft-goes-chat-d-1")).toBe("Send hands it to Gmail, from your account to mina@example.com Cc: lee@example.com As a reply to the message m-17, in its thread");
+  expect(find(m.draw(), "bots-draft-without-cc-chat-d-1")).toBeNull();
+  await c.happen(m, changed("d-1", { state: "pending" }));
   await m.click("bots-draft-send-chat-d-1");
   expect(m.calls).toContainEqual(["draft", "send", "d-1"]);
   await c.happen(m, changed("d-1", { state: "sent", outcome: "sent with Gmail" }));

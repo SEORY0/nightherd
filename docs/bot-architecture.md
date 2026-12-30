@@ -2076,7 +2076,7 @@ What would leave the machine in the person's name (a mail, a post, a message) a 
 ```
 
 - `kind` is a word of the bot's (`email`, `post`, `message`...). `channel` is kept for what waits in a channel's outbox.
-- `state`: `pending`, `sending` (a channel's, on its way), `sent`, `discarded`, `failed`, `unsure` (it may have gone out).
+- `state`: `pending`, `sending` (on its way: a channel's, or one that a connected app sends), `sent`, `discarded`, `failed`, `unsure` (it may have gone out).
 - `warning`: why to look twice, for instance a secret in the body. `outcome`: how it ended, or why it did not go out.
 - `target` and `title` are one line of up to 500 bytes, the body up to 64 KiB. A bot has at most 20 drafts that wait; the last 500
   settled ones are kept in `.state/drafts.jsonl`.
@@ -2084,13 +2084,16 @@ What would leave the machine in the person's name (a mail, a post, a message) a 
 A bot makes one with the tool `draft` (`draft.create`), for itself only; a subagent makes none. The same request twice is one draft.
 Changing, sending and discarding are the person's:
 
-- `draft.edit` changes `title`, `target` and `body` of a pending draft; of a channel's, only the body.
+- `draft.edit` changes `title`, `target` and `body` of a pending draft; of a channel's, only the body. `without` (a list of
+  names) takes out of a draft for a connected app what goes with it beside those (see "A draft that the person sends").
 - `draft.send` sends a channel's draft (as `channel outbox approve` does). Of any other kind it answers with the code `no_backend`
   and leaves the draft pending: nothing delivers those yet, connectors come in a later phase. A draft that is sent or on its way
   answers `duplicate: true` and is not sent twice. An `unsure` one answers with the code `unsure` unless `again: true` is given:
   it is never sent again by itself.
 - `draft.done` marks a draft that the person sent themselves as `sent`; twice is once (`duplicate: true`).
 - `draft.discard` ends it as `discarded`; twice is once. A discarded draft cannot be sent and a sent one not discarded (`conflict`).
+- A draft that a connected app is sending (`sending`) is not changed, marked or discarded (`conflict`): each of these looks at
+  the draft with the store held, as the send does when it begins, so neither overwrites the other.
 
 `draft.list` has the drafts and the channels' outboxes in one list, the oldest first, only those that are not settled unless `all` is
 given; a bot sees its own. The channels' own commands (`channel outbox`, `approve`, `reject`) work as before, on the same things.
@@ -2102,7 +2105,8 @@ A bot's draft is an entry of kind `draft` in its timeline under the draft's id, 
  "text":"See you at ten.","state":"pending","warning":null,"outcome":null}}
 ```
 
-`text` is cut at 16 KiB (`text_clipped`). In `overview`, `waiting` has a draft that is pending, failed or unsure as `kind: "draft"` with
+A draft that a connected app sends also has `via` (the plugin) and `with` (all that the app is given beside target, title and
+text, as an object; `{}` when there is nothing). `text` is cut at 16 KiB (`text_clipped`). In `overview`, `waiting` has a draft that is pending, failed or unsure as `kind: "draft"` with
 `id`, `bot`, `title`, `text`, `draft_kind`, `target`, `state`, `at`; a channel's stays `outgoing` there, as before. The person is told once
 that a draft waits (`routine.notices`, `kind: "draft"`).
 
@@ -2119,7 +2123,7 @@ that a draft waits (`routine.notices`, `kind: "draft"`).
 | | `draft.create` | `bot`, `kind`, `target`, `title`, `body`, `client_id`, `caller` | `draft`, `duplicate` |
 | `draft list [--bot <id>] [--kind <kind>] [--all] [--limit <n>]` | `draft.list` | `bot`, `kind`, `all`, `limit` | `drafts` |
 | `draft show <id>` | `draft.show` | `id` | `draft` |
-| `draft edit <id> [--title <text>] [--target <text>] [--body <text>]` | `draft.edit` | `id`, `title`, `target`, `body` | `draft` |
+| `draft edit <id> [--title <text>] [--target <text>] [--body <text>] [--without <name>[,<name>]]` | `draft.edit` | `id`, `title`, `target`, `body`, `without` | `draft` |
 | `draft send <id> [--again]` | `draft.send` | `id`, `again` | `draft`, `duplicate` |
 | `draft done <id>` | `draft.done` | `id` | `draft`, `duplicate` |
 | `draft discard <id>` | `draft.discard` | `id` | `draft`, `duplicate` |
@@ -2311,7 +2315,8 @@ shown, and Safety says that the daemon is older.
 
 ### Limits
 
-- Editing a draft in the window changes its text only; `draft edit` on the command line also changes the title and to whom.
+- Editing a draft in the window changes its text, and takes out what goes with it (Remove); `draft edit` on the command line
+  also changes the title and to whom.
 - Whether "always allow" is offered is read from `review.by`, not asked of the daemon: a rule that is added and still cannot
   allow (a request that step 3 holds back for another reason) leaves the card as it is.
 - The value of a secret is in the window's memory while it is typed, and for a moment in the handoff file.
@@ -3868,11 +3873,26 @@ instead of calling the server. Either makes a Phase 18 draft with a `connector` 
 arguments that are not the text (recipients, the thread). Plain text only: a draft with an HTML body, attachments or files is
 refused with a sentence that says so. The link holds no secret. The person edits the draft as any other.
 
+What a draft tool was given beside where it goes, its title and its text is kept in the link's `args` and sent along: for a
+mail `cc`, `bcc`, `replyToMessageId` and `includeSignature`, for a Slack message `thread_ts` and `reply_broadcast`. The person
+sends what they see, so all of it is shown: `with` in the chat entry, `with <name>: <value>` lines in `draft show`, and a line
+each on the card. Only what a card can show is kept (text, a number, true or false, a list of texts; 4 KiB in all); anything
+else refuses the draft. The person takes any of it out before sending: `draft edit <id> --without cc,bcc` (`draft.edit` with
+`without`), or **Remove** beside the line on the card.
+
+The recipients of a mail are the draft's `target`, one line: addresses, or names with the address in angle brackets
+(`Jane Doe <jane@example.com>`), with commas or semicolons between them. Only a comma or semicolon outside quotes and angle
+brackets parts two recipients, so a name keeps its spaces and `"Doe, Jane" <jane@example.com>` is one. Each goes to the send
+tool as it is written. A part without an address (`Jane Doe`, or two addresses with only a space between them) refuses the
+send with `invalid` and a sentence that names it; nothing is sent and the draft stays pending.
+
 `draft.send` (the person only) for such a draft:
 
 1. The plugin has to be connected and signed in; otherwise `not_connected` or `needs_signin`, and the draft stays `open`.
 2. The draft is marked `sending` on disk, then the send tool is called with the text **as last edited**. A draft that is not
-   `open` is not sent: a second Send answers with what the first one came to.
+   `open` is not sent: a second Send answers with what the first one came to. While it is `sending`, `draft.edit`,
+   `draft.done` and `draft.discard` are refused (`conflict`), and how the send ended is written only if the draft is still
+   `sending` then.
 3. `sent` when the server said so. `failed` when the server refused or was never reached; the person may send it again.
    `unsure` when the request went out and no answer came: it may have arrived, so nothing sends it again by itself, and the
    person decides after looking. A draft found `sending` when the daemon starts (it stopped in between) becomes `unsure`.
@@ -3940,7 +3960,9 @@ opens the Connectors page at that app, or, when the app is connected and only no
 (`connector enable`). The card takes no secret. When the daemon marks it done it says so and has no buttons.
 
 A draft with a `connector` link (`via` in its entry) has **Send** in place of Copy and Mark as sent, and says in a line what
-Send does and where it goes, with Cc, Bcc, a thread or a reply when there are any. `sent` shows the outcome. `failed` keeps the
+Send does and where it goes, then a line for each thing that goes with it (`with`: Cc, Bcc, the message it answers, the
+signature, the thread, whether the channel sees it too; anything else under its own name), each with **Remove** while the
+draft is pending (`draft edit --without`). `sent` shows the outcome. `failed` keeps the
 draft and offers Connectors and Send again. `unsure` says that nothing sends it again by itself and offers **It was sent**
 (`draft done`), **Send again** (`draft send --again`) and Discard. The daemon's errors (`unsure`, `not_connected`,
 `needs_signin`, `send_failed`) are said without its hints for a command line.

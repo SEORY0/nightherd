@@ -1281,6 +1281,9 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   decides: `nightherd-botd draft list` (with what waits in the channels' outboxes), `draft show <id>`,
   `draft edit <id> --body <text>`, `draft send <id>` (a channel's, or one for Gmail or Slack when that app is
   connected; `--again` for one that may have gone out already), `draft done <id>` once the person sent it themselves, `draft discard <id>`.
+  A draft for an app is sent with all that the card and `draft show` list under it (`with cc`, `with bcc`, the message or
+  thread it answers); `draft edit <id> --without cc,bcc` takes any of that out first. A mail's recipients are addresses or
+  `Name <address>`, with commas between them. While an app is sending a draft it cannot be changed or discarded.
   Sending, marking and discarding are the person's: leave them to them.
   Apps and MCP servers are the person's to connect, on the **Connectors** page of the window (`bots.connectors`) or with
   `nightherd-botd connector`: `connector list` (also the apps that come with Nightherd: `gmail`, `calendar`, `drive`,

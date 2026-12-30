@@ -1235,6 +1235,15 @@ export default class Bots extends View {
     });
   }
 
+  /** Takes out of a draft something that would go with it (who else gets a mail, the thread of a message): the app that sends it is not given it. */
+  withoutDraft(draft, name, cx) {
+    this.act(cx, `draft:${draft.id}`, async () => {
+      await this.botd(["draft", "edit", draft.id, `--without=${name}`]);
+      await this.overview();
+      await this.converse();
+    });
+  }
+
   /** Adds a rule made from a card. One that allows also allows what the card asks for. */
   always(id, offer, cx) {
     this.act(cx, `need:${id}`, async (cx) => {

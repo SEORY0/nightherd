@@ -42,6 +42,8 @@ enum Sending {
     Hangs,
     /// It asks first whether the call is meant, as Google's servers do.
     AsksFirst,
+    /// It answers once the test lets it (`release`).
+    Waits,
 }
 
 /// One request: its first line, its headers in lower case, and its body.
@@ -64,6 +66,8 @@ struct State {
     refuse_refresh: bool,
     /// What the client said when it was asked whether a call is meant.
     elicited: Option<Value>,
+    /// A send that waits may answer now.
+    release: bool,
 }
 
 #[derive(Clone)]
@@ -392,6 +396,14 @@ fn serve(stream: TcpStream, shared: &(Mutex<State>, Condvar), config: &Config, b
                     match sending {
                         Sending::Refuses if sends => not,
                         Sending::Hangs if sends => return,
+                        Sending::Waits if sends => {
+                            let mut state = shared.0.lock().unwrap();
+                            let until = Instant::now() + Duration::from_secs(15);
+                            while !state.release && Instant::now() < until {
+                                state = shared.1.wait_timeout(state, Duration::from_millis(50)).unwrap().0;
+                            }
+                            done
+                        }
                         Sending::AsksFirst if sends => {
                             // A stream that stays open: the question, then the answer once the client said yes or no.
                             let ask = json!({ "jsonrpc": "2.0", "id": "ask-1", "method": "elicitation/create", "params": {
@@ -1567,6 +1579,7 @@ fn a_mail_goes_out_once_when_the_person_sends_the_draft_and_as_they_left_it() {
         ),
         (Some("draft"), Some("gmail"), Some("pending"))
     );
+    assert_eq!(card["body"]["with"], json!({"cc": ["team@example.com"]}));
     // What the person would not see on the card is no draft.
     let (code, why) = bench
         .call(
@@ -1753,6 +1766,176 @@ fn a_mail_goes_out_once_when_the_person_sends_the_draft_and_as_they_left_it() {
     // No draft has anything of the sign-in in it.
     let token = stand.token();
     bench.nowhere(&token, &[&bench.ok("draft.list", json!({"all": true}))]);
+}
+
+/// The draft's card in the chat of `main`, as the window gets it.
+fn card_of(bench: &Bench, id: &str) -> Value {
+    let entries = bench.ok("timeline.list", json!({"conv": "bot:main"}));
+    let entries = entries["entries"].as_array().unwrap();
+    entries.iter().find(|entry| entry["id"] == id).unwrap()["body"].clone()
+}
+
+#[test]
+fn all_that_goes_out_with_a_draft_is_on_its_card_and_the_person_can_take_it_out() {
+    let stand = Stand::start(gmail());
+    let chat = Stand::start(slack());
+    let bench = Bench::new(&[("gmail", at(&stand, true)), ("slack", at(&chat, true))]);
+    let main = bench.bot("main", json!({}));
+    bench.ok("settings.update", json!({"primary": "main"}));
+    bench.client("oauth-client.google.id", Some("oauth-client.google.secret"));
+    assert_eq!(bench.sign_in("gmail")["state"], "done");
+
+    // A bot adds who else gets the mail and what it answers: none of that is in the text.
+    let with = json!({"cc": ["team@example.com"], "bcc": ["elsewhere@example.net"], "replyToMessageId": "m-17", "includeSignature": false});
+    let mut args = with.clone();
+    args["to"] = json!(["Doe, Jane <jane@example.com>", "jun@example.com"]);
+    args["subject"] = json!("Friday");
+    args["body"] = json!("See you at ten.");
+    let id = bench.call(&main, "main", "gmail__create_draft", args).unwrap()["draft"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The card has every one of them, as the draft does: what the person sends is what they see.
+    let card = card_of(&bench, &id);
+    assert_eq!((&card["via"], &card["with"]), (&json!("gmail"), &with));
+    assert_eq!(bench.draft(&id)["connector"]["args"], with);
+    // A name with a comma in it is still one recipient.
+    assert_eq!(card["target"], "\"Doe, Jane\" <jane@example.com>, jun@example.com");
+
+    // The person takes out what they do not want sent along; what the draft does not have cannot be.
+    let (code, why) = bench.refused("draft.edit", json!({"id": id, "without": ["attachments"]}));
+    assert_eq!(code, "invalid");
+    assert!(why.contains("\"attachments\"") && why.contains("bcc, cc, includeSignature, replyToMessageId"), "{why}");
+    assert_eq!(bench.ask("draft.edit", json!({"id": id, "without": ["bcc"], "caller": main})), Err("not_allowed".into()));
+    assert_eq!(card_of(&bench, &id)["with"], with);
+    let edited = bench.ok("draft.edit", json!({"id": id, "without": ["bcc", "replyToMessageId"]}));
+    let left = json!({"cc": ["team@example.com"], "includeSignature": false});
+    assert_eq!(edited["draft"]["connector"]["args"], left);
+    assert_eq!(card_of(&bench, &id)["with"], left);
+
+    // A recipient that is no address is said, nothing is sent, and the draft waits as it was.
+    bench.ok("draft.edit", json!({"id": id, "target": "Jane Doe <jane@example.com>, Jun"}));
+    let (code, why) = bench.refused("draft.send", json!({"id": id}));
+    assert_eq!(code, "invalid");
+    assert!(why.contains("\"Jun\" has no mail address") && why.contains("nothing was sent"), "{why}");
+    assert_eq!(bench.draft(&id)["state"], "pending");
+    assert!(stand.calls("send_message").is_empty());
+    // Names stay with their addresses, and what was taken out is not sent.
+    bench.ok("draft.edit", json!({"id": id, "target": "Jane Doe <jane@example.com>; \"Doe, Jun\" <jun@example.com>, lee@example.com"}));
+    assert_eq!(bench.ok("draft.send", json!({"id": id}))["draft"]["state"], "sent");
+    assert_eq!(
+        stand.calls("send_message"),
+        [json!({
+            "to": ["Jane Doe <jane@example.com>", "\"Doe, Jun\" <jun@example.com>", "lee@example.com"],
+            "cc": ["team@example.com"], "includeSignature": false, "subject": "Friday", "body": "See you at ten.",
+        })]
+    );
+    assert!(!stand.all().contains("elsewhere@example.net"));
+
+    // What a card could not show does not go with a draft, and neither does more than fits on one.
+    let (code, why) = bench
+        .call(&main, "main", "gmail__create_draft", json!({"to": ["a@example.com"], "cc": [{"address": "x@example.com"}], "body": "hi"}))
+        .unwrap_err();
+    assert_eq!(code, "invalid");
+    assert!(why.contains("cc"), "{why}");
+    let many: Vec<String> = (0..400).map(|n| format!("someone-{n}@example.com")).collect();
+    let (code, why) = bench
+        .call(&main, "main", "gmail__create_draft", json!({"to": ["a@example.com"], "cc": many, "body": "hi"}))
+        .unwrap_err();
+    assert_eq!(code, "invalid");
+    assert!(why.contains("more than fits"), "{why}");
+
+    // A Slack message's thread, and whether the channel sees the answer too.
+    bench.client("connector.slack.client_id", None);
+    assert_eq!(bench.sign_in("slack")["state"], "done");
+    let with = json!({"thread_ts": "1700000000.000100", "reply_broadcast": true});
+    let posted = bench
+        .call(&main, "main", "slack__slack_send_message_draft", json!({"channel_id": "C123", "message": "On it.", "thread_ts": "1700000000.000100", "reply_broadcast": true}))
+        .unwrap()["draft"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let card = card_of(&bench, &posted);
+    assert_eq!((&card["via"], &card["with"]), (&json!("slack"), &with));
+    bench.ok("draft.edit", json!({"id": posted, "without": ["reply_broadcast"]}));
+    assert_eq!(card_of(&bench, &posted)["with"], json!({"thread_ts": "1700000000.000100"}));
+    assert_eq!(bench.ok("draft.send", json!({"id": posted}))["draft"]["state"], "sent");
+    assert_eq!(
+        chat.calls("slack_send_message"),
+        [json!({"channel_id": "C123", "message": "On it.", "thread_ts": "1700000000.000100"})]
+    );
+    // A draft that no app sends has nothing to take out.
+    let plain = bench.ok("draft.create", json!({"bot": "main", "kind": "post", "body": "x", "caller": main}));
+    let (code, why) = bench.refused("draft.edit", json!({"id": plain["draft"]["id"], "without": ["cc"]}));
+    assert_eq!(code, "invalid");
+    assert!(why.contains("nothing goes with it"), "{why}");
+}
+
+#[test]
+fn a_draft_that_is_on_its_way_is_not_discarded_changed_or_marked() {
+    let stand = Stand::start(gmail());
+    let bench = Bench::new(&[("gmail", at(&stand, true))]);
+    let main = bench.bot("main", json!({}));
+    bench.ok("settings.update", json!({"primary": "main"}));
+    bench.client("oauth-client.google.id", Some("oauth-client.google.secret"));
+    assert_eq!(bench.sign_in("gmail")["state"], "done");
+    let id = bench
+        .call(&main, "main", "gmail__create_draft", json!({"to": ["mina@example.com"], "cc": ["team@example.com"], "body": "Hello."}))
+        .unwrap()["draft"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Gmail takes its time over the send.
+    stand.state().sending = Sending::Waits;
+    let (service, sent) = (bench.service().clone(), id.clone());
+    let sending = thread::spawn(move || {
+        let mut request = herdr_bot_daemon::Request::new("draft.send");
+        request.params = json!({"id": sent}).as_object().unwrap().clone();
+        service.handle(&request)
+    });
+    let until = Instant::now() + Duration::from_secs(10);
+    while stand.calls("send_message").is_empty() {
+        assert!(Instant::now() < until, "the send did not begin");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(bench.draft(&id)["state"], "sending");
+
+    // Meanwhile it is nobody's to discard, change or mark, and what was asked says why.
+    let (code, why) = bench.refused("draft.discard", json!({"id": id}));
+    assert_eq!(code, "conflict");
+    assert!(why.contains("being sent") && why.contains("cannot be discarded"), "{why}");
+    for (op, params) in [
+        ("draft.edit", json!({"id": id, "body": "Something else."})),
+        ("draft.edit", json!({"id": id, "without": ["cc"]})),
+        ("draft.done", json!({"id": id})),
+    ] {
+        let (code, why) = bench.refused(op, params);
+        assert_eq!(code, "conflict", "{op}");
+        assert!(why.contains("sending"), "{op}: {why}");
+    }
+    // Sending it again meanwhile sends nothing.
+    assert_eq!(bench.ok("draft.send", json!({"id": id}))["duplicate"], true);
+    let now = bench.draft(&id);
+    assert_eq!((now["state"].as_str(), now["body"].as_str(), &now["outcome"]), (Some("sending"), Some("Hello."), &Value::Null));
+    assert_eq!(card_of(&bench, &id)["state"], "sending");
+
+    // Gmail answers: the draft is sent, and stays so.
+    stand.state().release = true;
+    stand.state.1.notify_all();
+    let response = sending.join().unwrap();
+    assert!(response.ok, "{:?}", response.error);
+    assert_eq!(response.body["draft"]["state"], "sent");
+    let now = bench.draft(&id);
+    assert_eq!((now["state"].as_str(), now["outcome"].as_str()), (Some("sent"), Some("sent with Gmail")));
+    assert_eq!(card_of(&bench, &id)["state"], "sent");
+    assert_eq!(
+        stand.calls("send_message"),
+        [json!({"to": ["mina@example.com"], "cc": ["team@example.com"], "subject": "", "body": "Hello."})]
+    );
+    assert_eq!(bench.refused("draft.discard", json!({"id": id})).0, "conflict");
+    let record = bench.audit();
+    assert!(!record.contains("discarded") && !record.contains("marked_sent"), "{record}");
 }
 
 #[test]

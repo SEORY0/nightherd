@@ -17,6 +17,13 @@
 //! from before the call, and then `sent`, `failed` when the app refused it
 //! or was not reached, or `unsure` when nobody can tell. No bot can make
 //! that call: the tool is of grade `send`, and sending is the person's.
+//! While it is on its way the draft is nobody's to change, mark or discard,
+//! and how the send ended is kept only if the draft is still on its way.
+//!
+//! What the app's draft tool was given beside the target, the title and the
+//! text (a mail's cc and bcc, the message it answers; a Slack message's
+//! thread) is kept with the draft and sent along. All of it is on the card
+//! (`with` in the entry), and the person can take any of it out.
 
 use serde_json::{Value, json};
 
@@ -72,8 +79,14 @@ fn sender_arguments(sender: &Sender, draft: &Draft, link: &Link) -> Result<Value
     }
     let target = match sender.target_list {
         true => {
-            let all = target.split([',', ';', ' ']);
-            json!(all.map(str::trim).filter(|one| !one.is_empty()).collect::<Vec<_>>())
+            let all = recipients(target).map_err(|why| {
+                let error = format!(
+                    "{why}, so nothing was sent. Put it right first: draft edit {} --target <to>",
+                    draft.id
+                );
+                ServiceError::new("invalid", error)
+            })?;
+            json!(all)
         }
         false => json!(target),
     };
@@ -84,6 +97,95 @@ fn sender_arguments(sender: &Sender, draft: &Draft, link: &Link) -> Result<Value
     args.insert(sender.body.into(), json!(draft.body));
     Ok(Value::Object(args))
 }
+
+/// The recipients of a mail, out of the line that names them: one for each
+/// part between commas or semicolons, as it is written, name and all
+/// (`Jane Doe <jane@example.com>`). A comma inside quotes or angle brackets
+/// is part of a name or an address. Says why when a part has no address.
+fn recipients(line: &str) -> Result<Vec<String>, String> {
+    let (mut all, mut one) = (Vec::new(), String::new());
+    let (mut quoted, mut angle, mut escaped) = (false, false, false);
+    for c in line.chars() {
+        if matches!(c, ',' | ';') && !quoted && !angle {
+            all.push(std::mem::take(&mut one));
+            continue;
+        }
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' if !angle => quoted = !quoted,
+            '<' if !quoted => angle = true,
+            '>' if !quoted => angle = false,
+            _ => {}
+        }
+        one.push(c);
+    }
+    if quoted || angle {
+        let what = if quoted { "a quote" } else { "an angle bracket" };
+        return Err(format!("{:?} has {what} that is not closed", one.trim()));
+    }
+    all.push(one);
+    let all: Vec<String> = all.iter().map(|one| one.trim().to_owned()).filter(|one| !one.is_empty()).collect();
+    if all.is_empty() {
+        return Err("the draft names no recipient".into());
+    }
+    match all.iter().find(|one| !has_address(one)) {
+        None => Ok(all),
+        Some(one) => Err(format!(
+            "{one:?} has no mail address in it. A recipient is an address (jane@example.com) or a name with the address in angle brackets (Jane Doe <jane@example.com>), with commas between recipients"
+        )),
+    }
+}
+
+/// Whether one recipient says where the mail goes: a bare address, or a
+/// name followed by the address in angle brackets.
+fn has_address(one: &str) -> bool {
+    let address = |text: &str| {
+        let plain = |part: &str| !part.is_empty() && !part.contains(|c: char| c.is_whitespace() || c.is_control() || "<>\"@".contains(c));
+        text.split_once('@').is_some_and(|(name, host)| plain(name) && plain(host))
+    };
+    // The bracket that opens the address is the last one outside quotes.
+    let (mut quoted, mut escaped) = (false, false);
+    let mut opens = None;
+    for (at, c) in one.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '<' if !quoted => opens = Some(at),
+            _ => {}
+        }
+    }
+    match opens {
+        Some(at) => one[at + 1..].strip_suffix('>').is_some_and(address),
+        None => address(one),
+    }
+}
+
+/// One recipient of a list, so that the line of them reads back as the
+/// same list: a name with a comma in it is put in quotes.
+fn listed(one: &str) -> String {
+    let one = one.trim();
+    match one.rfind('<') {
+        Some(at) if !one.contains('"') && one[..at].contains([',', ';']) => {
+            format!("\"{}\" {}", one[..at].trim(), &one[at..])
+        }
+        _ => one.to_owned(),
+    }
+}
+
+/// Whether a card can show what goes with a draft: a word, a number, yes
+/// or no, or a list of words.
+fn showable(value: &Value) -> bool {
+    match value {
+        Value::String(_) | Value::Bool(_) | Value::Number(_) => true,
+        Value::Array(all) => all.iter().all(Value::is_string),
+        _ => false,
+    }
+}
+
+/// What goes with a draft beside its target, title and text is at most this long, all of it.
+const MAX_CARRIED_BYTES: usize = 4 * 1024;
 
 impl Service {
     /// The bot that asks, if a bot does. A subagent has no drafts.
@@ -213,16 +315,18 @@ impl Service {
 
     /// The person changes a draft that waits for them. Of a channel's, the text.
     pub(super) fn draft_edit(&self, params: Params) -> Reply {
-        params.only(&["id", "target", "title", "body", "caller"])?;
+        params.only(&["id", "target", "title", "body", "without", "caller"])?;
         self.person_only(&params)?;
         let id = params.text("id")?;
         let target = params.optional::<String>("target")?;
         let title = params.optional::<String>("title")?;
         let body = params.optional::<String>("body")?;
-        if target.is_none() && title.is_none() && body.is_none() {
+        // What goes with it beside those (a mail's cc, a message's thread), to be taken out.
+        let without = params.optional::<Vec<String>>("without")?.unwrap_or_default();
+        if target.is_none() && title.is_none() && body.is_none() && without.is_empty() {
             return Err(ServiceError::new(
                 "invalid",
-                "say what to change: target, title or body",
+                "say what to change: target, title or body, or what to take out (without)",
             ));
         }
         let (draft, channel) = self.draft(&id)?;
@@ -231,7 +335,7 @@ impl Service {
         }
         let mut store = self.store();
         let draft = if channel {
-            if target.is_some() || title.is_some() {
+            if target.is_some() || title.is_some() || !without.is_empty() {
                 return Err(ServiceError::new(
                     "invalid",
                     "of a draft for a channel only the body can be changed",
@@ -253,7 +357,24 @@ impl Service {
                 .warning
                 .as_ref()
                 .is_some_and(|warning| warning.contains("from outside"));
+            // As it is now, with the store held: one that began to go out meanwhile stays as it goes.
+            let now = store.drafts.get(&id)?;
+            if now.state != DraftState::Pending {
+                return Err(conflict(now, "changed"));
+            }
+            let carried = now.connector.as_ref().map(|link| &link.args);
+            if let Some(name) = without.iter().find(|name| !carried.is_some_and(|args| args.contains_key(*name))) {
+                let has: Vec<&str> = carried.into_iter().flat_map(|args| args.keys()).map(String::as_str).collect();
+                let has = match has.is_empty() {
+                    true => "nothing goes with it beside its target, title and text".to_owned(),
+                    false => format!("what goes with it: {}", has.join(", ")),
+                };
+                return Err(ServiceError::new("invalid", format!("the draft has no {name:?} to take out; {has}")));
+            }
             store.drafts.change(&id, self.now(), |draft| {
+                if let Some(link) = &mut draft.connector {
+                    link.args.retain(|name, _| !without.contains(name));
+                }
                 if let Some(target) = target {
                     draft.target = target;
                 }
@@ -387,12 +508,25 @@ impl Service {
                 );
                 return Err(ServiceError::new("invalid", error));
             }
+            // The card shows all that goes with a draft, so only what a card can show goes with it.
+            if !showable(value) {
+                let error = format!("a draft for {name} takes {key} as text, a number, true or false, or a list of texts");
+                return Err(ServiceError::new("invalid", error));
+            }
             carried.insert(key.clone(), value.clone());
+        }
+        if Value::Object(carried.clone()).to_string().len() > MAX_CARRIED_BYTES {
+            let names: Vec<&str> = carried.keys().map(String::as_str).collect();
+            let error = format!(
+                "a draft for {name} is read on a card, and {} is more than fits there ({MAX_CARRIED_BYTES} bytes at most). Shorten it, or say in the text who else should get it",
+                names.join(", ")
+            );
+            return Err(ServiceError::new("invalid", error));
         }
         let text = |value: &Value| match value {
             Value::String(text) => text.trim().to_owned(),
             Value::Array(all) => {
-                let all: Vec<_> = all.iter().filter_map(Value::as_str).map(str::trim).collect();
+                let all: Vec<_> = all.iter().filter_map(Value::as_str).map(listed).collect();
                 all.join(", ")
             }
             _ => String::new(),
@@ -502,10 +636,9 @@ impl Service {
                 (DraftState::Unsure, why, Some("unsure"))
             }
         };
-        let draft = self.store().drafts.change(&draft.id, self.now(), |draft| {
-            draft.state = state;
-            draft.outcome = Some(outcome.clone());
-        })?;
+        // Nothing changes a draft that is on its way, so this is where it ends. Should it be
+        // something else by now all the same, that stays: the record still says how the send went.
+        let (draft, _) = self.store().drafts.arrived(&draft.id, self.now(), state, &outcome)?;
         self.audited(
             audit::PERSON,
             draft.bot.as_deref(),
@@ -542,10 +675,18 @@ impl Service {
             }
             DraftState::Pending | DraftState::Failed | DraftState::Unsure => {}
         }
-        let draft = self.store().drafts.change(&id, self.now(), |draft| {
-            draft.state = DraftState::Sent;
-            draft.outcome = Some("sent by the person, outside Nightherd".into());
-        })?;
+        let draft = {
+            let mut store = self.store();
+            // With the store held: a send that began meanwhile is not overwritten.
+            let now = store.drafts.get(&id)?;
+            if !now.state.waits() {
+                return Err(conflict(now, "marked as sent"));
+            }
+            store.drafts.change(&id, self.now(), |draft| {
+                draft.state = DraftState::Sent;
+                draft.outcome = Some("sent by the person, outside Nightherd".into());
+            })?
+        };
         self.audited(
             audit::PERSON,
             draft.bot.as_deref(),
@@ -571,13 +712,25 @@ impl Service {
                 json!({ "draft": self.draft(&id)?.0, "duplicate": false, "message": rejected["message"] }),
             );
         }
-        if draft.state == DraftState::Sent {
-            return Err(conflict(&draft, "discarded"));
-        }
-        let draft = self.store().drafts.change(&id, self.now(), |draft| {
-            draft.state = DraftState::Discarded;
-            draft.outcome = Some("discarded by the person".into());
-        })?;
+        let draft = {
+            let mut store = self.store();
+            // With the store held, so that a send and this cannot both have it. One that is on
+            // its way may go out whatever is said here: it is settled when the app has answered.
+            let now = store.drafts.get(&id)?;
+            match now.state {
+                DraftState::Discarded => return Ok(json!({ "draft": now, "duplicate": true })),
+                DraftState::Sending => {
+                    let error = "it is being sent and cannot be discarded any more. Wait for it to end: it is sent then, or it failed and can be discarded";
+                    return Err(ServiceError::new("conflict", error));
+                }
+                DraftState::Sent => return Err(conflict(now, "discarded")),
+                DraftState::Pending | DraftState::Failed | DraftState::Unsure => {}
+            }
+            store.drafts.change(&id, self.now(), |draft| {
+                draft.state = DraftState::Discarded;
+                draft.outcome = Some("discarded by the person".into());
+            })?
+        };
         self.audited(
             audit::PERSON,
             draft.bot.as_deref(),
@@ -609,5 +762,111 @@ impl Service {
             })
         });
         waiting.collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mail(target: &str) -> Draft {
+        Draft {
+            id: "d-1".into(),
+            key: None,
+            bot: Some("ada".into()),
+            kind: "email".into(),
+            target: target.into(),
+            title: "Friday".into(),
+            body: "See you at ten.".into(),
+            state: DraftState::Pending,
+            warning: None,
+            outcome: None,
+            turn: None,
+            told: false,
+            connector: None,
+            created: String::new(),
+            updated: String::new(),
+        }
+    }
+
+    #[test]
+    fn recipients_are_split_at_commas_outside_names_and_addresses() {
+        let all = |line: &str| recipients(line).unwrap();
+        assert_eq!(all("mina@example.com"), ["mina@example.com"]);
+        assert_eq!(
+            all(" mina@example.com, jun@example.com;lee@example.com ; "),
+            ["mina@example.com", "jun@example.com", "lee@example.com"]
+        );
+        // A name stays with its address, spaces and all.
+        assert_eq!(all("Jane Doe <jane@example.com>"), ["Jane Doe <jane@example.com>"]);
+        assert_eq!(
+            all("Jane Doe <jane@example.com>, jun@example.com; Lee Min <lee@example.com>"),
+            ["Jane Doe <jane@example.com>", "jun@example.com", "Lee Min <lee@example.com>"]
+        );
+        // A comma or a semicolon in quotes is part of the name.
+        assert_eq!(
+            all(r#""Doe, Jane" <jane@example.com>, "Lee; Min \"Mini\", Dr." <lee@example.com>"#),
+            [r#""Doe, Jane" <jane@example.com>"#, r#""Lee; Min \"Mini\", Dr." <lee@example.com>"#]
+        );
+        assert_eq!(all(r#""a <b>, c" <jane@example.com>"#), [r#""a <b>, c" <jane@example.com>"#]);
+        assert_eq!(all("<jane@example.com>"), ["<jane@example.com>"]);
+        assert_eq!(all(r#""Jane \"JD" <jane@example.com>"#), [r#""Jane \"JD" <jane@example.com>"#]);
+    }
+
+    #[test]
+    fn a_recipient_without_an_address_is_refused_in_words() {
+        for (line, said) in [
+            ("Jane Doe", "\"Jane Doe\" has no mail address"),
+            ("mina@example.com, Jane Doe", "\"Jane Doe\" has no mail address"),
+            ("Jane Doe <jane>", "has no mail address"),
+            ("Jane Doe <>", "has no mail address"),
+            ("Jane <jane@example.com> and others", "has no mail address"),
+            // Spaces do not part recipients: that is what broke names.
+            ("mina@example.com jun@example.com", "with commas between recipients"),
+            ("@example.com", "has no mail address"),
+            ("mina@", "has no mail address"),
+            ("Jane Doe <jane@example.com", "an angle bracket that is not closed"),
+            ("\"Doe, Jane <jane@example.com>", "a quote that is not closed"),
+            (" , ; ", "names no recipient"),
+        ] {
+            let why = recipients(line).unwrap_err();
+            assert!(why.contains(said), "{line}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_recipients_reads_back_as_the_same_list() {
+        assert_eq!(listed(" Doe, Jane <jane@example.com> "), r#""Doe, Jane" <jane@example.com>"#);
+        assert_eq!(listed("Jane Doe <jane@example.com>"), "Jane Doe <jane@example.com>");
+        assert_eq!(listed(r#""Doe, Jane" <jane@example.com>"#), r#""Doe, Jane" <jane@example.com>"#);
+        let line = [listed("Doe, Jane <jane@example.com>"), listed("jun@example.com")].join(", ");
+        assert_eq!(recipients(&line).unwrap(), [r#""Doe, Jane" <jane@example.com>"#, "jun@example.com"]);
+    }
+
+    #[test]
+    fn the_tool_that_sends_gets_the_recipients_with_their_names_and_what_was_kept() {
+        let gmail = builtin::sender("gmail").unwrap();
+        let link = Link {
+            plugin: "gmail".into(),
+            tool: "send_message".into(),
+            args: json!({"cc": ["team@example.com"]}).as_object().cloned().unwrap(),
+        };
+        let args = sender_arguments(&gmail, &mail("Jane Doe <jane@example.com>; jun@example.com"), &link).unwrap();
+        assert_eq!(
+            args,
+            json!({"to": ["Jane Doe <jane@example.com>", "jun@example.com"], "cc": ["team@example.com"], "subject": "Friday", "body": "See you at ten."})
+        );
+        let refused = sender_arguments(&gmail, &mail("Jane Doe, jun@example.com"), &link).unwrap_err();
+        assert_eq!(refused.code, "invalid");
+        assert!(
+            refused.message.contains("\"Jane Doe\" has no mail address") && refused.message.contains("draft edit d-1 --target"),
+            "{}",
+            refused.message
+        );
+        // Where a message goes in Slack is one place, as it is written.
+        let slack = builtin::sender("slack").unwrap();
+        let link = Link { plugin: "slack".into(), tool: "slack_send_message".into(), args: Default::default() };
+        let args = sender_arguments(&slack, &mail("C123 456"), &link).unwrap();
+        assert_eq!(args, json!({"channel_id": "C123 456", "message": "See you at ten."}));
     }
 }

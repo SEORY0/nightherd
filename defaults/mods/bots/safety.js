@@ -134,7 +134,7 @@ export function draftOf(one, bot = null) {
     id: one.id, bot: one.bot ?? bot, kind, target: one.target ?? "", title: one.title ?? "", body: text, state: one.state ?? "pending",
     warning: one.warning ?? null, outcome: one.outcome ?? null,
     // The connected app that sends it when the person does, and what goes with it beside the text.
-    via: one.via ?? one.connector?.plugin ?? null, more: one.connector?.args ?? null,
+    via: one.via ?? one.connector?.plugin ?? null, more: one.with ?? one.connector?.args ?? null,
     // Not all of it: a timeline cuts a long one, and the overview has its first line.
     part: Boolean(one.text_clipped || one.partial),
   };
@@ -144,16 +144,34 @@ const VIA = { gmail: "Gmail", slack: "Slack" };
 /** The app that sends a draft, as the person knows it. */
 export const viaName = (via) => VIA[via] ?? via;
 
-/** Where a draft goes when the person sends it with an app, in lines: through what, to whom, and who else gets it. Nothing for a draft that no app sends. */
+const listOf = (value) => (Array.isArray(value) ? value.join(", ") : typeof value === "object" && value !== null ? JSON.stringify(value) : String(value));
+const yes = (value, on, off) => (value === true ? on : value === false ? off : null);
+/** What goes with a draft, in the person's words; in this order. Anything else is shown under the app's own name for it. */
+const WITH = {
+  cc: (value) => `Cc: ${listOf(value)}`, bcc: (value) => `Bcc: ${listOf(value)}`,
+  replyToMessageId: (value) => `As a reply to the message ${listOf(value)}, in its thread`,
+  includeSignature: (value) => yes(value, "With your signature", "Without your signature"),
+  thread_ts: (value) => `In the thread of the message ${listOf(value)}`,
+  reply_broadcast: (value) => yes(value, "Also shown in the channel", "In the thread only, not in the channel besides"),
+};
+
+/**
+ * All that an app is given with a draft beside where it goes, its title and its text: who else gets a mail, what it answers,
+ * the thread of a message. Each with the name the daemon has for it, by which the person takes it out. None is left out,
+ * so that what the person sends is what the card says.
+ */
+export function draftWith(draft) {
+  if (!draft?.via) return [];
+  const order = Object.keys(WITH), place = (name) => (order.includes(name) ? order.indexOf(name) : order.length);
+  const all = Object.entries(draft.more ?? {}).filter(([, value]) => value !== null && value !== undefined && value !== "" && !(Array.isArray(value) && value.length === 0));
+  return all.sort(([a], [b]) => place(a) - place(b)).map(([name, value]) => ({ name, says: WITH[name]?.(value) ?? `${name}: ${listOf(value)}` }));
+}
+
+/** Where a draft goes when the person sends it with an app, in lines: through what, to whom, and all that goes with it. Nothing for a draft that no app sends. */
 export function draftGoes(draft) {
   if (!draft?.via) return [];
-  const app = viaName(draft.via), more = draft.more ?? {}, list = (value) => (Array.isArray(value) ? value.join(", ") : typeof value === "string" ? value : "");
-  const to = draft.target ? ` to ${draft.target}` : "";
-  return [
-    draft.via === "slack" ? `Send posts it with ${app}, as you${to}${more.thread_ts ? ", in a thread" : ""}` : `Send hands it to ${app}, from your account${to}`,
-    ...(list(more.cc) ? [`Cc: ${list(more.cc)}`] : []), ...(list(more.bcc) ? [`Bcc: ${list(more.bcc)}`] : []),
-    ...(more.replyToMessageId ? ["As a reply in its thread"] : []), ...(more.reply_broadcast === true ? ["Also shown in the channel"] : []),
-  ];
+  const app = viaName(draft.via), to = draft.target ? ` to ${draft.target}` : "";
+  return [draft.via === "slack" ? `Send posts it with ${app}, as you${to}` : `Send hands it to ${app}, from your account${to}`, ...draftWith(draft).map((one) => one.says)];
 }
 
 /**
@@ -191,7 +209,9 @@ export function draftCard(host, ui, t, draft, { width = null, where = "chat" } =
   const busy = host.doing.has(`draft:${id}`), waits = draftWaits(draft), edit = host.edits.get(id), open = host.open.has(`draft-${key}`);
   const { text, left } = head(draft.body, open ? 400 : LINES), again = draft.state === "unsure";
   // What sends it: a channel, or the connected app the draft names. Anything else the person sends, as what a daemon says it cannot send.
-  const listed = draft.via && !draft.more ? host.prepared?.find((one) => one.id === id)?.connector?.args : null, goes = draftGoes(listed ? { ...draft, more: listed } : draft);
+  // An entry from a daemon before the card had it says nothing of what goes with the draft: the list of drafts does.
+  const listed = draft.via && !draft.more ? host.prepared?.find((one) => one.id === id)?.connector?.args : null, whole = listed ? { ...draft, more: listed } : draft;
+  const goes = draftGoes(whole), along = draftWith(whole);
   const unsent = (draft.kind !== "channel" && !draft.via) || host.unsent.has(id), app = draft.via && !unsent ? viaName(draft.via) : null;
   const button = (name, says, onClick, options = {}) => host.button(t, `bots-draft-${name}-${key}`, says, onClick, { off: busy, ...options });
   const note = (says, color = t.muted) => div().px(13).pt(4).text_size(12).line_height("17px").text_color(color).child(says);
@@ -220,7 +240,11 @@ export function draftCard(host, ui, t, draft, { width = null, where = "chat" } =
     .child(edit ? div().mx(9).mt(8).rounded(9).border_1().border_color(t.accent).bg(t.background).child(Textarea.new(edit).w_full().px(8).py(6).text_size(13).line_height("19px").text_color(t.foreground))
       : v_flex().mx(9).mt(8).rounded(9).bg(t.hover).child(host.lines(t, text || "Nothing in it").border_t(0))
         .when(left > 0 || open || draft.part, (el) => el.child(h_flex().px(10).pb(6).child(link(ui, t, `bots-draft-more-${key}`, open ? "Show less" : left > 0 ? `${left} more ${left === 1 ? "line" : "lines"}` : "The rest was cut: Edit shows all of it", (_e, cx) => host.toggle(`draft-${key}`, cx))))))
-    .when(Boolean(app) && goes.length > 0 && (waits || draft.state === "sending"), (el) => el.child(v_flex().id(`bots-draft-goes-${key}`).children(goes.map((line) => note(line)))))
+    .when(Boolean(app) && goes.length > 0 && (waits || draft.state === "sending"), (el) => el.child(v_flex().id(`bots-draft-goes-${key}`).child(note(goes[0]))
+      // Every one of them, and while the draft can still be changed, the way to send it without.
+      .children(along.map((one) => h_flex().px(13).pt(4).gap(8).items_start()
+        .child(div().flex_1().min_w(0).text_size(12).line_height("17px").text_color(t.muted).child(one.says))
+        .when(draft.state === "pending" && !edit && !busy, (row) => row.child(link(ui, t, `bots-draft-without-${one.name}-${key}`, "Remove", (_e, cx) => host.withoutDraft(draft, one.name, cx))))))))
     .when(Boolean(draft.warning) && waits, (el) => el.child(note(`Look twice: ${draft.warning}`, t.blocked)))
     .when(Boolean(draft.outcome) && draft.state !== "pending", (el) => el.child(note(draft.outcome, bad ? t.blocked : t.muted)))
     .when(Boolean(app) && again, (el) => el.child(note(`Nothing sends it again by itself. Look in ${app} first: if it is there, say that it was sent; if not, send it again or discard it.`)))

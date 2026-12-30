@@ -30,10 +30,17 @@ Secrets, drafts and the record (yours alone; a bot is refused)
                             what bots prepared for you to send, and what waits
                             in the channels' outboxes (kind channel); --all:
                             what was sent or discarded, too
-  draft show <id>           all of one
+  draft show <id>           all of one: also the app that sends it (via) and
+                            all that goes with it beside the text (with: a
+                            mail's cc and bcc, the message it answers...)
   draft edit <id> [--title <text>] [--target <text>] [--body <text>]
                             change one that waits (--body - reads standard
-                            input); of a channel's, only the body
+                            input); of a channel's, only the body. --target
+                            of a mail: addresses, or names with the address
+                            in angle brackets, with commas between them
+      [--without <name>[,<name>]]
+                            take out what goes with it, by its name in
+                            draft show (cc, bcc, thread_ts...)
   draft send <id>           send it: a channel's, or one for a connected app (a
                             mail with gmail, a message with slack), which that
                             app then sends once, as you last changed it
@@ -309,6 +316,13 @@ pub(super) fn draft(context: &mut Context, action: &str, args: Vec<String>) -> R
                             lines.push(format!("{key}: {text}"));
                         }
                     }
+                    // What sends it, and all that is sent along with the text.
+                    if let Some(app) = draft["connector"]["plugin"].as_str() {
+                        lines.push(format!("via: {app}"));
+                    }
+                    for (name, value) in draft["connector"]["args"].as_object().into_iter().flatten() {
+                        lines.push(format!("with {name}: {}", carried(value)));
+                    }
                     lines.push(String::new());
                     lines.push(word(&draft["body"]));
                     lines.join("\n")
@@ -316,8 +330,12 @@ pub(super) fn draft(context: &mut Context, action: &str, args: Vec<String>) -> R
             )
         }
         "edit" => {
-            let ([id], args) = plain(context, args, ["id"], &["title", "target", "body"], &[])?;
+            let ([id], args) = plain(context, args, ["id"], &["title", "target", "body", "without"], &[])?;
             let mut request = Request::new("draft.edit").with("id", id);
+            if let Some(names) = args.value("without") {
+                let names = names.split(',').map(str::trim).filter(|name| !name.is_empty());
+                request = request.with("without", names.collect::<Vec<_>>());
+            }
             for name in ["title", "target"] {
                 request = request.with(name, args.value(name));
             }
@@ -346,6 +364,15 @@ pub(super) fn draft(context: &mut Context, action: &str, args: Vec<String>) -> R
         }
         "" => usage("draft needs a subcommand"),
         _ => usage(format!("unknown command \"draft {action}\"")),
+    }
+}
+
+/// What goes with a draft, in a line: a list as its parts, anything else as it is.
+fn carried(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(all) => all.iter().map(carried).collect::<Vec<_>>().join(", "),
+        other => other.to_string(),
     }
 }
 
