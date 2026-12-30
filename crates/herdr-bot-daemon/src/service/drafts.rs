@@ -65,9 +65,18 @@ fn warning(body: &str, outside: bool) -> Option<String> {
     (!said.is_empty()).then(|| said.join("; "))
 }
 
-/// What the app's tool that sends is called with: what was kept of the
-/// draft tool's arguments, and the draft as it is now.
-fn sender_arguments(sender: &Sender, draft: &Draft, link: &Link) -> Result<Value, ServiceError> {
+/// What the app's tool that sends is called with: the draft as it is now,
+/// and what it still carries of the draft tool's arguments. Both are read
+/// from the one `draft`, so that what the person took out a moment ago
+/// (`draft edit --without cc`) is not sent all the same.
+fn sender_arguments(sender: &Sender, draft: &Draft) -> Result<Value, ServiceError> {
+    let Some(link) = &draft.connector else {
+        let error = format!(
+            "the draft does not name a connected app any more, so nothing was sent. Send it yourself and mark it (draft done {}), or discard it",
+            draft.id
+        );
+        return Err(ServiceError::new("no_backend", error));
+    };
     let mut args = link.args.clone();
     let target = draft.target.trim();
     if target.is_empty() {
@@ -103,6 +112,23 @@ fn sender_arguments(sender: &Sender, draft: &Draft, link: &Link) -> Result<Value
 /// (`Jane Doe <jane@example.com>`). A comma inside quotes or angle brackets
 /// is part of a name or an address. Says why when a part has no address.
 fn recipients(line: &str) -> Result<Vec<String>, String> {
+    let all = parted(line)?;
+    let all: Vec<String> = all.iter().map(|one| one.trim().to_owned()).filter(|one| !one.is_empty()).collect();
+    if all.is_empty() {
+        return Err("the draft names no recipient".into());
+    }
+    match all.iter().find(|one| !has_address(one)) {
+        None => Ok(all),
+        Some(one) => Err(format!(
+            "{one:?} has no mail address in it. A recipient is an address (jane@example.com) or a name with the address in angle brackets (Jane Doe <jane@example.com>), with commas between recipients"
+        )),
+    }
+}
+
+/// A line cut at the commas and semicolons that are not inside quotes or
+/// angle brackets, each part as it is written. Says why when a quote or a
+/// bracket is left open.
+fn parted(line: &str) -> Result<Vec<String>, String> {
     let (mut all, mut one) = (Vec::new(), String::new());
     let (mut quoted, mut angle, mut escaped) = (false, false, false);
     for c in line.chars() {
@@ -125,16 +151,7 @@ fn recipients(line: &str) -> Result<Vec<String>, String> {
         return Err(format!("{:?} has {what} that is not closed", one.trim()));
     }
     all.push(one);
-    let all: Vec<String> = all.iter().map(|one| one.trim().to_owned()).filter(|one| !one.is_empty()).collect();
-    if all.is_empty() {
-        return Err("the draft names no recipient".into());
-    }
-    match all.iter().find(|one| !has_address(one)) {
-        None => Ok(all),
-        Some(one) => Err(format!(
-            "{one:?} has no mail address in it. A recipient is an address (jane@example.com) or a name with the address in angle brackets (Jane Doe <jane@example.com>), with commas between recipients"
-        )),
-    }
+    Ok(all)
 }
 
 /// Whether one recipient says where the mail goes: a bare address, or a
@@ -163,15 +180,26 @@ fn has_address(one: &str) -> bool {
 }
 
 /// One recipient of a list, so that the line of them reads back as the
-/// same list: a name with a comma in it is put in quotes.
+/// same list: a name that would be cut in two as it is written (a comma or
+/// a semicolon outside quotes, or a quote left open) is put in quotes, and
+/// the quotes it has itself are escaped (`"Doe, Jane \"JD\"" <jane@example.com>`).
 fn listed(one: &str) -> String {
     let one = one.trim();
-    match one.rfind('<') {
-        Some(at) if !one.contains('"') && one[..at].contains([',', ';']) => {
-            format!("\"{}\" {}", one[..at].trim(), &one[at..])
-        }
-        _ => one.to_owned(),
+    let Some(at) = one.rfind('<') else {
+        return one.to_owned();
+    };
+    let name = one[..at].trim();
+    if parted(name).is_ok_and(|parts| parts.len() == 1) {
+        return one.to_owned();
     }
+    let mut quoted = String::with_capacity(name.len() + 2);
+    for c in name.chars() {
+        if matches!(c, '"' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    format!("\"{quoted}\" {}", &one[at..])
 }
 
 /// Whether a card can show what goes with a draft: a word, a number, yes
@@ -416,8 +444,8 @@ impl Service {
             }
             DraftState::Pending | DraftState::Failed | DraftState::Unsure => {}
         }
-        if let Some(link) = draft.connector.clone().filter(|_| !channel) {
-            return self.draft_send_with(draft, &link);
+        if draft.connector.is_some() && !channel {
+            return self.draft_send_with(draft);
         }
         if !channel {
             let error = format!(
@@ -568,18 +596,20 @@ impl Service {
 
     /// Sends a draft with the app it names: one call of the app's tool
     /// that sends. Only for the person, who was checked before.
-    fn draft_send_with(&self, draft: Draft, link: &Link) -> Reply {
+    fn draft_send_with(&self, draft: Draft) -> Reply {
         let id = draft.id.clone();
         let stays = "nothing was sent and the draft stays as it is";
-        let plugin = self.plugin(&link.plugin).ok();
+        // Which app sends it is said once, when the draft is made. What goes with it can
+        // change until it is on its way, so that is read further down, with the store held.
+        let app = draft.connector.as_ref().map(|link| link.plugin.clone()).unwrap_or_default();
+        let plugin = self.plugin(&app).ok();
         let sender = plugin
             .as_ref()
             .and_then(|plugin| builtin_of(plugin))
             .and_then(builtin::sender);
         let (Some(plugin), Some(sender)) = (plugin, sender) else {
             let error = format!(
-                "the app {:?} that was to send it is not there any more, so {stays}. Send it yourself and mark it (draft done {id}), or discard it",
-                link.plugin
+                "the app {app:?} that was to send it is not there any more, so {stays}. Send it yourself and mark it (draft done {id}), or discard it"
             );
             return Err(ServiceError::new("not_connected", error));
         };
@@ -609,7 +639,13 @@ impl Service {
                 DraftState::Discarded => return Err(conflict(&now, "sent")),
                 DraftState::Pending | DraftState::Failed | DraftState::Unsure => {}
             }
-            let args = sender_arguments(&sender, &now, link)?;
+            // The draft as it is now, and nothing of how it was before the store was held:
+            // what the person changed or took out in between is what counts.
+            if now.connector.as_ref().is_some_and(|link| link.plugin != app) {
+                let error = format!("the draft names another app than {name} now, so {stays}. Send it again");
+                return Err(ServiceError::new("conflict", error));
+            }
+            let args = sender_arguments(&sender, &now)?;
             let draft = store.drafts.change(&id, self.now(), |draft| {
                 draft.state = DraftState::Sending;
                 draft.outcome = None;
@@ -770,6 +806,16 @@ mod tests {
     use super::*;
 
     fn mail(target: &str) -> Draft {
+        mail_with(target, "gmail", json!({}))
+    }
+
+    /// A draft for a mail that names the app that sends it, and what goes with it.
+    fn mail_with(target: &str, app: &str, carried: Value) -> Draft {
+        let link = Link {
+            plugin: app.into(),
+            tool: "send".into(),
+            args: carried.as_object().cloned().unwrap(),
+        };
         Draft {
             id: "d-1".into(),
             key: None,
@@ -783,7 +829,7 @@ mod tests {
             outcome: None,
             turn: None,
             told: false,
-            connector: None,
+            connector: Some(link),
             created: String::new(),
             updated: String::new(),
         }
@@ -844,19 +890,61 @@ mod tests {
     }
 
     #[test]
+    fn a_name_with_a_comma_and_quotes_of_its_own_reads_back_as_one_recipient() {
+        for (given, written) in [
+            (r#"Doe, Jane "JD" <jane@example.com>"#, r#""Doe, Jane \"JD\"" <jane@example.com>"#),
+            (r#"Lee; Min "Mini" <lee@example.com>"#, r#""Lee; Min \"Mini\"" <lee@example.com>"#),
+            (r#""Doe" , Jane <jane@example.com>"#, r#""\"Doe\" , Jane" <jane@example.com>"#),
+            // A quote left open would take the rest of the line with it.
+            (r#"Jane "JD <jane@example.com>"#, r#""Jane \"JD" <jane@example.com>"#),
+            (r#"Doe, Jane \ "JD" <jane@example.com>"#, r#""Doe, Jane \\ \"JD\"" <jane@example.com>"#),
+            // What reads as one already stays as it is written.
+            (r#"Jane "JD" Doe <jane@example.com>"#, r#"Jane "JD" Doe <jane@example.com>"#),
+            (r#""Doe, Jane" "JD" <jane@example.com>"#, r#""Doe, Jane" "JD" <jane@example.com>"#),
+            (r#""Lee; Min \"Mini\", Dr." <lee@example.com>"#, r#""Lee; Min \"Mini\", Dr." <lee@example.com>"#),
+            ("jane@example.com", "jane@example.com"),
+        ] {
+            assert_eq!(listed(given), written);
+            // In a line with others it is still one, and what is written twice does not change.
+            let line = [listed("mina@example.com"), listed(given), listed("Jun <jun@example.com>")].join(", ");
+            assert_eq!(recipients(&line).unwrap(), ["mina@example.com", written, "Jun <jun@example.com>"], "{given}");
+            assert_eq!(listed(written), written);
+        }
+    }
+
+    #[test]
+    fn what_was_taken_out_of_a_draft_is_not_sent() {
+        let gmail = builtin::sender("gmail").unwrap();
+        let carried = json!({"cc": ["team@example.com"], "bcc": ["boss@example.com"]});
+        let mut draft = mail_with("jane@example.com", "gmail", carried);
+        let before = sender_arguments(&gmail, &draft).unwrap();
+        assert_eq!(before["bcc"], json!(["boss@example.com"]));
+        // As `draft edit --without bcc` leaves it: the arguments are those of the draft as it
+        // is read, not of a copy from before.
+        draft.connector.as_mut().unwrap().args.remove("bcc");
+        let after = sender_arguments(&gmail, &draft).unwrap();
+        assert_eq!(
+            after,
+            json!({"to": ["jane@example.com"], "cc": ["team@example.com"], "subject": "Friday", "body": "See you at ten."})
+        );
+        // One that names no app any more is not sent with what it once carried.
+        draft.connector = None;
+        let refused = sender_arguments(&gmail, &draft).unwrap_err();
+        assert_eq!(refused.code, "no_backend");
+        assert!(refused.message.contains("nothing was sent") && refused.message.contains("draft done d-1"), "{}", refused.message);
+    }
+
+    #[test]
     fn the_tool_that_sends_gets_the_recipients_with_their_names_and_what_was_kept() {
         let gmail = builtin::sender("gmail").unwrap();
-        let link = Link {
-            plugin: "gmail".into(),
-            tool: "send_message".into(),
-            args: json!({"cc": ["team@example.com"]}).as_object().cloned().unwrap(),
-        };
-        let args = sender_arguments(&gmail, &mail("Jane Doe <jane@example.com>; jun@example.com"), &link).unwrap();
+        let carried = json!({"cc": ["team@example.com"]});
+        let draft = mail_with("Jane Doe <jane@example.com>; jun@example.com", "gmail", carried);
+        let args = sender_arguments(&gmail, &draft).unwrap();
         assert_eq!(
             args,
             json!({"to": ["Jane Doe <jane@example.com>", "jun@example.com"], "cc": ["team@example.com"], "subject": "Friday", "body": "See you at ten."})
         );
-        let refused = sender_arguments(&gmail, &mail("Jane Doe, jun@example.com"), &link).unwrap_err();
+        let refused = sender_arguments(&gmail, &mail("Jane Doe, jun@example.com")).unwrap_err();
         assert_eq!(refused.code, "invalid");
         assert!(
             refused.message.contains("\"Jane Doe\" has no mail address") && refused.message.contains("draft edit d-1 --target"),
@@ -865,8 +953,7 @@ mod tests {
         );
         // Where a message goes in Slack is one place, as it is written.
         let slack = builtin::sender("slack").unwrap();
-        let link = Link { plugin: "slack".into(), tool: "slack_send_message".into(), args: Default::default() };
-        let args = sender_arguments(&slack, &mail("C123 456"), &link).unwrap();
+        let args = sender_arguments(&slack, &mail_with("C123 456", "slack", json!({}))).unwrap();
         assert_eq!(args, json!({"channel_id": "C123 456", "message": "See you at ten."}));
     }
 }
