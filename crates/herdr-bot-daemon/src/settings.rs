@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use crate::config::{Autonomy, CODING_AGENTS};
+use crate::config::Autonomy;
 use crate::files::write_atomic;
 use crate::paths::BotHome;
 use crate::store::create_private_dir;
@@ -26,6 +26,9 @@ pub struct Settings {
     /// this machine, or none, and then search goes by words alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedder: Option<crate::search::embed::Config>,
+    /// How subagents run, unless a job says it.
+    #[serde(default, skip_serializing_if = "Subagents::is_auto")]
+    pub subagents: Subagents,
     /// No summaries of conversations are written in the background.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub summaries_off: bool,
@@ -37,7 +40,8 @@ pub struct Settings {
 /// Who does the coding work that bots hand over, and how far they go.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Coding {
-    /// One of [`CODING_AGENTS`]; the bot's own program when unset.
+    /// A harness of the registry (see `harness::registry`), the person's own
+    /// among them; the bot's own program when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     /// What it may do without asking, in one of `projects`. Anywhere else it asks.
@@ -66,14 +70,15 @@ impl Default for Coding {
 }
 
 impl Coding {
-    /// `bots` is their home: what is in there says how far each of them may go.
-    pub fn validate(&self, bots: &Path) -> io::Result<()> {
+    /// `bots` is their home: what is in there says how far each of them may
+    /// go. `agents` are the harnesses there are, by their ids.
+    pub fn validate(&self, bots: &Path, agents: &[String]) -> io::Result<()> {
         let invalid = |error: String| Err(io::Error::new(io::ErrorKind::InvalidInput, error));
         if self.autonomy == Autonomy::Balanced {
             return invalid("a coding agent works in a terminal, where its own program decides: use ask, edits or auto".into());
         }
-        if let Some(agent) = self.agent.as_ref().filter(|agent| !CODING_AGENTS.contains(&agent.as_str())) {
-            return invalid(format!("unknown coding agent {agent:?}: use {}", CODING_AGENTS.join(", ")));
+        if let Some(agent) = self.agent.as_ref().filter(|agent| !agents.contains(agent)) {
+            return invalid(format!("unknown coding agent {agent:?}: use {}", agents.join(", ")));
         }
         for dir in &self.projects {
             if !dir.is_absolute() {
@@ -114,6 +119,26 @@ fn real(dir: &Path) -> PathBuf {
         }
     }
     real
+}
+
+/// How the subagents of all bots run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Subagents {
+    /// Without a terminal where the harness was tried that way for real, as
+    /// a bot does; in a terminal otherwise.
+    #[default]
+    Auto,
+    /// Without a terminal for every harness that has an adapter.
+    Adapter,
+    /// Always in a terminal, where the person can watch and answer.
+    Terminal,
+}
+
+impl Subagents {
+    fn is_auto(&self) -> bool {
+        *self == Subagents::Auto
+    }
 }
 
 /// When the machine may not fall asleep by itself.
@@ -170,13 +195,16 @@ mod tests {
             fs::create_dir_all(dir).unwrap();
         }
         let coding = Coding { agent: Some("grok".into()), autonomy: Autonomy::Edits, projects: vec![app.clone()], ..Coding::default() };
-        coding.validate(&bots).unwrap();
+        let agents: Vec<String> = ["claude", "codex", "grok", "opencode"].map(String::from).into();
+        coding.validate(&bots, &agents).unwrap();
         for (dir, autonomy) in [("app", Autonomy::Edits), ("app/src", Autonomy::Edits), ("app2", Autonomy::Ask), ("app/../app2", Autonomy::Ask)] {
             assert_eq!(coding.autonomy_in(&tmp.path().join(dir)), autonomy, "{dir}");
         }
         for projects in [vec![bots.clone()], vec![tmp.path().into()], vec![bots.join("ada")], vec![app.join("new/../../bots/ada")], vec!["app".into()]] {
-            assert!(Coding { projects: projects.clone(), ..Coding::default() }.validate(&bots).is_err(), "{projects:?}");
+            assert!(Coding { projects: projects.clone(), ..Coding::default() }.validate(&bots, &agents).is_err(), "{projects:?}");
         }
-        assert!(Coding { agent: Some("mine".into()), ..Coding::default() }.validate(&bots).is_err());
+        // Any harness there is can do the coding work, and no other.
+        assert!(Coding { agent: Some("opencode".into()), ..Coding::default() }.validate(&bots, &agents).is_ok());
+        assert!(Coding { agent: Some("mine".into()), ..Coding::default() }.validate(&bots, &agents).is_err());
     }
 }

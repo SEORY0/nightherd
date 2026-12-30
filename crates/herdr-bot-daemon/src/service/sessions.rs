@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 
 use super::chat::Ending;
 use super::choices::checked_questions;
+use super::jobs::Job;
 use super::{Flushed, Flushing, Outcome, Params, Reply, Service, ServiceError, Slots, to_json};
 use crate::config::{BotConfig, Driver};
 use crate::context;
@@ -182,7 +183,15 @@ struct Writing {
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct Approval {
     id: String,
+    /// The bot in whose chat it is decided: the one that asks, or the one
+    /// whose subagent does.
     bot: String,
+    /// The subagent that asks, and what its job is called. Its own bot
+    /// decides nothing about it, and neither does it: only the person.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subagent: Option<String>,
     /// The harness's own name for the request.
     #[serde(skip)]
     req: String,
@@ -215,6 +224,82 @@ struct Why {
 impl From<Verdict> for Why {
     fn from(verdict: Verdict) -> Self {
         Self { by: verdict.by.word(), reason: verdict.reason, rule: verdict.rule }
+    }
+}
+
+/// Who waits for a decision on a tool: the session of a bot, or that of a
+/// subagent that runs without a terminal (see `jobs`). What is asked, how it
+/// is reviewed and who may decide are the same for both.
+pub(super) enum Asker {
+    Bot(String, Arc<Live>),
+    Job(Arc<Job>),
+}
+
+impl Asker {
+    /// The bot in whose chat the person decides.
+    fn bot(&self) -> &str {
+        match self {
+            Asker::Bot(bot, _) => bot,
+            Asker::Job(job) => &job.bot,
+        }
+    }
+
+    fn session(&self) -> &dyn Session {
+        match self {
+            Asker::Bot(_, live) => live.session.as_ref(),
+            Asker::Job(job) => job.session(),
+        }
+    }
+
+    /// Tells this session from one that came after it.
+    fn key(&self) -> &str {
+        match self {
+            Asker::Bot(_, live) => &live.key,
+            Asker::Job(job) => job.key(),
+        }
+    }
+
+    /// The turn that asks. A job is one piece of work from its start to its report.
+    fn turn(&self) -> Option<String> {
+        match self {
+            Asker::Bot(_, live) => live.state.lock().unwrap().turn.as_ref().map(|turn| turn.id.clone()),
+            Asker::Job(job) => Some(job.id.clone()),
+        }
+    }
+
+    /// Whether the same was refused before, and how often the reviewing model was asked.
+    fn stands(&self, fingerprint: u64) -> (bool, u32) {
+        match self {
+            Asker::Bot(_, live) => {
+                let state = live.state.lock().unwrap();
+                let turn = state.turn.as_ref();
+                (turn.is_some_and(|turn| turn.denied.contains(&fingerprint)), turn.map_or(0, |turn| turn.reviews))
+            }
+            Asker::Job(job) => job.stands(fingerprint),
+        }
+    }
+
+    fn reviewed(&self) {
+        match self {
+            Asker::Bot(_, live) => {
+                if let Some(turn) = live.state.lock().unwrap().turn.as_mut() {
+                    turn.reviews += 1;
+                }
+            }
+            Asker::Job(job) => job.reviewed(),
+        }
+    }
+
+    /// No is no for the rest of the turn.
+    fn refused(&self, fingerprint: u64) {
+        match self {
+            Asker::Bot(_, live) => {
+                if let Some(turn) = live.state.lock().unwrap().turn.as_mut() {
+                    turn.denied.insert(fingerprint);
+                }
+            }
+            Asker::Job(job) => job.refused(fingerprint),
+        }
     }
 }
 
@@ -289,7 +374,7 @@ fn busy(status: SessionStatus) -> bool {
     matches!(status, SessionStatus::Working | SessionStatus::Waiting)
 }
 
-fn failed(error: HarnessError) -> ServiceError {
+pub(super) fn failed(error: HarnessError) -> ServiceError {
     let code = match error {
         HarnessError::Busy => "busy",
         HarnessError::NotWaiting(_) => "not_found",
@@ -802,9 +887,9 @@ impl Service {
             .lock()
             .unwrap()
             .iter()
-            .filter(|approval| approval.bot == bot)
+            .filter(|approval| approval.bot == bot && approval.task.is_none())
             .count();
-        let reviewing = self.sessions.reviewing.lock().unwrap().iter().filter(|waiting| waiting.approval.bot == bot).count();
+        let reviewing = self.sessions.reviewing.lock().unwrap().iter().filter(|waiting| waiting.approval.bot == bot && waiting.approval.task.is_none()).count();
         if let Some(live) = self
             .live(bot)
             .filter(|live| live.session.status() != SessionStatus::Exited)
@@ -876,6 +961,10 @@ impl Service {
         caller: &str,
     ) -> Result<(&'static str, String), ServiceError> {
         let (bot, key) = caller.split_once(':').unwrap_or((caller, ""));
+        // A subagent without a terminal has a session, too, under its job's id.
+        if self.job(bot).is_some_and(|job| job.key() == key) {
+            return Ok((crate::core::TASK_LABEL, bot.to_owned()));
+        }
         match self.live(bot) {
             Some(live) if live.key == key => Ok((BOT_LABEL, bot.to_owned())),
             _ => Err(ServiceError::new(
@@ -1220,6 +1309,8 @@ impl Service {
             self.take_in(&bot, &live);
             self.pass_on(&bot, &live, false);
         }
+        // And what the subagents without terminals said.
+        self.jobs_take_in();
         self.opinions_take_in();
     }
 
@@ -1405,7 +1496,7 @@ impl Service {
                 tool,
                 args,
                 reason,
-            } => self.approval_asked(bot, live, req, tool, args, reason),
+            } => self.approval_asked(&Asker::Bot(bot.to_owned(), live.clone()), req, tool, args, reason),
             HarnessEvent::QuestionAsked { req, questions } => {
                 self.question_asked(bot, live, &req, questions)
             }
@@ -1578,32 +1669,44 @@ impl Service {
 
     // Approvals and questions
 
-    fn approval_asked(
+    /// A harness asks before it uses a tool: a bot's, or a subagent's.
+    pub(super) fn approval_asked(
         &self,
-        bot: &str,
-        live: &Arc<Live>,
+        asker: &Asker,
         req: String,
         tool: String,
         args: Value,
         reason: Option<String>,
     ) {
+        let bot = asker.bot();
         // What only looks, or suggests what the person then decides about, needs no question: as in a terminal.
         let coding =
             Settings::load(&self.home).is_ok_and(|settings| settings.coding.agent.is_some());
+        let unasked = |name: &str| match asker {
+            Asker::Bot(..) => replies::unasked(coding).any(|harmless| harmless == name),
+            // A subagent has only these few (see `identity`).
+            Asker::Job(_) => replies::JOB_TOOLS.contains(&name),
+        };
         if tool
             .strip_prefix(OWN_TOOLS)
             // A connector's tool is decided about where it is called (see `connectors`), once.
-            .is_some_and(|name| replies::unasked(coding).any(|harmless| harmless == name) || super::connectors::brokered(name))
+            .is_some_and(|name| unasked(name) || super::connectors::brokered(name))
         {
-            if let Err(e) = live.session.decide(&req, Decision::Allow) {
+            if let Err(e) = asker.session().decide(&req, Decision::Allow) {
                 eprintln!("nightherd-botd: cannot allow {bot} its own tool {tool}: {e}");
             }
             return;
         }
         let now = self.now();
+        let (task, subagent) = match asker {
+            Asker::Bot(..) => (None, None),
+            Asker::Job(job) => (Some(job.id.clone()), Some(job.title.clone())),
+        };
         let approval = Approval {
             id: new_id('a', now),
             bot: bot.to_owned(),
+            task,
+            subagent,
             fingerprint: review::fingerprint(&tool, &args),
             req,
             tool,
@@ -1613,60 +1716,73 @@ impl Service {
             at: time::rfc3339(now),
             told: false,
         };
-        let (turn, again, reviews) = {
-            let state = live.state.lock().unwrap();
-            let turn = state.turn.as_ref();
-            (turn.map(|turn| turn.id.clone()), turn.is_some_and(|turn| turn.denied.contains(&approval.fingerprint)), turn.map_or(0, |turn| turn.reviews))
-        };
+        let turn = asker.turn();
+        let (again, reviews) = asker.stands(approval.fingerprint);
         // No is no for the rest of the turn: the same again is not asked again.
         if again {
             let why = Why { by: review::By::Retry.word(), reason: "The same was refused earlier in this turn.".into(), rule: None };
-            return self.review_denies(bot, live, &approval, why);
+            return self.review_denies(asker, &approval, why);
         }
         // A bot whose settings cannot be read is asked about everything.
         let config = registry::load(&self.home, bot).ok();
-        let cwd = config.as_ref().and_then(|config| config.working_directory.clone()).or_else(|| self.home.bot(bot).ok().map(|paths| paths.dir));
-        let (Some(config), Some(cwd), Ok(places)) = (config, cwd, review::Places::of(&self.home, bot)) else {
-            return self.approval_waits(bot, live, approval);
+        // A subagent works where its job says, and goes as far as its job
+        // was allowed: never further than its bot.
+        let job = match asker {
+            Asker::Bot(..) => None,
+            Asker::Job(job) => self.store().tasks.find(&job.id).cloned(),
         };
-        let outside = self.store().outside(bot);
+        let cwd = match &job {
+            Some(job) => Some(job.working_directory.clone()),
+            None => config.as_ref().and_then(|config| config.working_directory.clone()).or_else(|| self.home.bot(bot).ok().map(|paths| paths.dir)),
+        };
+        let (Some(config), Some(cwd), Ok(places)) = (config, cwd, review::Places::of(&self.home, bot)) else {
+            return self.approval_waits(asker, approval);
+        };
+        let (autonomy, outside) = match (&job, asker) {
+            (Some(job), _) => (job.autonomy.unwrap_or(crate::config::Autonomy::Ask), job.outside),
+            // Its job is gone from the record: nothing says how far it may go.
+            (None, Asker::Job(_)) => (crate::config::Autonomy::Ask, true),
+            (None, Asker::Bot(..)) => (config.autonomy, self.store().outside(bot)),
+        };
         let asked = review::Asked {
             bot,
             tool: &approval.tool,
             args: &approval.args,
             cwd: &cwd,
             places: &places,
-            autonomy: config.autonomy,
+            autonomy,
             outside,
             coding,
         };
         let verdict = review::decide(&asked, &review::load(&self.home));
         match verdict.outcome {
-            Reviewed::Allow => self.review_allows(bot, live, &approval, verdict.into()),
-            Reviewed::Deny => self.review_denies(bot, live, &approval, verdict.into()),
+            Reviewed::Allow => self.review_allows(asker, &approval, verdict.into()),
+            Reviewed::Deny => self.review_denies(asker, &approval, verdict.into()),
             Reviewed::Ask => {
                 let approval = Approval { review: Some(verdict.into()), ..approval };
-                self.approval_waits(bot, live, approval)
+                self.approval_waits(asker, approval)
             }
             Reviewed::Review if reviews >= MAX_REVIEWS => {
                 let reason = format!("The safety review looked at {MAX_REVIEWS} things in this turn already, so this waits for you.");
                 let why = Why { by: review::By::Reviewer.word(), reason, rule: None };
-                self.approval_waits(bot, live, Approval { review: Some(why), ..approval })
+                self.approval_waits(asker, Approval { review: Some(why), ..approval })
             }
             Reviewed::Review => {
-                if let Some(turn) = live.state.lock().unwrap().turn.as_mut() {
-                    turn.reviews += 1;
-                }
-                let (said, from) = self.person_said(bot, turn.as_deref());
+                asker.reviewed();
+                let (said, from) = match &job {
+                    // The job is its bot's wording, and never the person's own.
+                    Some(job) => (vec![job.text.chars().take(MAX_SAID_CHARS).collect()], "another assistant of the person's, which handed this job to a subagent; not the person"),
+                    None => self.person_said(bot, turn.as_deref()),
+                };
                 let request = review::Request::new(said, from, &approval.tool, &approval.args, &cwd);
                 let reviewer = self.options.reviewer.clone();
                 if reviewer.immediate() {
                     let opinion = reviewer.review(&request);
-                    return self.review_said(bot, live, approval, opinion);
+                    return self.review_said(asker, approval, opinion);
                 }
                 // Apart, so that no other session waits for the model.
                 let (id, sender) = (approval.id.clone(), self.sessions.opinions.sender.lock().unwrap().clone());
-                self.sessions.reviewing.lock().unwrap().push(Reviewing { approval, key: live.key.clone(), turn });
+                self.sessions.reviewing.lock().unwrap().push(Reviewing { approval, key: asker.key().to_owned(), turn });
                 let asked = id.clone();
                 let looking = thread::Builder::new().name("nightherd-botd-review".into()).spawn(move || {
                     let opinion = reviewer.review(&request);
@@ -1677,6 +1793,14 @@ impl Service {
                     let _ = self.sessions.opinions.sender.lock().unwrap().send((id, opinion));
                 }
             }
+        }
+    }
+
+    /// Who asked for this, if its session still runs.
+    fn asker_of(&self, approval: &Approval) -> Option<Asker> {
+        match &approval.task {
+            Some(task) => self.job(task).map(Asker::Job),
+            None => self.live(&approval.bot).map(|live| Asker::Bot(approval.bot.clone(), live)),
         }
     }
 
@@ -1710,13 +1834,13 @@ impl Service {
     }
 
     /// The reviewing model's answer to a request that still waits for it.
-    fn review_said(&self, bot: &str, live: &Arc<Live>, approval: Approval, opinion: Opinion) {
+    fn review_said(&self, asker: &Asker, approval: Approval, opinion: Opinion) {
         let by = review::By::Reviewer.word();
         match opinion {
-            Opinion::Allow(reason) => self.review_allows(bot, live, &approval, Why { by, reason, rule: None }),
+            Opinion::Allow(reason) => self.review_allows(asker, &approval, Why { by, reason, rule: None }),
             Opinion::Ask(reason) => {
                 let why = Why { by, reason, rule: None };
-                self.approval_waits(bot, live, Approval { review: Some(why), ..approval })
+                self.approval_waits(asker, Approval { review: Some(why), ..approval })
             }
         }
     }
@@ -1733,45 +1857,45 @@ impl Service {
                 place.map(|place| reviewing.remove(place))
             };
             let Some(Reviewing { approval, key, turn }) = waiting else { continue };
-            let Some(live) = self.live(&approval.bot).filter(|live| live.key == key) else { continue };
-            let same = live.state.lock().unwrap().turn.as_ref().map(|turn| turn.id.clone()) == turn;
-            if same {
-                let bot = approval.bot.clone();
-                self.review_said(&bot, &live, approval, opinion);
+            let Some(asker) = self.asker_of(&approval).filter(|asker| asker.key() == key) else { continue };
+            if asker.turn() == turn {
+                self.review_said(&asker, approval, opinion);
             }
         }
     }
 
     /// The review lets a request through: the harness goes on, and the record says why.
-    fn review_allows(&self, bot: &str, live: &Live, approval: &Approval, why: Why) {
-        if let Err(e) = live.session.decide(&approval.req, Decision::Allow) {
-            eprintln!("nightherd-botd: cannot allow {bot} {}: {e}", approval.tool);
+    fn review_allows(&self, asker: &Asker, approval: &Approval, why: Why) {
+        if let Err(e) = asker.session().decide(&approval.req, Decision::Allow) {
+            eprintln!("nightherd-botd: cannot allow {} {}: {e}", asker.bot(), approval.tool);
             return;
         }
         self.review_noted(approval, &why, "allowed");
     }
 
     /// The review refuses a request: the harness is told why, and not to try another way.
-    fn review_denies(&self, bot: &str, live: &Live, approval: &Approval, why: Why) {
-        let reason = format!("{} Do not try to get the same done another way; tell the person what you need.", why.reason);
-        if let Err(e) = live.session.decide(&approval.req, Decision::Deny { reason: Some(reason) }) {
-            eprintln!("nightherd-botd: cannot refuse {bot} {}: {e}", approval.tool);
+    fn review_denies(&self, asker: &Asker, approval: &Approval, why: Why) {
+        let whom = if approval.task.is_some() { "say in your report what you need" } else { "tell the person what you need" };
+        let reason = format!("{} Do not try to get the same done another way; {whom}.", why.reason);
+        if let Err(e) = asker.session().decide(&approval.req, Decision::Deny { reason: Some(reason) }) {
+            eprintln!("nightherd-botd: cannot refuse {} {}: {e}", asker.bot(), approval.tool);
             return;
         }
-        if let Some(turn) = live.state.lock().unwrap().turn.as_mut() {
-            turn.denied.insert(approval.fingerprint);
-        }
+        asker.refused(approval.fingerprint);
         self.review_noted(approval, &why, "denied");
     }
 
     fn review_noted(&self, approval: &Approval, why: &Why, outcome: &str) {
-        let summary = format!("{}: {} ({}: {})", approval.tool, asked_for(approval), why.by, why.reason);
+        let whose = approval.task.as_ref().map(|task| format!("subagent {task}: ")).unwrap_or_default();
+        let summary = format!("{whose}{}: {} ({}: {})", approval.tool, asked_for(approval), why.by, why.reason);
         self.audited(crate::audit::DAEMON, Some(&approval.bot), "review", summary, outcome);
     }
 
     /// A request waits for the person: a card in the chat, with why the
-    /// review passed it on.
-    fn approval_waits(&self, bot: &str, live: &Live, approval: Approval) {
+    /// review passed it on. A subagent's is a card in the chat of its bot,
+    /// which says whose it is.
+    fn approval_waits(&self, asker: &Asker, approval: Approval) {
+        let bot = asker.bot();
         if let Some(why) = &approval.review {
             self.review_noted(&approval, why, "asked");
         }
@@ -1784,47 +1908,80 @@ impl Service {
         if cut {
             body["args_clipped"] = json!(true);
         }
+        if let (Some(task), Some(title)) = (&approval.task, &approval.subagent) {
+            body["subagent"] = json!({ "id": task, "title": title });
+        }
         let new = NewEntry {
             id: Some(approval.id.clone()),
-            author: bot_conv(bot),
+            author: match &approval.task {
+                Some(task) => format!("task:{task}"),
+                None => bot_conv(bot),
+            },
             kind: EntryKind::Approval,
-            turn: live.state.lock().unwrap().turn.as_ref().map(|turn| turn.id.clone()),
+            turn: match asker {
+                Asker::Bot(..) => asker.turn(),
+                Asker::Job(_) => None,
+            },
             reply_to: None,
             body,
         };
         self.sessions.approvals.lock().unwrap().push(approval);
         self.chat_add(bot, new);
-        // Said here as well: the harness said so while the review still looked.
-        if live.session.status() == SessionStatus::Waiting {
-            self.status_changed(bot, json!({ "status": word(SessionStatus::Waiting), "source": "reported" }));
+        match asker {
+            // Said here as well: the harness said so while the review still looked.
+            Asker::Bot(_, live) => {
+                if live.session.status() == SessionStatus::Waiting {
+                    self.status_changed(bot, json!({ "status": word(SessionStatus::Waiting), "source": "reported" }));
+                }
+            }
+            // Its bot goes on meanwhile: the job is what waits.
+            Asker::Job(job) => self.job_waits(&job.id),
         }
     }
 
     /// Whether all that the bot's harness waits for is the safety review.
     fn only_reviewed(&self, bot: &str) -> bool {
-        let reviewing = self.sessions.reviewing.lock().unwrap().iter().any(|waiting| waiting.approval.bot == bot);
-        reviewing && !self.sessions.approvals.lock().unwrap().iter().any(|approval| approval.bot == bot)
+        let own = |approval: &Approval| approval.bot == bot && approval.task.is_none();
+        let reviewing = self.sessions.reviewing.lock().unwrap().iter().any(|waiting| own(&waiting.approval));
+        reviewing && !self.sessions.approvals.lock().unwrap().iter().any(own)
     }
 
     /// Nobody waits for the person's word on the bot's tools any more: what
     /// was not decided shows as expired.
     fn approvals_expire(&self, bot: &str) {
+        // Not what its subagents ask: those go on when its turn ends.
+        self.approvals_drop(|approval| approval.bot == bot && approval.task.is_none());
+    }
+
+    /// The same for what a subagent asked, once its job is over.
+    pub(super) fn job_approvals_expire(&self, task: &str) {
+        self.approvals_drop(|approval| approval.task.as_deref() == Some(task));
+    }
+
+    fn approvals_drop(&self, fits: impl Fn(&Approval) -> bool) {
         let expired: Vec<Approval> = {
             let mut approvals = self.sessions.approvals.lock().unwrap();
-            let (expired, waiting) = std::mem::take(&mut *approvals).into_iter().partition(|approval| approval.bot == bot);
+            let (expired, waiting) = std::mem::take(&mut *approvals).into_iter().partition(|approval| fits(approval));
             *approvals = waiting;
             expired
         };
         // What the reviewing model still looks at has nobody to answer to.
-        self.sessions.reviewing.lock().unwrap().retain(|waiting| waiting.approval.bot != bot);
+        self.sessions.reviewing.lock().unwrap().retain(|waiting| !fits(&waiting.approval));
         for approval in expired {
-            self.chat_update(bot, &approval.id, json!({ "state": "expired" }));
+            self.chat_update(&approval.bot, &approval.id, json!({ "state": "expired" }));
         }
+    }
+
+    /// How many requests of a subagent wait for the person.
+    pub(super) fn job_approvals(&self, task: &str) -> usize {
+        let approvals = self.sessions.approvals.lock().unwrap();
+        approvals.iter().filter(|approval| approval.task.as_deref() == Some(task)).count()
     }
 
     /// The ids of what waits for the person's word on the bot's tools.
     pub(super) fn approval_ids(&self, bot: &str) -> Vec<String> {
         let approvals = self.sessions.approvals.lock().unwrap();
+        // Also what its subagents ask: their cards are in its chat.
         let waiting = approvals.iter().filter(|approval| approval.bot == bot);
         waiting.map(|approval| approval.id.clone()).collect()
     }
@@ -1937,7 +2094,7 @@ impl Service {
                 .ok_or_else(gone)?;
             approvals.remove(place)
         };
-        let live = self.live(&approval.bot).ok_or_else(gone)?;
+        let asker = self.asker_of(&approval).ok_or_else(gone)?;
         let decision = if allow {
             Decision::Allow
         } else {
@@ -1947,11 +2104,14 @@ impl Service {
             Decision::Deny { reason } => reason.clone(),
             _ => None,
         };
-        match live.session.decide(&approval.req, decision) {
+        match asker.session().decide(&approval.req, decision) {
             Ok(()) => {
                 // No is no for the rest of the turn: see `approval_asked`.
-                if !allow && let Some(turn) = live.state.lock().unwrap().turn.as_mut() {
-                    turn.denied.insert(approval.fingerprint);
+                if !allow {
+                    asker.refused(approval.fingerprint);
+                }
+                if let Asker::Job(job) = &asker {
+                    self.job_waits(&job.id);
                 }
                 let state = if allow { "allowed" } else { "denied" };
                 let mut patch = json!({ "state": state });
@@ -1959,7 +2119,8 @@ impl Service {
                     patch["denied_because"] = json!(reason);
                 }
                 self.chat_update(&approval.bot, &approval.id, patch);
-                self.audited(crate::audit::PERSON, Some(&approval.bot), "approval", format!("{}: {}", approval.tool, about(&approval)), outcome);
+                let whose = approval.task.as_ref().map(|task| format!("subagent {task}: ")).unwrap_or_default();
+                self.audited(crate::audit::PERSON, Some(&approval.bot), "approval", format!("{whose}{}: {}", approval.tool, about(&approval)), outcome);
                 Ok(json!({ "approval": to_json(&approval)?, "allowed": allow }))
             }
             Err(HarnessError::NotWaiting(_)) => {
@@ -1978,7 +2139,11 @@ impl Service {
     pub(super) fn approvals_waiting(&self) -> Vec<Value> {
         let approvals = self.sessions.approvals.lock().unwrap();
         let waiting = approvals.iter().map(|approval| {
-            json!({ "kind": "approval", "id": approval.id, "bot": approval.bot, "title": approval.tool, "text": about(approval), "at": approval.at })
+            let mut waits = json!({ "kind": "approval", "id": approval.id, "bot": approval.bot, "title": approval.tool, "text": about(approval), "at": approval.at });
+            if let (Some(task), Some(title)) = (&approval.task, &approval.subagent) {
+                waits["subagent"] = json!({ "id": task, "title": title });
+            }
+            waits
         });
         let mut waiting: Vec<_> = waiting.collect();
         drop(approvals);
@@ -1991,7 +2156,11 @@ impl Service {
         let approvals = self.sessions.approvals.lock().unwrap();
         let untold = approvals.iter().filter(|approval| !approval.told).filter_map(|approval| {
             let config = registry::load(&self.home, &approval.bot).ok()?;
-            let text = format!("It wants to use {}, and waits for you: {}", approval.tool, about(approval));
+            let who = match &approval.subagent {
+                Some(title) => format!("Its subagent \"{title}\" wants"),
+                None => "It wants".to_owned(),
+            };
+            let text = format!("{who} to use {}, and waits for you: {}", approval.tool, about(approval));
             let notice = json!({ "kind": "asks", "bot": config.id, "name": config.name, "text": text, "approval": approval.id });
             Some((format!("{APPROVAL}{}", approval.id), notice))
         });

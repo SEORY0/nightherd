@@ -298,8 +298,15 @@ fn coding_work_goes_to_the_agent_that_the_person_chose() {
     ] {
         assert_eq!(rig.ask("settings.update", settings.clone()), Err(code.into()), "{settings}");
     }
-    let settings = rig.ok("settings.show", json!({}))["settings"]["coding"].clone();
-    assert_eq!(settings, json!({"agent": "codex", "autonomy": "edits", "projects": [app.path()], "packs": [], "cloud": false, "agents": ["claude", "codex", "grok"]}));
+    let mut settings = rig.ok("settings.show", json!({}))["settings"]["coding"].clone();
+    // Anybody of the harness registry may do it (Phase 23): the three it began with first, then the others.
+    let agents: Vec<String> = serde_json::from_value(settings["agents"].take()).unwrap();
+    assert_eq!(agents[..3], ["claude", "codex", "grok"]);
+    assert!(agents.iter().any(|agent| agent == "opencode") && !agents.iter().any(|agent| agent == "mine"));
+    settings.as_object_mut().unwrap().remove("agents");
+    assert_eq!(settings, json!({"agent": "codex", "autonomy": "edits", "projects": [app.path()], "packs": [], "cloud": false}));
+    rig.set(json!({"coding_agent": "opencode"}));
+    assert_eq!(rig.ok("settings.show", json!({}))["settings"]["coding"]["agent"], "opencode");
     rig.set(json!({"coding_agent": null}));
     assert_eq!(rig.ok("settings.show", json!({}))["settings"]["coding"].get("agent"), None);
 }

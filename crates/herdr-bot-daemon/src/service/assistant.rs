@@ -164,6 +164,8 @@ impl Service {
             message_id: None,
             client_id: Some(question.message_id.clone()),
             trail: Some(Trail { outside: asked.outside || store.outside(&question.bot), ..asked }),
+            // The answer goes back to where the question's work began, as part of the same tree.
+            origin: question.origin_conv.clone().zip(question.work_tree.clone()).map(|(origin_conv, work_tree)| work::Origin { origin_conv, work_tree }),
         };
         // Whoever asked was stopped, and wants nothing from it any more: the
         // answer is on record as told, and goes nowhere.

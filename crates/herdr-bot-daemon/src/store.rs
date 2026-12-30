@@ -188,6 +188,17 @@ pub struct Message {
     /// What led to it, if another bot wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trail: Option<Trail>,
+    /// The conversation in which the work it belongs to began, for a request
+    /// between bots and for a result (see `work::Origin`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_conv: Option<String>,
+    /// The piece of work that all of that was started from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_tree: Option<String>,
+    /// The subagent that asks, for a question that it puts to the person in
+    /// its bot's chat. The answer goes to it, not to the bot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
     /// The terminal of the last attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<String>,
@@ -230,6 +241,9 @@ impl Message {
             next_attempt_ms: None,
             last_error: None,
             trail: None,
+            origin_conv: None,
+            work_tree: None,
+            task: None,
             terminal: None,
             session: false,
             revoked: None,
@@ -273,6 +287,8 @@ pub struct NewMessage {
     pub client_id: Option<String>,
     /// For what another bot wrote.
     pub trail: Option<Trail>,
+    /// Where the work it belongs to began, for a request between bots and a result.
+    pub origin: Option<crate::work::Origin>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -724,9 +740,15 @@ impl Store {
             Some(message) => (message.clone(), true),
             None => {
                 let id = new.message_id.unwrap_or_else(|| new_message_id(now));
+                let (origin_conv, work_tree) = match new.origin {
+                    Some(origin) => (Some(origin.origin_conv), Some(origin.work_tree)),
+                    None => (None, None),
+                };
                 let message = Message {
                     client_id: new.client_id,
                     trail: new.trail,
+                    origin_conv,
+                    work_tree,
                     attachments,
                     ..Message::new(id, new.kind, new.from, new.bot.clone(), new.text, now)
                 };
@@ -861,6 +883,12 @@ impl Store {
     /// answer it, pass it over, or write something else. Returns its id, and
     /// `false` if it is recorded already, or the same one is open.
     pub fn ask(&mut self, bot: &str, id: Option<String>, question: &str, choice: Choice, now: u64) -> io::Result<(String, bool)> {
+        self.ask_for(bot, None, id, question, choice, now)
+    }
+
+    /// The same for a question that `task`, a subagent of `bot`, asks: it
+    /// shows in the bot's chat, and its answer is the subagent's.
+    pub fn ask_for(&mut self, bot: &str, task: Option<&str>, id: Option<String>, question: &str, choice: Choice, now: u64) -> io::Result<(String, bool)> {
         validate_bot_id(bot)?;
         validate_text(question)?;
         id.as_deref().map_or(Ok(()), validate_message_id)?;
@@ -872,7 +900,12 @@ impl Store {
             choice: Some(choice),
             state: State::Delivered,
             // What somebody outside began stays so, also with the person's answer.
-            trail: self.outside(bot).then_some(Trail { chain: 0, outside: true }),
+            trail: match task {
+                Some(task) => self.tasks.find(task).is_some_and(|task| task.outside),
+                None => self.outside(bot),
+            }
+            .then_some(Trail { chain: 0, outside: true }),
+            task: task.map(str::to_owned),
             ..Message::new(id.clone(), Kind::Choice, bot.to_owned(), USER.into(), question.to_owned(), now)
         };
         self.append(bot, Event::Replied, message, now)?;
@@ -914,6 +947,7 @@ impl Store {
             client_id: Some(asked.message_id),
             choice: Some(Choice { question: asked.text, picked, ..offered }),
             trail: asked.trail,
+            task: asked.task,
             ..Message::new(new_message_id(now), Kind::Choice, USER.into(), bot.to_owned(), text, now)
         };
         self.append(bot, Event::Queued, message.clone(), now)?;
@@ -1558,6 +1592,7 @@ mod tests {
             message_id: None,
             client_id: client_id.map(Into::into),
             trail: None,
+            origin: None,
         }
     }
 

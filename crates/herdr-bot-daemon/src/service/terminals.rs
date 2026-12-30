@@ -1041,6 +1041,7 @@ impl Service {
                 message_id: None,
                 client_id: None,
                 trail: Some(trail),
+                origin: None,
             };
             store.enqueue(new, self.now())
         };

@@ -69,6 +69,17 @@ pub struct Work {
     pub updated_at: String,
 }
 
+/// Where a piece of work comes from: what every job, request between bots
+/// and result carries, so that a result finds the conversation it began in
+/// and a stop finds all that belongs together.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    /// The conversation in which it began: `bot:<id>` or `room:<id>`.
+    pub origin_conv: String,
+    /// The piece of work that everything in its tree was started from.
+    pub work_tree: String,
+}
+
 /// The turn that a message begins in a bot.
 pub fn turn(bot: &str, message_id: &str) -> String {
     format!("turn:{bot}:{message_id}")
@@ -172,6 +183,20 @@ impl WorkTree {
 
     pub fn find(&self, id: &str) -> Option<&Work> {
         self.works.get(id)
+    }
+
+    /// The piece that `id` goes back to: the one with no parent on record.
+    /// None for work that is not written down.
+    pub fn root(&self, id: &str) -> Option<&Work> {
+        let mut work = self.works.get(id)?;
+        // No deeper than the tree is large: a record that names itself ends there.
+        for _ in 0..self.works.len() {
+            match work.parent.as_deref().and_then(|parent| self.works.get(parent)) {
+                Some(parent) => work = parent,
+                None => break,
+            }
+        }
+        Some(work)
     }
 
     /// Writes a piece of work down, open. One that is there already stays as
@@ -377,6 +402,10 @@ mod tests {
             tree.tree(std::slice::from_ref(&a)),
             [a.clone(), q.clone(), job.clone()]
         );
+        // All of it goes back to the turn that began it.
+        assert_eq!(tree.root(&job).unwrap().id, a);
+        assert_eq!(tree.root(&turn("bob", "m-9")).unwrap().id, turn("bob", "m-9"));
+        assert!(tree.root("task:nobody").is_none());
         assert_eq!(turn_of(&q), Some(("bob", "m-2")));
         assert_eq!(
             (task_of(&job), run_of(&run("r-1"))),

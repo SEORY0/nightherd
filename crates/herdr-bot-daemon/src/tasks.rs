@@ -14,6 +14,7 @@ use std::io;
 use std::path::PathBuf;
 
 use crate::cloud::Cloud;
+use crate::config::{Autonomy, Driver};
 use crate::files::{append_line, read_lines, write_atomic};
 use crate::paths::validate_bot_id;
 use crate::replies::GROK;
@@ -34,7 +35,8 @@ pub enum TaskState {
     /// Its program is being started, or has yet to become ready for the job.
     Starting,
     Running,
-    /// Needs the person, in its terminal. Nobody else can answer.
+    /// Needs the person: in its terminal, where nobody else can answer, or
+    /// for one that runs without a terminal at a card in its bot's chat.
     Blocked,
     Done,
     /// It ended without a report, or could not be started.
@@ -70,6 +72,31 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud: Option<Cloud>,
     pub working_directory: PathBuf,
+    /// How it runs: without a terminal, as a session of its harness's
+    /// adapter (see `service::jobs`), or in a terminal. One from before
+    /// this was written down runs in a terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<Driver>,
+    /// The person's own program, for one that runs without a terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// How far it goes before it asks: never further than its bot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy: Option<Autonomy>,
+    /// The connected apps of its bot that the job needs. It has no others.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<String>,
+    /// The conversation in which the work it belongs to began (see `work::Origin`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_conv: Option<String>,
+    /// The piece of work that all of that was started from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_tree: Option<String>,
+    /// What it is at, in a line, as far as its harness says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
     /// Goes on when the bot's terminal ends.
     pub outlive_parent: bool,
     /// Its terminal stays after the report.
@@ -112,6 +139,17 @@ pub struct Task {
 }
 
 impl Task {
+    /// Whether it runs without a terminal, behind an adapter.
+    pub fn structured(&self) -> bool {
+        self.driver.is_some_and(Driver::structured)
+    }
+
+    /// Where the work it belongs to began, if that is written down.
+    pub fn origin(&self) -> Option<crate::work::Origin> {
+        let (origin_conv, work_tree) = (self.origin_conv.clone()?, self.work_tree.clone()?);
+        Some(crate::work::Origin { origin_conv, work_tree })
+    }
+
     /// Whether it gets its job on the command line: Grok Build does not say
     /// what it is at, so nobody could tell when it is ready for one. Nor does
     /// what hands a job to the cloud.
@@ -206,6 +244,10 @@ impl Tasks {
             ));
         }
         task.id = new_id('s', now);
+        // Started by the person, or from nothing on record: it is its own beginning.
+        if task.work_tree.is_none() {
+            task.work_tree = Some(crate::work::task(&task.id));
+        }
         task.created_at = time::rfc3339(now);
         self.save(task, now).map(|task| (task, false))
     }

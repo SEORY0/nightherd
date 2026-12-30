@@ -21,12 +21,16 @@ pub enum Report<'a> {
     Last,
     /// With a command, `command task report <id>`.
     Command { command: &'a str, id: &'a str },
+    /// With the last message of a session without a terminal, which also
+    /// brings its questions to the person and their answers.
+    Session,
 }
 
 impl Report<'_> {
     pub fn told(&self) -> String {
         match self {
             Report::Last => part("job", "last").to_owned(),
+            Report::Session => part("job", "session").to_owned(),
             Report::Command { command, id } => {
                 fill(part("job", "command"), &[("command", command), ("id", id)])
             }

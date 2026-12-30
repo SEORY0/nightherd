@@ -24,6 +24,7 @@ use crate::registry;
 use crate::rooms::delivery_prefix;
 use crate::store::{Event, Kind, Message, State, Store, new_message_id};
 use crate::tasks::TaskState;
+use crate::timeline::{bot_conv, room_conv};
 use crate::work::{self, State as WorkState};
 
 /// What a message that was stopped says of itself.
@@ -77,6 +78,29 @@ impl Service {
         let kind = store.get(bot, &message).map_or(work::Kind::Turn, kind_of);
         store.work.add(&id, kind, bot, None, self.now())?;
         Ok(Some(id))
+    }
+
+    /// Where what is started from `work` began: the conversation of the piece
+    /// that its tree goes back to, and that piece. None for work that is not
+    /// on record.
+    pub(super) fn origin_of(&self, store: &Store, work: &str) -> Option<work::Origin> {
+        let root = store.work.root(work)?;
+        // What led to the root may be off the record by now: it says itself
+        // where it came from.
+        let known = match (work::turn_of(&root.id), work::task_of(&root.id)) {
+            (Some((bot, message)), _) => {
+                let message = store.get(bot, message);
+                let carried = message.and_then(|m| Some((m.origin_conv.clone()?, m.work_tree.clone()?)));
+                // What the person, or a bot, said in a room began there.
+                let room = message.filter(|m| m.kind == Kind::Room).and_then(|m| m.client_id.as_deref());
+                let room = room.and_then(|key| key.strip_prefix("room:")?.split_once(":msg:")).map(|(room, _)| room_conv(room));
+                carried.or_else(|| Some((room?, root.id.clone())))
+            }
+            (_, Some(task)) => store.tasks.find(task).and_then(|task| Some((task.origin_conv.clone()?, task.work_tree.clone()?))),
+            _ => None,
+        };
+        let (origin_conv, work_tree) = known.unwrap_or_else(|| (bot_conv(&root.bot), root.id.clone()));
+        Some(work::Origin { origin_conv, work_tree })
     }
 
     /// Whether the bot's present turn was stopped: what it still says goes nowhere.
@@ -261,13 +285,15 @@ impl Service {
                 false => WHY.into(),
             };
             let over = self.finish(id, TaskState::Stopped, None, Some(how), false);
-            let ended = over.and_then(|_| self.end_terminal(id));
+            // Its session, which is stopped before this returns, or its terminal.
+            let ended = over.and_then(|_| self.end_work(id));
             let why = match ended {
                 Ok(()) if cloud => Some(format!(
                     "it runs in the cloud, where the daemon can stop nothing; end it at {SESSIONS}"
                 )),
                 Ok(()) => None,
-                // `tend` ends its terminal once core is back.
+                // `tend` ends its terminal once core is back, and its session at the next look.
+                Err(e) if task.structured() => Some(format!("its session could not be ended: {}", e.message)),
                 Err(e) => Some(format!("its terminal could not be ended: {}", e.message)),
             };
             match why {
@@ -436,6 +462,7 @@ impl Service {
             message_id: params.optional("message_id")?,
             client_id: params.optional("client_id")?,
             trail: None,
+            origin: None,
         };
         let now = self.now();
         let (message, duplicate) = {

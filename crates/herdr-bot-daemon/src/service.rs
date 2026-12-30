@@ -51,6 +51,7 @@ mod connectors;
 mod signin;
 mod drafts;
 mod identity;
+mod jobs;
 mod knowledge;
 mod memory;
 mod overview;
@@ -378,6 +379,8 @@ pub struct Service {
     turned: Turned,
     /// The bots that run without a terminal.
     sessions: sessions::Sessions,
+    /// The subagents that do.
+    jobs: jobs::Jobs,
     /// What the daemon follows of the bots that run in a terminal.
     terminal_state: terminals::Terminals,
     /// This program, for the commands that prompts tell bots to run. Asked for
@@ -466,6 +469,7 @@ impl Service {
             lines: Lines::default(),
             turned: Turned::default(),
             sessions: sessions::Sessions::default(),
+            jobs: jobs::Jobs::default(),
             terminal_state: terminals::Terminals::default(),
             program: program.unwrap_or_else(|_| "nightherd-botd".into()),
             me: OnceLock::new(),
@@ -495,6 +499,7 @@ impl Service {
         service.memory_recover();
         service.packs_recover();
         service.sessions_recover();
+        service.jobs_recover();
         service.stops_recover();
         Ok(service)
     }
@@ -733,13 +738,24 @@ impl Service {
         let mut settings = to_json(&Settings::load(&self.home)?)?;
         settings["keep_awake_supported"] = json!(awake::SUPPORTED);
         settings["primary"] = json!(self.primary());
-        settings["coding"]["agents"] = json!(CODING_AGENTS);
+        // Whoever can be started can do the coding work: the whole registry.
+        settings["coding"]["agents"] = json!(self.coding_agents());
+        settings["subagents"] = json!(Settings::load(&self.home)?.subagents);
         Ok(settings)
+    }
+
+    /// The harnesses that can do coding work, by their ids: those that come
+    /// with the app first, as they always were listed, then the others.
+    fn coding_agents(&self) -> Vec<String> {
+        let known = self.harnesses().unwrap_or_default();
+        let first = CODING_AGENTS.iter().map(|agent| (*agent).to_owned());
+        let rest = known.iter().map(|harness| harness.id.clone()).filter(|id| !CODING_AGENTS.contains(&id.as_str()));
+        first.chain(rest).collect()
     }
 
     /// Fields left out stay; null clears `primary` and `coding_agent`.
     fn settings_update(&self, params: Params) -> Reply {
-        params.only(&["keep_awake", "primary", "coding_agent", "coding_autonomy", "projects", "coding_packs", "coding_cloud", "embedder", "summaries", "caller"])?;
+        params.only(&["keep_awake", "primary", "coding_agent", "coding_autonomy", "projects", "coding_packs", "coding_cloud", "embedder", "summaries", "subagents", "caller"])?;
         self.person_only(&params)?;
         let _store = self.store();
         let mut settings = Settings::load(&self.home)?;
@@ -784,7 +800,10 @@ impl Service {
         if let Some(on) = params.optional::<bool>("summaries")? {
             settings.summaries_off = !on;
         }
-        settings.coding.validate(self.home.root())?;
+        if let Some(subagents) = params.optional("subagents")? {
+            settings.subagents = subagents;
+        }
+        settings.coding.validate(self.home.root(), &self.coding_agents())?;
         settings.save(&self.home)?;
         let changed: Vec<_> = params.0.keys().filter(|key| *key != "caller").cloned().collect();
         if !changed.is_empty() {
@@ -830,7 +849,7 @@ impl Service {
             }
             all.extend(store.tasks.all().filter(|t| t.state.open()).map(|t| (TASK_LABEL, t.id.clone())));
         }
-        self.sessions_at_work() || self.terminals_at_work() || all.iter().any(|(label, id)| matches!(self.core.find(label, id), Ok(Some(terminal)) if terminal.status == Status::Working))
+        self.sessions_at_work() || self.jobs_at_work() || self.terminals_at_work() || all.iter().any(|(label, id)| matches!(self.core.find(label, id), Ok(Some(terminal)) if terminal.status == Status::Working))
     }
 
     // Bots
@@ -1500,6 +1519,7 @@ impl Service {
             message_id: params.optional("message_id")?,
             client_id: params.optional("client_id")?,
             trail,
+            origin: None,
         };
         // What one bot hands to another belongs to the turn it is at.
         let hands = matches!(kind, Kind::Dm | Kind::Question).then(|| new.from.clone());
@@ -1513,6 +1533,19 @@ impl Service {
                 Some(from) => self.started_from(&mut store, from, at)?,
                 None => None,
             };
+            // A request between bots says where the work it belongs to began.
+            let mut new = new;
+            let origin = match (&parent, &hands) {
+                (Some(parent), _) => self.origin_of(&store, parent),
+                // Nothing on record led to it: it begins in the chat of the
+                // bot that hands it over, and is its own beginning.
+                (None, Some(from)) => {
+                    let id = new.message_id.get_or_insert_with(|| crate::store::new_message_id(self.now()));
+                    Some(work::Origin { origin_conv: crate::timeline::bot_conv(from), work_tree: work::turn(&bot, id) })
+                }
+                (None, None) => None,
+            };
+            new.origin = origin;
             // What is too long to type into a terminal goes there as a file.
             let (message, duplicate) = store.enqueue_attached(new, attachments, self.now(), MAX_SESSION_TEXT_BYTES)?;
             if let (Some(parent), false) = (parent, duplicate) {
@@ -1869,9 +1902,26 @@ impl Service {
                 message_id: None,
                 client_id: Some(delivery_key(&definition, message_id, bot)),
                 trail: None,
+                origin: None,
             };
             // What a bot says in a room belongs to the turn it is at.
             let parent = sender.as_ref().and_then(|from| self.started_from(store, from, self.active_turn(from)).ok().flatten());
+            // And to the work that turn belongs to; else it begins in the room.
+            let origin = match (&parent, &sender) {
+                (Some(parent), _) => self.origin_of(store, parent),
+                (None, Some(_)) => Some(work::Origin { origin_conv: crate::timeline::room_conv(room), work_tree: String::new() }),
+                (None, None) => None,
+            };
+            let rootless = origin.as_ref().is_some_and(|origin| origin.work_tree.is_empty());
+            let new = match rootless {
+                // Its own beginning: named here, so that it can say so.
+                true => {
+                    let id = crate::store::new_message_id(now);
+                    let origin = origin.map(|origin| work::Origin { work_tree: work::turn(bot, &id), ..origin });
+                    NewMessage { message_id: Some(id), origin, ..new }
+                }
+                false => NewMessage { origin, ..new },
+            };
             match store.enqueue_attached(new, attachments, now, MAX_TEXT_BYTES) {
                 Ok((delivery, duplicate)) => {
                     if let (Some(parent), false) = (parent, duplicate) {
@@ -2295,6 +2345,7 @@ impl Service {
         }
         self.hang_up_all();
         self.close_sessions();
+        self.close_jobs();
         self.close_connectors();
         if let Some(hold) = &self.options.awake {
             let _ = hold(false);

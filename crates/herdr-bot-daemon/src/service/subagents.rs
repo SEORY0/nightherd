@@ -12,7 +12,7 @@ use std::thread;
 
 use super::cloud::{self, SESSIONS};
 use super::{Flushing, Params, Reply, Service, ServiceError, to_json};
-use crate::config::{Autonomy, BotConfig, is_known_harness};
+use crate::config::{Autonomy, BotConfig, Driver, is_known_harness};
 use crate::context;
 use crate::library;
 use crate::prompt::situation;
@@ -22,6 +22,7 @@ use crate::replies::{self, CLAUDE, Runs};
 use crate::settings::Settings;
 use crate::store::{Kind, MAX_TEXT_BYTES, NewMessage, Store, validate_message_id, validate_text};
 use crate::tasks::{self, Task, TaskState};
+use crate::timeline::bot_conv;
 use crate::work;
 
 /// Programs that end before they take the job are started so many times.
@@ -47,7 +48,7 @@ impl Service {
     pub(super) fn task_start(&self, params: Params) -> Reply {
         params.only(&[
             "bot", "text", "title", "harness", "command", "model", "working_directory", "coding", "cloud", "outlive_parent", "keep_open",
-            "client_id", "caller",
+            "driver", "plugins", "client_id", "caller",
         ])?;
         let owner = self.owner(&params)?;
         if owner.as_ref().is_some_and(|(label, _)| *label == TASK_LABEL) {
@@ -84,12 +85,7 @@ impl Service {
         config.harness = bot_config.harness.clone();
         config.command = bot_config.command.clone();
         config.model = bot_config.model.clone();
-        // A subagent works in a terminal, where its own program asks: what is
-        // balanced for the bot is `ask` there.
-        config.autonomy = match bot_config.autonomy {
-            Autonomy::Balanced => Autonomy::Ask,
-            autonomy => autonomy,
-        };
+        config.autonomy = bot_config.autonomy;
         if agent.is_some() || params.has("command") {
             config.harness = agent.unwrap_or(config.harness);
             config.command = params.optional("command")?;
@@ -101,10 +97,41 @@ impl Service {
         if params.has("model") {
             config.model = params.optional("model")?;
         }
+        // How it runs: behind the adapter of its harness, or in a terminal.
+        // Only the person says so for one job; a bot's jobs go by the setting.
+        let asked = params.optional::<Driver>("driver")?;
+        if by_bot && asked.is_some() {
+            return Err(ServiceError::new("not_allowed", "only the person says how a subagent runs"));
+        }
+        let known = self.harnesses()?;
+        let driver = match to_cloud {
+            true => Driver::Terminal,
+            false => self.job_driver(&config, asked, &known)?,
+        };
+        // In a terminal its own program asks: what is balanced for the bot is
+        // `ask` there. Without one the daemon's review looks, as for the bot.
+        if !driver.structured() && config.autonomy == Autonomy::Balanced {
+            config.autonomy = Autonomy::Ask;
+        }
+        // The apps of its bot that the job needs, and no others. In a
+        // terminal it has none of the daemon's tools.
+        let plugins = params.optional::<Vec<String>>("plugins")?.unwrap_or_default();
+        if let Some(app) = plugins.iter().find(|app| !bot_config.plugins.contains(app)) {
+            return Err(ServiceError::new("not_allowed", format!("the app {app:?} is not turned on for {bot}, so its subagent cannot have it")));
+        }
+        if !plugins.is_empty() && !driver.structured() {
+            return Err(ServiceError::new("invalid", "a subagent in a terminal has no connected apps; look it up yourself and put it into the job"));
+        }
         let bots = bot_config.working_directory;
         config.working_directory = params.optional::<PathBuf>("working_directory")?.or(bots.clone());
         // The person said where the bot need not ask. Elsewhere its subagents do.
-        if config.autonomy != Autonomy::Ask && !inside(config.working_directory.as_deref(), bots.as_deref()) {
+        // A bot without a folder of its own works in its home, and so does its subagent.
+        let own = self.home.bot(&bot)?.dir;
+        let (here, free) = match driver.structured() {
+            true => (config.working_directory.as_deref().or(Some(&own)), bots.as_deref().or(Some(&own))),
+            false => (config.working_directory.as_deref(), bots.as_deref()),
+        };
+        if config.autonomy != Autonomy::Ask && !inside(here, free) {
             config.autonomy = Autonomy::Ask;
         }
         let trail = self.store().trail(&bot);
@@ -118,10 +145,11 @@ impl Service {
             // Nothing is done here. What may be done there is up to the person's settings for it.
             config.autonomy = Autonomy::Ask;
         }
-        config.validate_job()?;
+        // Any harness there is can take a job, also one that the person added.
+        config.validate_job_among(&known)?;
         self.may_reach(&config)?;
         let cloud = to_cloud.then(|| self.to_cloud(config.working_directory.as_deref(), by_bot, &trail)).transpose()?;
-        let argv = if to_cloud { vec![CLAUDE.into(), "--cloud".into()] } else { config.argv()? };
+        let argv = if to_cloud { vec![CLAUDE.into(), "--cloud".into()] } else { config.argv_among(&known)? };
         if tasks::approves_itself(&argv) {
             return Err(ServiceError::new("not_allowed", "a subagent has to ask the person for approval; leave out options that skip it"));
         }
@@ -130,6 +158,12 @@ impl Service {
         let at = by_bot.then(|| self.active_turn(&bot)).flatten();
         let mut store = self.store();
         let parent = self.started_from(&mut store, &bot, at)?;
+        // Where the work it belongs to began. One that the person started is its own beginning.
+        let origin = parent.as_deref().and_then(|parent| self.origin_of(&store, parent));
+        let (origin_conv, work_tree) = match origin {
+            Some(origin) => (origin.origin_conv, Some(origin.work_tree)),
+            None => (bot_conv(&bot), None),
+        };
         let task = Task {
             id: String::new(),
             client_id,
@@ -142,8 +176,16 @@ impl Service {
             cloud,
             working_directory: match config.working_directory {
                 Some(dir) => dir,
-                None => self.home.bot(&bot)?.dir,
+                None => own,
             },
+            driver: Some(driver),
+            command: config.command.filter(|_| driver.structured()),
+            model: config.model.filter(|_| driver.structured()),
+            autonomy: Some(config.autonomy),
+            plugins,
+            origin_conv: Some(origin_conv),
+            work_tree,
+            progress: None,
             // A coding agent has work of its own in the project, also when the bot starts anew.
             outlive_parent: params.flag("outlive_parent")? || coding.is_some(),
             keep_open: params.flag("keep_open")?,
@@ -168,6 +210,9 @@ impl Service {
         if let (Some(parent), false) = (parent, duplicate) {
             store.work.add(&work::task(&task.id), work::Kind::Task, &task.bot, Some(parent), self.now())?;
         }
+        drop(store);
+        // Its card in the chat of its bot, from the start.
+        self.job_shown(&task.id);
         Ok(json!({ "task": task_json(&task)?, "duplicate": duplicate }))
     }
 
@@ -226,7 +271,7 @@ impl Service {
             _ => "stopped".into(),
         };
         self.finish(&id, TaskState::Stopped, None, Some(how), !by_bot)?;
-        match self.end_terminal(&id) {
+        match self.end_work(&id) {
             // `clean` ends it once core is back.
             Err(e) if e.code == "core_unavailable" => {}
             ended => ended?,
@@ -264,12 +309,21 @@ impl Service {
         let open: Vec<_> = self.store().tasks.of(bot).filter(|t| t.state.open() || !t.cleaned || t.keep_open).map(|t| t.id.clone()).collect();
         for id in open {
             let _ = self.finish(&id, TaskState::Stopped, None, Some("its bot was deleted".into()), false);
-            if self.end_terminal(&id).is_err() {
+            if self.end_work(&id).is_err() {
                 // The bot goes either way; the terminal follows once core can end it.
                 if let Err(e) = self.store().tasks.leave(&id) {
                     eprintln!("nightherd-botd: subagent {id} of the deleted {bot} may go on: {e}");
                 }
             }
+        }
+    }
+
+    /// Ends what does a job: its session, or its terminal with everything in it.
+    pub(super) fn end_work(&self, id: &str) -> Result<(), ServiceError> {
+        let structured = self.store().tasks.find(id).is_some_and(Task::structured);
+        match structured {
+            true => self.job_end(id),
+            false => self.end_terminal(id),
         }
     }
 
@@ -304,6 +358,11 @@ impl Service {
             t.tell = tell && t.run.is_none();
         })?;
         self.tell_owner(&mut store, id)?;
+        drop(store);
+        // Nothing it asked waits for the person any more, and its card says how it ended.
+        self.job_approvals_expire(id);
+        self.connector_approvals_expire_job(id);
+        self.job_shown(id);
         Ok(true)
     }
 
@@ -321,6 +380,8 @@ impl Service {
             message_id: None,
             client_id: Some(format!("task:{}:end", task.id)),
             trail: None,
+            // The result goes back to where the work began, as part of the same tree.
+            origin: task.origin(),
         };
         let (message, _) = store.enqueue(new, self.now())?;
         // What the bot does with the report goes on from the job.
@@ -377,6 +438,17 @@ impl Service {
                 self.clean(&task)?;
             }
             told?;
+        } else if task.structured() && !task.sent {
+            // Without a terminal: behind the adapter of its harness (see `jobs`).
+            if task.attempts >= MAX_LAUNCHES {
+                let error = task.error.clone().unwrap_or_else(|| "its program could not be started".into());
+                self.finish(id, TaskState::Failed, None, Some(error), true)?;
+            } else {
+                let prompt = job(&task, &self.command(), &self.skills_for(&task));
+                self.job_hand_over(&task, &prompt)?;
+            }
+        } else if task.structured() {
+            self.job_follow(&task)?;
         } else if !task.sent {
             self.hand_over(&task)?;
         } else if let Some(cloud) = &task.cloud {
@@ -384,11 +456,17 @@ impl Service {
         } else {
             self.follow(&task)?;
         }
+        // Where it stands, in its card.
+        self.job_shown(id);
         Ok(self.store().tasks.get(id)?.state)
     }
 
     /// Its terminal goes once the program had time to end its turn.
     fn clean(&self, task: &Task) -> Result<(), ServiceError> {
+        if task.structured() {
+            // Its session has nothing more to say once the job is over.
+            return self.job_end(&task.id);
+        }
         if task.keep_open && task.state == TaskState::Done {
             self.store().tasks.change(&task.id, self.now(), |t| t.cleaned = true)?;
             return Ok(());
@@ -619,7 +697,7 @@ fn inside(dir: Option<&Path>, other: Option<&Path>) -> bool {
 fn task_json(task: &Task) -> Reply {
     let mut json = to_json(task)?;
     // The daemon's own bookkeeping.
-    for key in ["known_harness", "tell", "cleaned", "attempts", "sent"] {
+    for key in ["known_harness", "tell", "cleaned", "attempts", "sent", "command"] {
         json.as_object_mut().map(|json| json.remove(key));
     }
     json.get_mut("cloud").and_then(Value::as_object_mut).map(|cloud| cloud.remove("seen"));
@@ -636,9 +714,10 @@ pub(super) fn clip(mut text: String, max: usize) -> String {
 
 /// What the subagent reads. `skills` is what it is told of those it should use.
 fn job(task: &Task, command: &str, skills: &str) -> String {
-    let report = match task.known_harness {
-        true => situation::Report::Last,
-        false => situation::Report::Command { command, id: &task.id },
+    let report = match (task.structured(), task.known_harness) {
+        (true, _) => situation::Report::Session,
+        (false, true) => situation::Report::Last,
+        (false, false) => situation::Report::Command { command, id: &task.id },
     };
     // A routine's run is the bot itself, and has its own words (see `routines`).
     if task.run.is_some() {

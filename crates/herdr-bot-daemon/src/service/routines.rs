@@ -708,6 +708,7 @@ impl Service {
                 message_id: None,
                 client_id: Some(key),
                 trail: None,
+                origin: None,
             };
             (Some(store.enqueue(new, now)?.0.message_id), None)
         };
@@ -1070,6 +1071,15 @@ fn job(routine: &Routine, config: &BotConfig, run: &Run, text: String, key: Stri
         coding: false,
         cloud: None,
         working_directory: config.working_directory.clone().unwrap_or(dir),
+        // The fresh run of a routine is the bot itself in a terminal, as before.
+        driver: Some(crate::config::Driver::Terminal),
+        command: None,
+        model: None,
+        autonomy: None,
+        plugins: Vec::new(),
+        origin_conv: Some(crate::timeline::bot_conv(&routine.bot)),
+        work_tree: Some(crate::work::run(&run.id)),
+        progress: None,
         outlive_parent: true,
         keep_open: false,
         chain: 0,
