@@ -53,8 +53,9 @@ const MAX_MENTIONS: usize = 50;
 /// What is left of a room's message for the frame around it.
 const ROOM_FRAME_BYTES: usize = 4_096;
 
-/// Under `.state/`: who said it has nothing to add to a room, and what the
-/// person was not told of yet. Both outlast the daemon, so that a restart
+/// Under `.state/`: who said it has nothing to add to a room, what the
+/// person was not told of yet, and which bots are still to hear that a job
+/// they handed over is done. All of it outlasts the daemon, so that a restart
 /// neither posts an answer that was skipped nor loses a notice.
 const KEPT: &str = "collab.json";
 
@@ -72,6 +73,18 @@ struct Mention {
     entry: Option<String>,
 }
 
+/// A job that was handed over came to its end, and the bot that handed it
+/// over is to hear of it with its next turn.
+#[derive(Clone, Serialize, Deserialize)]
+struct Handed {
+    /// The bot that handed it over.
+    bot: String,
+    /// The entry of its chat that has the result.
+    entry: String,
+    /// When the result was recorded.
+    at: String,
+}
+
 /// What is kept in [`KEPT`].
 #[derive(Default, Serialize, Deserialize)]
 struct Kept {
@@ -81,11 +94,14 @@ struct Kept {
     mentions: Vec<Mention>,
     #[serde(default)]
     next_mention: u64,
+    /// Not in a file of an earlier version, which had none to keep.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<Handed>,
 }
 
 #[derive(Default)]
 pub(super) struct Collab {
-    /// Where the skips and the mentions are kept; none keeps them in memory only.
+    /// Where all of this is kept; none keeps it in memory only.
     path: Option<PathBuf>,
     /// Bots that said they have nothing to add to a room, each with the
     /// message that began the turn in which it said so.
@@ -94,9 +110,10 @@ pub(super) struct Collab {
     mentions: Mutex<Vec<Mention>>,
     next_mention: AtomicU64,
     /// Results of jobs that were handed over, for the next turn of the bot
-    /// that handed them over: the bot, the entry and when. Kept here until
-    /// the store is free (see `Service::handed_notes`).
-    notes: Mutex<Vec<(String, String, String)>>,
+    /// that handed them over. Kept here, and in the file, until the store is
+    /// free and they are among that bot's own notes (see
+    /// `Service::handed_notes`).
+    notes: Mutex<Vec<Handed>>,
     /// Questions that also show where the work began, while they are open:
     /// the bot that asked, and that conversation.
     relayed: Mutex<HashMap<String, (String, String)>>,
@@ -124,17 +141,19 @@ impl Collab {
             skips: Mutex::new(kept.skips),
             next_mention: AtomicU64::new(kept.next_mention.max(next.unwrap_or(0))),
             mentions: Mutex::new(kept.mentions),
+            notes: Mutex::new(kept.notes),
             ..Self::default()
         }
     }
 
-    /// Writes the skips and the mentions down as they are now.
+    /// Writes the skips, the mentions and the notes down as they are now.
     fn keep(&self) {
         let Some(path) = &self.path else { return };
         let kept = Kept {
             skips: self.skips.lock().unwrap().clone(),
             mentions: self.mentions.lock().unwrap().clone(),
             next_mention: self.next_mention.load(Ordering::Relaxed),
+            notes: self.notes.lock().unwrap().clone(),
         };
         let written = serde_json::to_vec(&kept)
             .map_err(std::io::Error::other)
@@ -280,18 +299,33 @@ impl Service {
         }
         // The bot that handed it over learns of it with its next turn.
         let entry = message_entry(&result.message_id);
-        let note = (from.to_owned(), entry, result.created_at.clone());
+        let note = Handed {
+            bot: from.to_owned(),
+            entry,
+            at: result.created_at.clone(),
+        };
         self.collab.notes.lock().unwrap().push(note);
+        // Written down: a daemon that stops before that turn still tells it.
+        self.collab.keep();
         Ok(())
     }
 
     /// Keeps what bots are to be told of jobs they handed over. Never called
     /// with the store held.
     pub(super) fn handed_notes(&self) {
-        let notes = std::mem::take(&mut *self.collab.notes.lock().unwrap());
-        for (bot, entry, at) in notes {
-            self.noted(&bot, since::What::HandedBack, &bot_conv(&bot), &entry, &at);
+        let notes = self.collab.notes.lock().unwrap().clone();
+        if notes.is_empty() {
+            return;
         }
+        for note in &notes {
+            let conv = bot_conv(&note.bot);
+            self.noted(&note.bot, since::What::HandedBack, &conv, &note.entry, &note.at);
+        }
+        // Gone from here only once each is among its bot's notes, which keep
+        // one entry once: stopped in between, none is lost or told twice.
+        let told = |known: &Handed| notes.iter().any(|note| note.entry == known.entry);
+        self.collab.notes.lock().unwrap().retain(|known| !told(known));
+        self.collab.keep();
     }
 
     // Rooms

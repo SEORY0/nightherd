@@ -79,6 +79,11 @@ struct JobState {
     /// cannot take one in ends that turn and begins the next with it, which
     /// is no failure either.
     redirected: bool,
+    /// What the person decided about a call that it no longer waited for,
+    /// while it was at work: told once its turn ends, as its next message.
+    notices: Vec<String>,
+    /// The turn that such a word began, until it ends.
+    told: Option<String>,
 }
 
 impl Job {
@@ -489,13 +494,18 @@ impl Service {
             HarnessEvent::QuestionAsked { req, questions } => {
                 self.job_question(job, &req, questions)
             }
-            HarnessEvent::TurnEnded { outcome, .. } => {
+            HarnessEvent::TurnEnded { turn, outcome } => {
                 // Nobody waits for an answer on its tools any more.
                 self.job_approvals_expire(id);
-                self.connector_approvals_expire_job(id);
-                let (said, asks, closing, redirected) = {
+                let (said, asks, closing, redirected, told) = {
                     let mut state = job.state.lock().unwrap();
                     let redirected = std::mem::take(&mut state.redirected);
+                    // The turn that a word of the daemon's began is over,
+                    // unless the person's answer took its place.
+                    let cut = redirected && outcome == harness::Outcome::Interrupted;
+                    if state.told.as_deref() == Some(turn.as_str()) && !cut {
+                        state.told = None;
+                    }
                     let last = state
                         .parts
                         .iter()
@@ -506,15 +516,27 @@ impl Service {
                         !state.asked.is_empty(),
                         state.closing,
                         redirected,
+                        state.told.is_some(),
                     )
                 };
                 // The next turn's words are its own.
                 job.state.lock().unwrap().parts.clear();
+                // What the person decided meanwhile is its next message: it
+                // goes on with that, and reports when that turn ends.
+                let goes_on =
+                    !closing && outcome == harness::Outcome::Completed && self.job_told(job);
+                if goes_on || told {
+                    // A yes that it was just told of holds for its next turn.
+                    self.connector_cards_expire_job(id);
+                } else {
+                    self.connector_approvals_expire_job(id);
+                }
                 match outcome {
                     // Stopped by the daemon: whoever stopped it says how it ended.
                     _ if closing => {}
-                    // It asked the person something, and goes on once they answered.
-                    harness::Outcome::Completed if asks => self.job_waits(id),
+                    // It asked the person something, and goes on once they
+                    // answered; or it is at the turn that a decision began.
+                    harness::Outcome::Completed if asks || goes_on || told => self.job_waits(id),
                     harness::Outcome::Completed => {
                         let report =
                             said.unwrap_or_else(|| "(It ended its turn without a report.)".into());
@@ -761,17 +783,63 @@ impl Service {
         true
     }
 
-    /// Gives a subagent that waits a word of the daemon's as its next
-    /// message. `false` when it is at work or gone.
+    /// Keeps a word of the daemon's for a subagent: what the person decided
+    /// about a call that it no longer waits for. A turn under way is not cut
+    /// off for it: it is the next message once that turn ends, and one that
+    /// only waits for the person's answer gets it at once. `false` when the
+    /// subagent is over: nobody is left to tell, and the word is dropped.
     pub(super) fn job_tell(&self, task: &str, text: &str) -> bool {
-        let Some(job) = self
-            .job(task)
-            .filter(|job| job.session.status() == SessionStatus::Idle)
-        else {
+        let Some(job) = self.job(task) else {
             return false;
         };
+        let open = |task: &Task| task.state.open();
+        if !self.store().tasks.find(task).is_some_and(open)
+            || job.session.status() == SessionStatus::Exited
+        {
+            return false;
+        }
+        let waits = {
+            let mut state = job.state.lock().unwrap();
+            if state.closing {
+                return false;
+            }
+            state.notices.push(text.to_owned());
+            !state.asked.is_empty()
+        };
+        // No turn of its own is about to end. If this cannot be sent, it
+        // stays for the end of the turn that the person's answer begins.
+        if waits && job.session.status() == SessionStatus::Idle {
+            self.job_told(&job);
+        }
+        true
+    }
+
+    /// Sends a subagent that is at no turn what was kept for it, as one
+    /// message. `false` when there was nothing, or it could not be sent:
+    /// then it is still kept.
+    fn job_told(&self, job: &Arc<Job>) -> bool {
         let turn = crate::store::new_message_id(self.now());
-        job.session.send(&turn, text).is_ok()
+        let notices = {
+            let mut state = job.state.lock().unwrap();
+            if state.notices.is_empty() {
+                return false;
+            }
+            // Said before it is sent: the end of an earlier turn may be taken in meanwhile.
+            state.told = Some(turn.clone());
+            std::mem::take(&mut state.notices)
+        };
+        if let Err(e) = job.session.send(&turn, &notices.join("\n\n")) {
+            eprintln!(
+                "nightherd-botd: cannot tell subagent {} what the person decided: {e}",
+                job.id
+            );
+            let mut state = job.state.lock().unwrap();
+            state.told = None;
+            let later = std::mem::replace(&mut state.notices, notices);
+            state.notices.extend(later);
+            return false;
+        }
+        true
     }
 
     /// The card of a job in the chat of its bot: what it is, how it runs,

@@ -869,3 +869,48 @@ fn every_tool_of_this_phase_is_a_request_of_the_bot_itself() {
     let told = catalog::said("ask_person", &json!({"shown_in": "bot:ada"}), "bob");
     assert!(told.contains("only they can answer it"), "{told}");
 }
+
+#[test]
+fn a_daemon_that_starts_again_still_tells_who_handed_a_job_over_that_it_is_done() {
+    let mut rig = Rig::new();
+    let (a, b) = (rig.bot("a", json!({})), rig.bot("b", json!({})));
+    rig.ok("message.send", json!({"bot": "a", "text": "Sort it out"}));
+    work(&rig, "a", &a);
+    rig.ok(
+        "dm",
+        json!({"from": "a", "to": "b", "text": "Do my part", "hand_off": true, "caller": a}),
+    );
+    ends(&rig, "a", "b has it.");
+    work(&rig, "b", &b);
+    ends(&rig, "b", "Part done: see report.md");
+    // Written down with the skips and the mentions, until a's next turn.
+    let file = rig.home().state_dir().join("collab.json");
+    let kept = || serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap();
+    let notes = kept()["notes"].clone();
+    assert_eq!(notes.as_array().map(Vec::len), Some(1), "{notes}");
+    assert_eq!(notes[0]["bot"], "a", "{notes}");
+
+    // The daemon stops before that turn, and a hears of it all the same, once.
+    rig.restart();
+    rig.ok("message.send", json!({"bot": "a", "text": "And?"}));
+    let read = work(&rig, "a", &a);
+    assert!(
+        read.contains("Since last turn: b is done with the job you handed over"),
+        "{read}"
+    );
+    assert!(read.contains("Part done: see report.md"), "{read}");
+    assert!(kept().get("notes").is_none(), "{}", kept());
+    ends(&rig, "a", "Good.");
+    rig.restart();
+    rig.ok("message.send", json!({"bot": "a", "text": "More?"}));
+    let read = work(&rig, "a", &a);
+    assert!(!read.contains("the job you handed over"), "{read}");
+
+    // A file of an earlier version, which had no such notes, is read as before.
+    ends(&rig, "a", "No.");
+    let old = json!({"skips": {"a": "m-1"}, "mentions": [], "next_mention": 7});
+    std::fs::write(&file, old.to_string()).unwrap();
+    rig.restart();
+    rig.ok("message.send", json!({"bot": "a", "text": "Still there?"}));
+    assert!(!work(&rig, "a", &a).contains("the job you handed over"));
+}

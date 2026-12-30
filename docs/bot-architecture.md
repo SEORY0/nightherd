@@ -4028,6 +4028,9 @@ adapter a bot uses (Phase 16), as a child of the daemon.
   is left for the person is an approval card in the chat of its bot, written by `task:<id>` with `subagent: {id, title}`;
   `approval list` and `overview` name the subagent too. `approval allow|deny` is the person's alone, as ever. While something
   waits, the job is `blocked`.
+  A call to an app that stopped waiting before the person decided is not lost: the decision is kept for the subagent and is its
+  next message once the turn it is at ends (that turn is not cut off, and its end is then no report), so it can make an allowed
+  call again, once, or knows of the refusal. For a subagent that is over it is dropped.
 - **Questions.** `ask_person` from the job, or a question its harness asks by itself, is a choice card in the chat of its bot with
   the same `subagent`. The person's answer goes into the job's session and is not given to the bot (it is on record as cancelled,
   "given to the subagent … that asked"). When the person writes something else instead, the job is told to go on without an answer.
@@ -4149,9 +4152,10 @@ themselves is never noticed.
 
 ### Limits
 
-- Who was addressed and not told yet, and what was skipped, is kept in `.state/collab.json` and read at a start, so a restart
-  neither loses a notice nor posts an answer that was skipped. Which questions show where the work began is found again from the
-  questions themselves.
+- Who was addressed and not told yet, what was skipped, and which bots are still to hear that a job they handed over is done,
+  is kept in `.state/collab.json` and read at a start, so a restart neither loses a notice nor posts an answer that was skipped.
+  A note of a finished job leaves the file once it is among its bot's own notes for the next turn. Which questions show where the
+  work began is found again from the questions themselves.
 - A question from work that began in a room shows in the asker's chat only, and the person is notified of it as of any question. The
   room has no card for it: the answer is a message to the asker, whose next turn is no turn of the room, so what it says after the
   answer would not come back to the room either. Bringing both there is left for later.

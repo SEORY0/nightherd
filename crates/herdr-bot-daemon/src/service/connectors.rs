@@ -1822,9 +1822,19 @@ impl Service {
                     one.tool
                 ),
             };
-            // A subagent that still runs is told itself; its bot hears of it in the report.
+            // A subagent that still runs is told itself, at the end of the
+            // turn it is at; its bot hears of it in the report. One that is
+            // over has nobody left to tell, and what was allowed goes with it.
             match &one.task {
-                Some(task) => drop(self.job_tell(task, &text)),
+                Some(task) => {
+                    if !self.job_tell(task, &text) {
+                        self.connectors
+                            .grants
+                            .lock()
+                            .unwrap()
+                            .retain(|grant| grant.bot != *task);
+                    }
+                }
                 None => self.connector_tell(&one.bot, text),
             }
         }
@@ -1928,9 +1938,16 @@ impl Service {
             .retain(|grant| grant.bot != bot);
     }
 
-    /// The same for a subagent whose job is over, or whose turn ended.
-    pub(super) fn connector_approvals_expire_job(&self, task: &str) {
+    /// The cards of a subagent whose turn ended: nobody waits at them any
+    /// more. What was allowed for later holds.
+    pub(super) fn connector_cards_expire_job(&self, task: &str) {
         self.connector_approvals_drop(|one| one.task.as_deref() == Some(task));
+    }
+
+    /// The same, and what was allowed for later too: for a subagent whose
+    /// job is over, or whose turn ended with nothing more to be told.
+    pub(super) fn connector_approvals_expire_job(&self, task: &str) {
+        self.connector_cards_expire_job(task);
         self.connectors
             .grants
             .lock()
