@@ -1072,6 +1072,17 @@ impl Store {
         self.began(bot).is_some_and(|message| self.is_from_outside(message))
     }
 
+    /// Whether a message is the run of a routine, or the report of a
+    /// subagent that was started in one: what it begins runs by itself, with
+    /// nobody there who asked for it.
+    pub fn by_routine(&self, message: &Message) -> bool {
+        match message.kind {
+            Kind::Routine => true,
+            Kind::Task => self.tasks.find(&message.from).is_some_and(|task| task.in_routine()),
+            _ => false,
+        }
+    }
+
     /// Whether anything did since the bot last looked back at its turns.
     pub fn outside_lately(&self, bot: &str) -> bool {
         let Some(log) = self.logs.get(bot) else { return false };

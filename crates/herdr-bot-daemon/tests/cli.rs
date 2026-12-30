@@ -668,6 +668,44 @@ fn routines_from_the_command_line() {
 }
 
 #[test]
+fn an_end_a_place_and_events_from_the_command_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    text(home, &["bot", "create", "ada"]);
+    // Quiet and in a session of its own unless said otherwise; an end and a place are kept.
+    let made = json(home, &[
+        "routine", "create", "ada", "Sum up the day", "--when", "0 18 * * 1-5", "--tz", "UTC", "--expires-at", "2099-01-31", "--max-runs", "3", "--no-fresh",
+    ]);
+    let routine = &made["routine"];
+    assert_eq!((&routine["quiet"], &routine["fresh"], &routine["max_runs"], &routine["lifetime"], &routine["runs_left"]), (&json!(true), &json!(false), &json!(3), &json!("bounded"), &json!(3)), "{routine}");
+    assert_eq!(routine["expires_at"], "2099-01-31", "{routine}");
+    let id = routine["id"].as_str().unwrap();
+    assert_eq!(json(home, &["routine", "create", "ada", "x", "--when", "every 1h", "--deliver-to", "room:none"])["code"], "not_found");
+    // One command for every change.
+    assert_eq!(json(home, &["routine", "change", id, "--pause"])["routine"]["state"], "paused");
+    assert_eq!(json(home, &["routine", "change", id, "--resume"])["routine"]["state"], "active");
+    let changed = json(home, &["routine", "change", id, "--max-runs", "0", "--no-quiet"]);
+    assert_eq!((changed["routine"].get("max_runs"), &changed["routine"]["quiet"]), (None, &json!(false)), "{changed}");
+    assert_eq!(json(home, &["routine", "change", id, "--pause", "--quiet"])["code"], "invalid");
+    // Once: kept as the moment it stands for.
+    let once = text(home, &["routine", "preview", "in 20m"]);
+    assert!(once.contains("once"), "{once}");
+
+    // What a routine can follow, and an event from outside by hand.
+    let listed = text(home, &["trigger", "list"]);
+    assert!(listed.contains("schedule	every <length> | @every <length>	") && listed.contains("external	on github.pr_opened"), "{listed}");
+    let waits = json(home, &["routine", "create", "ada", "Look at it", "--when", "on github.pr_opened repo=me/app", "--debounce", "10s", "--no-fresh"]);
+    assert_eq!((&waits["routine"]["trigger"]["debounce_s"], &waits["routine"]["cooldown_s"]), (&json!(10), &json!(60)), "{waits}");
+    let event = ["trigger", "emit", "github", "pr_opened", "--id", "pr-17", "--json", r#"{"repo":"me/app","title":"Fix the build"}"#];
+    let recorded = text(home, &event);
+    assert!(recorded.starts_with("recorded ") && recorded.contains("\tfor "), "{recorded}");
+    assert_eq!(text(home, &event), "known already; nothing was recorded\n");
+    assert_eq!(json(home, &["trigger", "emit", "github", "pr_opened", "--json", "no"])["code"], "usage");
+    assert_eq!(json(home, &["trigger", "explode"])["code"], "usage");
+    assert!(text(home, &["routine", "change", id, "--delete"]).starts_with("deleted r-"));
+}
+
+#[test]
 fn how_far_a_bot_goes_and_the_look_at_everything_from_the_command_line() {
     let (tmp, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let home = tmp.path();

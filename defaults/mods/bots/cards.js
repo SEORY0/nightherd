@@ -4,6 +4,7 @@
 // nothing a card says is run. `host` is the Bots view, `ui` is what gpui gives.
 
 import { card as raised, edge, lit } from "./look.js";
+import { STATE_WORDS, delivery, triggerSaid } from "./routines.js";
 import { isOpen } from "./subagents.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -48,6 +49,45 @@ export function cardOf(card) {
     default:
       return null;
   }
+}
+
+/** What the person can do about a routine from its card, by the daemon's word for it. Nothing else on a card is done. */
+export const ROUTINE_ACTIONS = { approve: "Turn on", pause: "Pause", resume: "Resume", delete: "Delete" };
+
+/**
+ * The card of a routine that a bot made in a chat, as the daemon keeps it there (`routine-<id>`): only what such a card has,
+ * and only the actions this window knows. Null for what is none.
+ */
+export function routineOf(body) {
+  if (!body || typeof body !== "object" || body.type !== "routine" || typeof body.routine !== "string" || !body.routine) return null;
+  const count = (value) => (Number.isInteger(value) && value >= 0 ? value : null), trigger = body.trigger && typeof body.trigger === "object" && !Array.isArray(body.trigger) ? body.trigger : null;
+  return {
+    id: body.routine, bot: text(body.bot, 64), name: text(body.name, 200) || "A routine", when: text(body.when, 300), state: text(body.state, 40) || "active",
+    quiet: Boolean(body.quiet), fresh: Boolean(body.fresh), to: text(body.deliver_to, 80) || "dm", next: text(body.next_at, 40) || null, until: text(body.expires_at, 40) || null,
+    most: count(body.max_runs), left: count(body.runs_left), follows: triggerSaid(trigger ? { kind: text(trigger.kind, 80), filter: trigger.filter && typeof trigger.filter === "object" ? trigger.filter : {} } : null).slice(0, 300),
+    // That it runs a script of its own is said. The script is on its page, where it is read before it is accepted.
+    check: Boolean(body.check), warning: text(body.warning, 500),
+    actions: (Array.isArray(body.actions) ? body.actions : []).filter((action, i, all) => Object.hasOwn(ROUTINE_ACTIONS, action) && all.indexOf(action) === i),
+  };
+}
+
+/** A routine's card in words: its state beside its name, what it is, and what the buttons say. `rooms` are those the window knows, for their names. */
+export function routineSaid(one, rooms = []) {
+  const state = one.state === "deleted" ? "Deleted" : STATE_WORDS[one.state] ?? one.state, gone = one.state === "deleted", over = one.state === "completed";
+  const runs = one.most === null ? "" : over || one.left === 0 ? `had its ${one.most === 1 ? "one run" : `${one.most} runs`}` : one.most === 1 ? "runs once" : `${one.left ?? one.most} of ${one.most} runs left`;
+  const lines = gone ? [] : [
+    [one.when, one.follows && !one.when.includes(one.follows.split(" · ")[0]) ? `follows ${one.follows}` : ""].filter(Boolean).join(" · "),
+    [runs, one.until ? `${over ? "ended" : "until"} ${one.until}` : "", !runs && !one.until ? "until you stop it" : "", one.fresh ? "new session each time" : "in the bot's own session",
+      one.quiet ? "quiet when nothing is new" : "reports every time", delivery(one.to, rooms) || "reports in its bot's chat"].filter(Boolean).join(" · "),
+  ].filter(Boolean);
+  const buttons = one.actions.map((action) => ({
+    action,
+    // One with a script of its own is accepted where the script can be read.
+    label: action === "approve" && one.check ? "Review" : action === "delete" && one.state === "proposed" ? "Decline" : ROUTINE_ACTIONS[action],
+    review: action === "approve" && one.check, primary: action === "approve",
+  }));
+  const notes = gone ? [] : [one.state === "proposed" ? "It does nothing until you turn it on." : "", one.check ? "It also runs a shell script on your machine: read it before you turn it on." : "", one.warning ? `Look closely: ${one.warning}` : ""].filter(Boolean);
+  return { state, lines, notes, buttons, gone, bad: Boolean(one.warning) };
 }
 
 /** A card in one line, for where only words fit and for what is copied. */

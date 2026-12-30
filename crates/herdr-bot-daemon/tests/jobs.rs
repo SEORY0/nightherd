@@ -698,3 +698,45 @@ fn a_subagent_that_the_daemon_left_behind_is_over_and_its_bot_hears_of_it() {
     fakes.service().tend(&waiting).unwrap();
     assert_eq!(fakes.over(&waiting)["report"], "Hello");
 }
+
+// Phase 24: a routine's run in a session of its own
+
+#[test]
+fn a_routines_run_of_its_own_goes_through_the_adapter_and_is_reported() {
+    let fakes = Fakes::new();
+    fakes.ok("bot.create", json!({"id": "a"}));
+    // Quiet and in a session of its own, as a routine is unless said otherwise.
+    let made = fakes.ok("routine.create", json!({"bot": "a", "prompt": "Look at the news", "when": "every 1h", "retries": 0}));
+    let routine = &made["routine"];
+    assert_eq!((&routine["fresh"], &routine["quiet"]), (&json!(true), &json!(true)), "{routine}");
+    let id = routine["id"].as_str().unwrap().to_owned();
+    // The daemon's look, and the step of each run it began.
+    let tick = || {
+        for run in fakes.service().routine_tick() {
+            let _ = fakes.service().step_run(&run);
+        }
+    };
+    fakes.advance(60 * 60 * 1000);
+    tick();
+    let last = || fakes.ok("routine.show", json!({"id": id}))["runs"].as_array().unwrap().first().cloned().unwrap();
+    let task = last()["task"].as_str().unwrap_or_else(|| panic!("no session of its own: {}", last())).to_owned();
+    fakes.service().tend(&task).unwrap();
+    let shown = fakes.task(&task);
+    assert_eq!(shown["driver"], "structured", "{shown}");
+    assert_eq!(fakes.over(&task)["report"], "Hello");
+    fakes.until("the end of the run", || {
+        tick();
+        last()["state"] == "done"
+    });
+    // No terminal was opened, and the bot's own session was not asked.
+    assert!(fakes.core.state().terminals.is_empty());
+    let run = last();
+    assert_eq!((&run["answer"], &run["delivered_to"]), (&json!("Hello"), &json!("dm")), "{run}");
+    // What it was sent is the routine's brief, said to be a run.
+    let sent = fakes.log().into_iter().map(|line| line.to_string()).collect::<String>();
+    assert!(sent.contains("# Routine run:") && sent.contains("Look at the news"), "{sent}");
+    assert!(sent.contains("no standing permission to send"), "{sent}");
+    // The report is in the chat of the bot, once.
+    let told: Vec<Value> = fakes.chat("a").into_iter().filter(|entry| entry.to_string().contains("Hello")).collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+}

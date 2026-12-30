@@ -699,7 +699,7 @@ fn routines_can_report_to_a_channel() {
     let a = rig.bot("a", json!({}));
     rig.connect();
     rig.link(json!({"bot": "a", "notices": true}));
-    let id = rig.ok("routine.create", json!({"bot": "a", "prompt": "Sum up", "when": "every 1h", "name": "Summary"}))["routine"]["id"].clone();
+    let id = rig.ok("routine.create", json!({"bot": "a", "prompt": "Sum up", "when": "every 1h", "name": "Summary", "fresh": false, "quiet": false}))["routine"]["id"].clone();
     let tick = || {
         for run in rig.service().routine_tick() {
             rig.service().step_run(&run).unwrap();

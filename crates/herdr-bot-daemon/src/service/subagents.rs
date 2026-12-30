@@ -156,6 +156,9 @@ impl Service {
         let known_harness = !to_cloud && config.command.is_none() && is_known_harness(&config.harness);
         // What a bot starts belongs to the turn it is at.
         let at = by_bot.then(|| self.active_turn(&bot)).flatten();
+        // Started in the run of a routine, it is part of that run: nobody is
+        // there, and it changes nothing outside without the person's yes.
+        let from_routine = by_bot && self.turn_now(&bot).1;
         let mut store = self.store();
         let parent = self.started_from(&mut store, &bot, at)?;
         // Where the work it belongs to began. One that the person started is its own beginning.
@@ -199,6 +202,7 @@ impl Service {
             report: None,
             error: None,
             run: None,
+            from_routine,
             tell: false,
             message_id: None,
             cleaned: false,

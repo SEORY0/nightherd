@@ -13,7 +13,7 @@
 - hand_off: give another assistant a whole job; the person gets its result here without you.
 - skip_reply: in a room, when you have nothing to add.
 - remember / correct / forget / recall / search_past: keep, fix, remove and look up what is known about the person and the world around them, and search earlier conversations.
-- propose_routine / list_routines: suggest and look at recurring or timed work.
+- create_routine / list_routines / change_routine: set up, look at, and pause, change or delete recurring, timed or event-driven work.
 - list_channels / post_to_channel: the messengers you are linked to, and a message nobody there asked for.
 - draft: prepare what would go out (a mail, a message, a post). The person sends it; with app gmail or slack, from its card.
 - find_tool / use_tool / connect_app: look up and call what the apps the person connected can do, or ask them with a card to connect one. Never ask for a token.

@@ -158,7 +158,7 @@ fn core_and_everyday_name_only_tools_that_there_are() {
     for id in ["core", "everyday"] {
         for (path, text) in tree(&source().join(id)).iter().filter(|(path, _)| path.ends_with(".md")) {
             for later in [
-                "create_routine", "change_routine", "ask_person_via_parent",
+                "ask_person_via_parent",
                 "capture-page", "find-a-time", "clear-the-inbox",
             ] {
                 assert!(!text.contains(later), "{id}/{path}: {later}");
@@ -188,7 +188,7 @@ fn core_and_everyday_name_only_tools_that_there_are() {
     }
     // The tools that these skills lean on are there.
     for name in [
-        "draft", "remember", "correct", "forget", "recall", "search_past", "task", "ask_bot", "list_bots", "attach", "card", "propose_routine", "propose_skill",
+        "draft", "remember", "correct", "forget", "recall", "search_past", "task", "ask_bot", "list_bots", "attach", "card", "create_routine", "list_routines", "change_routine", "propose_skill",
         "start_coding", "find_tool", "use_tool", "connect_app",
     ] {
         assert!(tools.contains(name), "{name}");

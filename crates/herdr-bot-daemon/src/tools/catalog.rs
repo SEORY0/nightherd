@@ -28,6 +28,9 @@ pub const REACT: &str = "react";
 pub const FIND_TOOL: &str = "find_tool";
 pub const USE_TOOL: &str = "use_tool";
 pub const CONNECT_APP: &str = "connect_app";
+/// Tools under a name from before, which still work when called and are no
+/// longer shown: `create_routine` took the place of `propose_routine`.
+pub const EARLIER: [&str; 1] = ["propose_routine"];
 /// The tools whose outcome is in the chat itself.
 pub const SHOWS_ITSELF: [&str; 4] = [SAY, ATTACH, CARD, REACT];
 /// Where a fact belongs (see `memory::Category`).
@@ -270,28 +273,83 @@ pub fn all() -> Vec<Tool> {
             &["query"],
         ),
         tool(
+            "create_routine",
+            "Set up something you do by yourself: at certain times, once at a time, or when something happens. It is on at once, and the \
+             person sees a card of it here where they can pause or delete it; one with a check, or that needs an app you do not have, \
+             waits for them to accept it. Only in a turn that the person began themselves. Each time, the prompt is all a run knows.",
+            json!({
+                "name": text("What it is about, in a few words"),
+                "prompt": text(
+                    "What to do each time, as a whole brief: a run starts in a new session and knows nothing of this conversation. \
+                     Say what to look at, what counts as new, and what the result should be"
+                ),
+                "when": text(
+                    "Repeating: \"every 30m\", \"09:00\", \"weekdays 09:00\", \"mon,wed 18:00\" or cron (\"0 9 * * 1-5\"). Once: \
+                     \"at 2026-12-31 09:00\", \"at 09:00\" or \"in 20m\". When something happens: \"on slack.message in #releases\", \
+                     \"on github.pr_opened repo=me/app\", \"on mail.received from=@bank.com\", \"on webhook deploy\", or in a terminal: \
+                     \"on done of <bot>\", also blocked, error, exited, or \"on label <key>=<value>\""
+                ),
+                "time_zone": text("Such as Asia/Seoul, if not this machine's"),
+                "expires_at": text("When it is over, for one that should not go on for good: \"2026-12-31\" or \"2026-12-31 18:00\""),
+                "max_runs": { "type": "integer", "description": "After so many runs it is over. A single time has one" },
+                "deliver_to": text(
+                    "Where its reports go: \"dm\" (your chat with the person, the default), \"origin\" (the conversation this is asked \
+                     in) or \"room:<id>\""
+                ),
+                "quiet": { "type": "boolean", "description": "Say nothing to the person when nothing is new. On unless you say false" },
+                "fresh": { "type": "boolean", "description": "In a new session each time instead of this one. On unless you say false" },
+                "check": text(
+                    "A shell script asked first, which costs nothing: exit code 0 to go on (the run sees what it printed), 1 for \
+                     nothing to do. With it the routine waits for the person to accept it"
+                ),
+                "apps": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Connected apps that its runs need, by id. One that is not turned on for you makes it wait for the person",
+                },
+            }),
+            &["name", "prompt", "when"],
+        ),
+        tool(
+            "list_routines",
+            "Your routines: each with its id, state, when it runs or what it waits for, its next run, whether it ends by itself, \
+             whether it is quiet and fresh, where its reports go, and how its last run ended.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "change_routine",
+            "Pause, resume, change or delete one of your routines, when the person asks for it. Only in a turn that the person began \
+             themselves. Say an action, or what should be different.",
+            json!({
+                "id": text("Its id, as list_routines has it"),
+                "action": { "type": "string", "enum": ["pause", "resume", "delete"], "description": "Leave out to change its settings" },
+                "name": text("What it is about, in a few words"),
+                "prompt": text("What to do each time, as a whole brief"),
+                "when": text("As for create_routine"),
+                "time_zone": text("Such as Asia/Seoul"),
+                "expires_at": text("When it is over; empty for never"),
+                "max_runs": { "type": "integer", "description": "After so many runs it is over; 0 for no such end" },
+                "deliver_to": text("\"dm\", \"origin\" or \"room:<id>\""),
+                "quiet": { "type": "boolean", "description": "Say nothing to the person when nothing is new" },
+                "fresh": { "type": "boolean", "description": "In a new session each time" },
+                "notify": { "type": "boolean", "description": "Whether the person's screen says how each run ended" },
+            }),
+            &["id"],
+        ),
+        tool(
             "propose_routine",
-            "Suggest something you should do by yourself at certain times, or when something happens in another terminal. Nothing \
-             happens until the person accepts it. Each time, you get the prompt as a message.",
+            "The earlier name of create_routine, for a routine that does nothing until the person accepts it. Use create_routine.",
             json!({
                 "name": text("What it is about, in a few words"),
                 "prompt": text("What to do each time. Say all it needs: the conversation may be long gone by then"),
-                "when": text(
-                    "\"every 30m\", \"09:00\", \"weekdays 09:00\", \"mon,wed 18:00\" or cron (\"0 9 * * 1-5\"); or an event: \
-                     \"on done of <bot>\", also blocked, error, exited, or \"on label <key>=<value>\""
-                ),
+                "when": text("As for create_routine"),
                 "time_zone": text("Such as Asia/Seoul, if not this machine's"),
                 "check": text("A shell script asked first, which costs nothing: exit code 0 to go on (you see what it printed), 1 for nothing to do"),
                 "fresh": { "type": "boolean", "description": "In a new session each time instead of this one" },
                 "quiet": { "type": "boolean", "description": "Say nothing to the person when nothing is new" },
             }),
             &["name", "prompt", "when"],
-        ),
-        tool(
-            "list_routines",
-            "Your routines, with their state and last run.",
-            json!({}),
-            &[],
         ),
         tool(
             "list_channels",
@@ -449,7 +507,7 @@ pub fn find(name: &str) -> Option<Tool> {
 /// The list as MCP gives it. `reply` is whether the bot has to hand in its
 /// answers itself.
 pub fn listed(coding: bool, reply: bool) -> Value {
-    let shown = all().into_iter().filter(|tool| reply || tool.name != REPLY);
+    let shown = all().into_iter().filter(|tool| (reply || tool.name != REPLY) && !EARLIER.contains(&tool.name));
     shown.map(|tool| tool.listed(coding)).collect()
 }
 
@@ -563,6 +621,29 @@ pub fn request(tool: &str, given: &Value, bot: &str) -> Option<Request> {
             ]
             .map(|name| (name, name));
             pass(Request::new("routine.propose").with("bot", bot), &names)
+        }
+        "create_routine" => {
+            let names = [
+                "name", "prompt", "when", "time_zone", "expires_at", "max_runs", "deliver_to", "quiet", "fresh", "check", "apps",
+            ]
+            .map(|name| (name, name));
+            // Named here, so a call that is made twice makes one routine.
+            let key = new_message_id(time::now_ms());
+            pass(Request::new("routine.create").with("bot", bot).with("client_id", key), &names)
+        }
+        "change_routine" => {
+            let names = [
+                "id", "action", "name", "prompt", "when", "time_zone", "expires_at", "max_runs", "deliver_to", "quiet", "fresh", "notify",
+            ]
+            .map(|name| (name, name));
+            let mut request = pass(Request::new("routine.change"), &names);
+            // Said empty, or as 0, they are taken away: a field left out stays.
+            for name in ["expires_at", "max_runs"] {
+                if given.get(name).is_some_and(Value::is_null) {
+                    request = request.with(name, Value::Null);
+                }
+            }
+            request
         }
         "list_routines" => Request::new("routine.list").with("bot", bot),
         // Each as the bot, also when the person runs it for one: by what
@@ -791,6 +872,36 @@ pub fn said(tool: &str, body: &Value, bot: &str) -> String {
             "Started subagent {}. Its report will reach you as a message when it is over; go on with something else or end your turn.",
             word(&body["task"]["id"])
         ),
+        "create_routine" if body["routine"]["state"] == "proposed" => format!(
+            "Made as {}, but it does nothing until the person accepts it: {}. They see a card of it in the chat; tell them in a line \
+             what it is for and why it waits.",
+            word(&body["routine"]["id"]),
+            body["waits_for"].as_str().unwrap_or("it needs their word")
+        ),
+        "create_routine" => {
+            let routine = &body["routine"];
+            let next = match routine["next_at"].as_str() {
+                Some(next) => format!(" Its next run: {next}."),
+                None => String::new(),
+            };
+            format!(
+                "{} as {}: {} ({}).{next} The person sees a card of it in the chat, where they can pause or delete it. Tell them in a \
+                 line what will run and when.",
+                if body["duplicate"] == true { "It is there already" } else { "It is on" },
+                word(&routine["id"]),
+                word(&routine["name"]),
+                word(&routine["when"]),
+            )
+        }
+        "change_routine" if body["deleted"].is_string() => format!("Deleted {}.", word(&body["deleted"])),
+        "change_routine" => format!("Done. It is now:\n{}", routine_line(&body["routine"])),
+        "list_routines" => {
+            let lines: Vec<_> = items(&body["routines"]).map(routine_line).collect();
+            match lines.is_empty() {
+                true => "You have no routines.".into(),
+                false => lines.join("\n"),
+            }
+        }
         "propose_routine" if body["routine"]["state"] == "proposed" => {
             format!(
                 "Suggested as {}. It does nothing until the person accepts it; tell them what it is for.",
@@ -892,6 +1003,40 @@ pub fn said(tool: &str, body: &Value, bot: &str) -> String {
         REPLY => "Taken as your answer for this turn. End your turn now, without saying it again.".into(),
         _ => format!("{body:#}"),
     }
+}
+
+/// A routine as its bot reads it, in one line.
+fn routine_line(routine: &Value) -> String {
+    let mut parts = vec![
+        word(&routine["id"]).to_owned(),
+        word(&routine["state"]).to_owned(),
+        format!("{} ({})", word(&routine["when"]), word(&routine["time_zone"])),
+        format!("{:?}", word(&routine["name"])),
+    ];
+    if let Some(next) = routine["next_at"].as_str() {
+        parts.push(format!("next {next}"));
+    }
+    let mut ends = Vec::new();
+    if let Some(left) = routine["runs_left"].as_u64() {
+        ends.push(format!("{left} of {} runs left", routine["max_runs"]));
+    }
+    if let Some(at) = routine["expires_at"].as_str() {
+        ends.push(format!("until {at}"));
+    }
+    parts.push(if ends.is_empty() { "goes on for good".into() } else { ends.join(", ") });
+    let flag = |name: &str| if routine[name] == true { name.to_owned() } else { format!("not {name}") };
+    parts.push(format!("{}, {}", flag("quiet"), flag("fresh")));
+    parts.push(format!("reports to {}", routine["deliver_to"].as_str().unwrap_or("dm")));
+    let last = &routine["last_run"];
+    parts.push(match last["state"].as_str() {
+        Some(state) => {
+            let more = if last["nothing_new"] == true { ", nothing new" } else { "" };
+            let error = last["error"].as_str().map(|error| format!(": {}", error.lines().next().unwrap_or_default())).unwrap_or_default();
+            format!("last run {} {state}{more}{error}", word(&last["due_at"]))
+        }
+        None => "no run yet".into(),
+    });
+    parts.join("\t")
 }
 
 /// What `find_tool` found, as a bot reads it.
@@ -1013,7 +1158,9 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let (before, after) = (quiet(false), quiet(true));
-        assert_eq!(before.len(), replies::unasked(false).count());
+        // One that goes by an earlier name needs no question either, and is not listed.
+        assert_eq!(before.len(), replies::unasked(false).filter(|name| !EARLIER.contains(name)).count());
+        assert!(find("propose_routine").is_some() && !before.iter().any(|name| name == "propose_routine"));
         let asks = ["task", "start_coding", "stop_subagent"];
         assert!(before.iter().any(|name| name == "ask_person"));
         assert!(before.iter().any(|name| name == REPLY));

@@ -220,6 +220,8 @@ function itemOf(line, entry, bot) {
     }
     // A job that the bot handed to a subagent or to the coding agent: one card that follows it from its start to its report.
     if (body.type === "job") return { ...base, job: jobOf(id, body) };
+    // A routine that the bot made where the person asked for it: one card that follows it, with what can be done about it (`routine-<id>`).
+    if (body.type === "routine" && typeof body.routine === "string") return { ...base, routine: body };
     if (body.type === "notice") return { ...base, kind: "notice", from: bot, to: "user", text: body.text ?? "", outgoing: true };
     return { ...told(entry, bot, base), from: "herdr" };
   }
@@ -275,6 +277,10 @@ export function inRoom(messages, entries) {
       message_id: entry.id, entry: entry.id, created_at: entry.at, from: entry.author.slice(4), text: entry.body?.text ?? "", attachments: entry.body?.attachments ?? [],
       card: entry.kind === "card" ? entry.body?.card ?? {} : undefined, reactions: entry.body?.reactions ?? [], targets: [], hop: 0, shown: true,
     }));
+  // The card of a routine that a bot made there is the daemon's, and follows the routine.
+  const routines = entries.filter((entry) => entry.kind === "system" && entry.body?.type === "routine" && typeof entry.body.routine === "string" && !(Date.parse(entry.at) < page))
+    .map((entry) => ({ message_id: entry.id, created_at: entry.at, from: entry.body.bot ?? "", text: "", routine: entry.body, targets: [], hop: 0, shown: true }));
+  shown.push(...routines);
   const time = (one) => Date.parse(one.created_at) || 0;
   return [...list, ...shown].map((one, i) => ({ one, i })).sort((a, b) => time(a.one) - time(b.one) || a.i - b.i).map(({ one }) => one);
 }

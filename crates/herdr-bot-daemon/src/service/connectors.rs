@@ -1349,8 +1349,14 @@ impl Service {
         let summary = format!("{name} ({}) with {}", grade.word(), keys(&args));
         // The person's own yes to this very call, at a card.
         let mut by_person = false;
+        // The run of a routine has no standing permission to change anything outside.
+        let in_run = match &job {
+            // Also a subagent that the bot started in such a run.
+            Some(job) => job.in_routine(),
+            None => self.turn_now(bot).1,
+        };
         match self.connector_step(
-            &config, &plugin, tool, &args, grade, confirmed, outside, &turn,
+            &config, &plugin, tool, &args, grade, confirmed, outside, &turn, in_run,
         ) {
             Step::Run => {}
             Step::Refuse(code, why) => return refuse(code, why),
@@ -1412,6 +1418,7 @@ impl Service {
         confirmed: bool,
         outside: bool,
         turn: &Option<String>,
+        in_run: bool,
     ) -> Step {
         let bot = config.id.as_str();
         let app = &plugin.manifest.name;
@@ -1491,6 +1498,20 @@ impl Service {
             (Grade::Destroy, _) => {
                 let reason =
                     format!("{tool} of {app} cannot be taken back. That always waits for you.");
+                noted("asked", "fixed", &reason);
+                Step::Ask {
+                    by: "fixed",
+                    reason,
+                    rule: None,
+                }
+            }
+            // A routine runs by itself, with nobody there: no rule and no
+            // review lets it change something outside. It prepares a draft,
+            // or the person says yes to this very call.
+            (_, _) if in_run => {
+                let reason = format!(
+                    "A routine runs by itself and has no standing permission to change anything in {app}, so {tool} waits for you."
+                );
                 noted("asked", "fixed", &reason);
                 Step::Ask {
                     by: "fixed",
