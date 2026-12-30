@@ -9,8 +9,11 @@
 //!
 //! What waits in a channel's outbox (see `channels::store`) is a draft too, of
 //! kind `channel`: [`of_outgoing`] shows it as one, and the same commands
-//! settle it. Other kinds have nothing that delivers them yet: the person
-//! sends such a draft themselves and marks it as done. Connectors come later.
+//! settle it. A draft that names a connected app ([`Link`]: a mail for Gmail,
+//! a message for Slack) is sent by the daemon with that app's tool when the
+//! person sends it, as they last changed it. Other drafts have nothing that
+//! delivers them: the person sends such a draft themselves and marks it as
+//! done.
 //!
 //! Every draft of a bot is an entry of kind `draft` in that bot's timeline,
 //! under the draft's own id, and is updated there as it changes.
@@ -42,7 +45,8 @@ const KEPT: usize = 500;
 pub enum DraftState {
     /// For the person to send, change or discard.
     Pending,
-    /// On its way. Only a channel's.
+    /// On its way. A draft that is found so when the file is opened was
+    /// on its way when the daemon ended: it is `unsure` then.
     Sending,
     Sent,
     Discarded,
@@ -99,8 +103,22 @@ pub struct Draft {
     /// The person was told that it waits for them.
     #[serde(default)]
     pub told: bool,
+    /// The connected app that sends it, if one does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector: Option<Link>,
     pub created: String,
     pub updated: String,
+}
+
+/// How a draft goes out through a connected app: which plugin, which of its
+/// tools, and what that tool is given beside the draft's own target, title
+/// and body. Never a secret: the app's token is in the vault.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Link {
+    pub plugin: String,
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub args: Map<String, Value>,
 }
 
 /// What somebody asks to be drafted.
@@ -114,6 +132,7 @@ pub struct NewDraft {
     pub body: String,
     pub warning: Option<String>,
     pub turn: Option<String>,
+    pub connector: Option<Link>,
 }
 
 pub struct Drafts {
@@ -139,6 +158,15 @@ impl Drafts {
             timeline,
         };
         all.compact(lines)?;
+        // What was on its way when the daemon ended may have gone out.
+        let on_the_way = |draft: &&Draft| draft.state == DraftState::Sending;
+        let stuck: Vec<String> = all.drafts.values().filter(on_the_way).map(|draft| draft.id.clone()).collect();
+        for id in stuck {
+            all.change(&id, time::now_ms(), |draft| {
+                draft.state = DraftState::Unsure;
+                draft.outcome = Some("Nightherd ended while it was being sent".into());
+            })?;
+        }
         Ok(all)
     }
 
@@ -213,6 +241,7 @@ impl Drafts {
             outcome: None,
             turn: new.turn,
             told: false,
+            connector: new.connector,
             created: at.clone(),
             updated: at.clone(),
         };
@@ -316,6 +345,7 @@ pub fn of_outgoing(out: &Outgoing) -> Draft {
         outcome: out.error.clone(),
         turn: None,
         told: out.told,
+        connector: None,
         created: out.created_at.clone(),
         updated: out.updated_at.clone(),
     }
@@ -331,6 +361,10 @@ pub fn entry_body(draft: &Draft) -> Map<String, Value> {
     let mut body = body.as_object().cloned().unwrap_or_default();
     if cut {
         body.insert("text_clipped".into(), json!(true));
+    }
+    // The app that sends it when the person does.
+    if let Some(link) = &draft.connector {
+        body.insert("via".into(), json!(link.plugin));
     }
     body
 }

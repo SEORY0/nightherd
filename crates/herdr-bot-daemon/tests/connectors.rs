@@ -1883,11 +1883,24 @@ fn the_person_connects_a_server_from_the_command_line_and_a_bot_has_its_tools_bo
         "{connected}"
     );
     let list = ok(&["connector", "list"], "");
+    let first = list.lines().next().unwrap();
     assert!(
-        list.starts_with("notes\tNotes\tstdio\t")
-            && list.ends_with("\t12 tools, 12 not graded\tfor ada\tconnected\n"),
+        first.starts_with("notes\tNotes\tstdio\t")
+            && first.ends_with("\t12 tools, 12 not graded\tfor ada\tconnected"),
         "{list}"
     );
+    // After the person's own: the apps that come with Nightherd, there to connect.
+    let builtin: Vec<&str> = list
+        .lines()
+        .skip(1)
+        .map(|line| line.split('\t').next().unwrap())
+        .collect();
+    assert_eq!(
+        builtin,
+        ["gmail", "calendar", "drive", "notion", "github", "slack"],
+        "{list}"
+    );
+    assert!(list.lines().skip(1).all(|line| line.contains("not connected")));
     let tools = ok(&["connector", "tools", "notes"], "");
     assert!(
         tools.starts_with("search\task (not graded)\tthe server says: read\tSearch the notes.\n")
@@ -2008,7 +2021,9 @@ fn the_person_connects_a_server_from_the_command_line_and_a_bot_has_its_tools_bo
     let gone = ok(&["connector", "disconnect", "notes"], "");
     assert!(gone.contains("connector.notes.token"), "{gone}");
     ok(&["connector", "remove", "notes"], "");
-    assert!(ok(&["connector", "list"], "").starts_with("no plugins"));
+    // Nothing is installed any more: only what comes with Nightherd is named.
+    let left = ok(&["connector", "list"], "");
+    assert!(!left.contains("notes") && left.lines().all(|line| line.contains("comes with Nightherd")), "{left}");
 
     // The token was the program's alone: in nothing that was printed, and in no file but the vault's.
     for text in said.borrow().iter() {

@@ -3,15 +3,20 @@
 //!
 //! A token never passes the daemon or a command line: this reads it from
 //! standard input, or from a handoff, and puts it into the vault itself.
+//! The same for the client ID and secret of an app that signs in with the
+//! browser. The tokens of such a sign-in the daemon gets itself, from the
+//! service, and puts into the vault.
 
 use super::*;
-use herdr_bot_daemon::connectors::secret_name;
+use herdr_bot_daemon::connectors::{builtin, secret_name};
 use herdr_bot_daemon::vault::{Choice, Vault};
 
 pub(super) const HELP: &str = "\
 Connected apps and MCP servers (yours alone; a bot is refused)
   connector list            the plugins there are: whether each is connected, how
-                            many tools it has, and which bots have it
+                            many tools it has, and which bots have it; and the
+                            apps that come with Nightherd and are there to
+                            connect: gmail, calendar, drive, notion, github, slack
   connector show <id>
   connector add <id> --url <url>
   connector add <id> -- <program> <args>...
@@ -44,6 +49,26 @@ Connected apps and MCP servers (yours alone; a bot is refused)
                             connector enable
       [--token]             read a new token although one is stored
       [--handoff <id>]      take the token from a handoff instead
+                            An app that comes with Nightherd connects so:
+                            github takes a personal access token, as above.
+                            notion, gmail, calendar, drive and slack are signed
+                            in to in your browser: its address is printed and
+                            opened, and the daemon (which has to be running)
+                            listens on this machine until the browser comes
+                            back, ten minutes at most. Tokens go to the vault
+                            and are renewed by the daemon. gmail, calendar,
+                            drive (one Google Cloud client for the three) and
+                            slack (a Slack app of yours) first ask for the
+                            client ID and secret of a client that you made:
+                            connector show <id> says how
+      [--no-browser]        only print the address
+      [--port <n>]          listen there for the browser (slack: 43917, which
+                            the Slack app names as http://localhost:43917/callback)
+      [--client]            ask for the client ID and secret again
+  connector client <id>     store the client ID and secret for such an app:
+                            two lines on standard input, the ID and the secret
+                            (no second line for a Slack app with PKCE, which
+                            has none to give)
   connector disconnect <id> sign out: its tools are offered to nobody, and its
                             secrets leave the vault
       [--keep-secrets]      leave them there
@@ -70,8 +95,86 @@ Connected apps and MCP servers (yours alone; a bot is refused)
                             it takes (- reads standard input)
 ";
 
+/// Reads the client ID and the client secret of an app of the person's
+/// and puts them into the vault: two lines of standard input, or two
+/// questions at a terminal. No secret for a public client.
+fn store_client(context: &Context, id: &str, name: &str) -> Result<()> {
+    use std::io::IsTerminal;
+    context.ask(&by_caller(Request::new("person.may")))?;
+    let (client, secret) = match std::io::stdin().is_terminal() {
+        true => (
+            safety::secret(&format!("client ID for {name}: "))?,
+            safety::secret(&format!("client secret for {name} (empty if it has none): "))?,
+        ),
+        false => {
+            let all = safety::secret("")?;
+            let mut lines = all.lines().map(str::trim);
+            let client = lines.next().unwrap_or_default().to_owned();
+            (client, lines.next().unwrap_or_default().to_owned())
+        }
+    };
+    if client.is_empty() {
+        return Err(failed("invalid", "no client ID on standard input"));
+    }
+    let (id_name, secret_name) = builtin::client_names(id);
+    let vault = Vault::new(&context.home, Choice::Auto);
+    vault.set(&id_name, &client).map_err(|e| failed("vault", e))?;
+    context.ask(&by_caller(Request::new("vault.note").with("name", id_name.as_str())))?;
+    match secret.is_empty() {
+        true => drop(vault.delete(&secret_name).map_err(|e| failed("vault", e))?),
+        false => {
+            vault.set(&secret_name, &secret).map_err(|e| failed("vault", e))?;
+            context.ask(&by_caller(Request::new("vault.note").with("name", secret_name.as_str())))?;
+        }
+    }
+    Ok(())
+}
+
+/// Signs in to an app in the person's browser: prints the address, and
+/// waits until the daemon says how it ended.
+fn sign_in(context: &mut Context, id: &str, args: &Args) -> Result<()> {
+    let mut request = Request::new("connector.signin").with("id", id).with("open", !args.switch("no-browser"));
+    if let Some(port) = args.value("port") {
+        let Ok(port) = port.parse::<u16>() else {
+            return usage("--port takes a number");
+        };
+        request = request.with("port", port);
+    }
+    let began = context.ask(&by_caller(request))?;
+    // Printed at once, and not as the result: the person needs it now.
+    let how = match began["opened"] == true {
+        true => "Your browser opens this address",
+        false => "Open this address in your browser",
+    };
+    eprintln!("{how} to sign in (this waits for you there, ten minutes at most):\n{}", word(&began["url"]));
+    loop {
+        let request = Request::new("connector.signin.status").with("id", id).with("wait_ms", 15_000);
+        let now = context.ask(&by_caller(request))?;
+        match now["state"].as_str() {
+            Some("pending") if now["signin"] == began["signin"] => {}
+            Some("done") if now["signin"] == began["signin"] => {
+                context.print(now, |body| {
+                    let plugin = &body["plugin"];
+                    let bots: Vec<String> = items(&plugin["bots"]).map(word).collect();
+                    let given = match bots.is_empty() {
+                        true => String::new(),
+                        false => format!("; {} has it", bots.join(", ")),
+                    };
+                    format!("signed in and connected {}: {} tools{given}", word(&plugin["id"]), plugin["tools"])
+                });
+                return Ok(());
+            }
+            Some("failed") if now["signin"] == began["signin"] => {
+                return Err(failed("signin", format!("not signed in: {}", word(&now["problem"]))));
+            }
+            _ => return Err(failed("signin", "another sign-in took this one's place")),
+        }
+    }
+}
+
 fn plugin_line(plugin: &Value) -> String {
     let state = match (plugin["connected"] == true, plugin["problem"].as_str()) {
+        (true, _) if plugin["needs_signin"] == true => "needs a new sign-in: connector connect".to_owned(),
         (true, _) => "connected".to_owned(),
         (false, Some(problem)) => format!("not connected: {problem}"),
         (false, None) => "not connected".to_owned(),
@@ -145,6 +248,14 @@ pub(super) fn run(context: &mut Context, action: &str, args: Vec<String>) -> Res
                         "{}\tcannot be read: {}",
                         word(&problem["id"]),
                         word(&problem["error"])
+                    )
+                }));
+                lines.extend(items(&body["available"]).map(|plugin| {
+                    format!(
+                        "{}\t{}\tcomes with Nightherd; not connected: connector connect {}",
+                        word(&plugin["id"]),
+                        word(&plugin["name"]),
+                        word(&plugin["id"])
                     )
                 }));
                 or_else(lines, "no plugins: add an MCP server with connector add")
@@ -242,11 +353,43 @@ pub(super) fn run(context: &mut Context, action: &str, args: Vec<String>) -> Res
             });
             Ok(())
         }
-        "connect" => {
-            let ([id], args) = plain(context, args, ["id"], &["handoff"], &["token"])?;
+        "client" => {
+            let ([id], _) = plain(context, args, ["id"], &[], &[])?;
             let shown = context.ask(&by_caller(
                 Request::new("connector.show").with("id", id.as_str()),
             ))?;
+            if shown["plugin"]["signin"]["client"]["kind"] != "own" {
+                return Err(failed(
+                    "invalid",
+                    format!("{id} does not sign in with a client of your own"),
+                ));
+            }
+            store_client(context, &id, &word(&shown["plugin"]["name"]))?;
+            context.print(json!({ "id": id }), |_| {
+                format!("stored the client for {id} in the vault; sign in with connector connect {id}")
+            });
+            Ok(())
+        }
+        "connect" => {
+            let ([id], args) = plain(
+                context,
+                args,
+                ["id"],
+                &["handoff", "port"],
+                &["token", "no-browser", "client"],
+            )?;
+            let shown = context.ask(&by_caller(
+                Request::new("connector.show").with("id", id.as_str()),
+            ))?;
+            // An app that is signed in to in the browser.
+            if shown["plugin"]["auth"] == "oauth" {
+                let client = &shown["plugin"]["signin"]["client"];
+                if client["kind"] == "own" && (client["id_stored"] != true || args.switch("client")) {
+                    eprintln!("{}", word(&shown["plugin"]["setup"]));
+                    store_client(context, &id, &word(&shown["plugin"]["name"]))?;
+                }
+                return sign_in(context, &id, &args);
+            }
             let token = secret_name(&id, "token");
             let stored = items(&shown["plugin"]["secrets"])
                 .find(|known| known["name"] == token.as_str())

@@ -34,7 +34,9 @@ Secrets, drafts and the record (yours alone; a bot is refused)
   draft edit <id> [--title <text>] [--target <text>] [--body <text>]
                             change one that waits (--body - reads standard
                             input); of a channel's, only the body
-  draft send <id>           send it. Only a channel's can be sent from here yet
+  draft send <id>           send it: a channel's, or one for a connected app (a
+                            mail with gmail, a message with slack), which that
+                            app then sends once, as you last changed it
       [--again]             also one that may have gone out already (unsure)
   draft done <id>           you sent it yourself: mark it as sent
   draft discard <id>        it is not to be sent

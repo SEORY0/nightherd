@@ -3644,9 +3644,9 @@ and mentioned briefly. The greeting was still answered with the person's project
 ## Phase 22: connectors, the broker
 
 A **plugin** is an app or an MCP server that the person connected, with the tools it has. This part is the daemon's: where plugins
-are kept, a client that speaks MCP to a server, and the **broker**, the one place every call of a plugin's tool passes. The built-in
-connectors (Google, Notion, GitHub, Slack as the person), signing in with OAuth, sending connector drafts, plugin skills and the
-window come in the parts after this one. A server of the person's own, by URL or by command, works now.
+are kept, a client that speaks MCP to a server, and the **broker**, the one place every call of a plugin's tool passes. A server of
+the person's own, by URL or by command, is here; the built-in connectors (Google, Notion, GitHub, Slack as the person), signing in
+with OAuth and sending connector drafts are in the section after this one. Plugin skills and the window come after those.
 
 ### Where a plugin is kept
 
@@ -3767,17 +3767,142 @@ The prompt's tool layer names the three tools and, for a bot with plugins, which
 
 All of the first group are the person's alone: a bot, or a program in its terminal, is refused with `not_allowed`, and it is on
 record. The person may call any tool themselves but a `blocked` one. Error codes: `not_connected`, `missing_secret`, `unauthorized`,
-`unreachable`, `timeout`, `too_large`, `server_error`, `protocol`, `outside`, `waiting`, `denied`, `expired`, `no_backend` (a built-in connector
-that this part does not have yet).
+`unreachable`, `timeout`, `too_large`, `server_error`, `protocol`, `outside`, `waiting`, `denied`, `expired`, `no_backend` (a draft
+of a kind that nothing sends).
 
 ### What this part does not do
 
-- Built-in connectors and OAuth: `auth: oauth` and `kind: builtin` are known to the files and refused when used.
-- Sending a draft through a connector, plugin skills, and the window's pages for all of this.
+- OAuth for a server of the person's own: `auth: oauth` is for the built-in connectors (next section) and refused in
+  `connector add`.
+- Plugin skills, and the window's pages for all of this.
 - A tool connected while a harness runs is not in the list that harness took at its start; `find_tool` and `use_tool` reach it at
   once, and the list is new with the next session.
 - A bot in a terminal whose program asks about tools itself (claude, codex) may be asked there too, before the call reaches the
   broker. The broker's answer is the one that counts.
+
+## Phase 22: built-in connectors, signing in, and sending a draft
+
+Six apps come with Nightherd: `gmail`, `calendar`, `drive`, `notion`, `github`, `slack`. Each is a plugin like any other, reached
+through the service's own remote MCP server and the same broker, so everything in the section above holds for them. What is added:
+their definitions, the sign-in, and the person's Send for a draft.
+
+### The definitions (`connectors/builtin.rs`)
+
+| Id | Server | How the person connects |
+| --- | --- | --- |
+| `gmail`, `calendar`, `drive` | `https://{gmail,calendar,drive}mcp.googleapis.com/mcp/v1` | browser sign-in with an OAuth client of the person's own (Google registers none by itself). One client for the three |
+| `notion` | `https://mcp.notion.com/mcp` | browser sign-in; the daemon finds the endpoints and registers itself (discovery and dynamic client registration) |
+| `github` | `https://api.githubcopilot.com/mcp/` | a personal access token (the server registers no clients, and Nightherd has no GitHub app of its own) |
+| `slack` | `https://mcp.slack.com/mcp` | browser sign-in as the person, with a Slack app of the person's own (client ID; a secret only if the app has one) |
+
+The code is the definition. A built-in has no folder until it is touched: `connector.list` names the untouched ones under
+`available`, and the first write makes `plugin.json` and `connector.json`. `policy.json` holds only what the person changed; the
+grades come from the code each time, so a new version's grades are in force without a migration.
+
+**Grades.** Each known tool has one: looking things up is `read`; the app's own drafts are `draft`; changes inside the person's
+own account that can be undone (a label, an event, a page, a file, a branch) are `write`; what cannot be taken back is `destroy`
+(trash, delete); what reaches other people without being a message (sharing a file, answering an invitation, a comment on an
+issue, merging, a scheduled Slack message, a reaction) is `ask`. **A message that goes out is `send`**: Gmail's `send_message`,
+`reply` and `forward`, and Slack's `slack_send_message`. A tool that the list does not know (the service added it since) is `ask`.
+The person may regrade a tool, but a `send` tool of a built-in takes only `send` or `blocked`, by command and by a hand-edited
+`policy.json` alike, so it is never offered to a bot.
+
+**Slack twice.** The `slack` connector acts as the person, with the person's token (`connector.slack.*` in the vault). A Slack
+channel bot (Phase 7) is a bot user with its own tokens and its own state. Neither reads the other's token, and connecting or
+disconnecting one leaves the other as it was.
+
+### Signing in (`connectors/oauth.rs`, `service/signin.rs`)
+
+OAuth 2.0 with an authorization code and PKCE (S256), in the person's browser:
+
+1. `connector.signin` (the person only) makes a verifier and a `state` from the system's random source, listens on `127.0.0.1`
+   (and `::1` where there is one) on a free port, or on the one the connector needs, and answers with the address to open. It
+   opens the browser itself unless `open` is false or `NIGHTHERD_NO_BROWSER` is set; the CLI prints the address either way.
+2. For `notion` it first reads the server's protected-resource metadata (RFC 9728), then the authorization server's (RFC 8414, or
+   OpenID's), and registers a public client for this redirect (RFC 7591), anew for each sign-in since the port differs. The
+   client it got is kept (`connector.notion.client_id` in the vault) because renewing needs it. For Google and Slack the
+   endpoints are fixed, and the client is the person's.
+3. The listener is for this one sign-in: it takes `GET /callback` with the right `state` (compared in constant time) and nothing
+   else, answers with a page that repeats nothing it was sent, and closes. It waits ten minutes; `connector.signin.cancel`,
+   disconnecting, a second sign-in, or the daemon stopping ends it sooner.
+4. The code is exchanged at the token endpoint with the verifier (and the client secret, if there is one, in the form:
+   `client_secret_post`). The access token goes to the vault as `connector.<id>.token`, the refresh token as
+   `connector.<id>.refresh`. Then the plugin connects as a bearer plugin does.
+5. `connector.signin.status` says `none`, `pending`, `done` or `failed` (with a code and a plain sentence), and can wait up to 20
+   seconds for a change. The sign-in runs in the daemon, so the daemon has to be running; the CLI waits on this operation.
+
+**Renewing.** `status.json` keeps when the token ends (`signin`: `at`, `expires_at`, `token_endpoint`, `issuer`,
+`needs_signin`), never a token. A minute before that, and once when a server answers `401`, the daemon asks for a new one with
+the refresh token and stores what it gets (a new refresh token replaces the old). When that is refused, or there is no refresh
+token, the plugin is marked `needs_signin`: its tools are offered to nobody, a call answers `needs_signin`, and the person
+signs in again. A failure that says nothing about the token (the network) marks nothing.
+
+**Where a token may go.** Every endpoint that discovery names has to be `https` (or this machine, in tests), without a user or
+password; the token endpoint and the server are the only places a token, a code, a verifier or a secret is sent, redirects are
+not followed, and an answer is at most 256 KiB. What a server says in an error is cut and masked before it is shown. No token,
+code, verifier or client secret is in a state file, a log, the audit, a command line or an error.
+
+**The person's own client.** `connector client <id>` reads the client ID and secret from standard input (or the first
+`connector connect` asks) and stores them itself: `oauth-client.google.id` and `.secret` for the three Google connectors
+together, `connector.slack.client_id` and `.client_secret` for Slack. Disconnecting the last Google connector deletes the Google
+client too. `plugin.setup` in `connector.show` says in a few lines what to make at the service (a "Desktop app" client at
+Google; at Slack an app with PKCE and the redirect `http://localhost:43917/callback`, which is why Slack's sign-in listens on
+that port).
+
+**Endpoints in tests.** `ServiceOptions.connector_endpoints`, or `NIGHTHERD_CONNECTOR_ENDPOINTS` (JSON by connector id:
+`server`, `authorize`, `token`), replaces a built-in's addresses with ones on this machine. Anything that is not a loopback
+address is ignored, so it cannot point a token at another host.
+
+### A question from the server (`connectors/mcp.rs`)
+
+The client now says it can answer form elicitation. It answers yes only when the person themselves decided this very call (their
+Send of a draft, their `connector call`, or their yes on an approval card) and the form asks for nothing but yes-or-no fields;
+otherwise it declines. A bot's own call of a `read` tool never says yes to anything. This is what lets Google's `/mcp/v1` send
+a mail that the person sent.
+
+### A draft that the person sends (`drafts.rs`, `service/drafts.rs`)
+
+A bot prepares a mail or a Slack message in one of two ways, with the same result: the `draft` tool with `app: "gmail"` or
+`"slack"`, or the app's own draft tool (`gmail__create_draft`, `slack__slack_send_message_draft`), which the broker takes over
+instead of calling the server. Either makes a Phase 18 draft with a `connector` link: the plugin, the send tool, and the
+arguments that are not the text (recipients, the thread). Plain text only: a draft with an HTML body, attachments or files is
+refused with a sentence that says so. The link holds no secret. The person edits the draft as any other.
+
+`draft.send` (the person only) for such a draft:
+
+1. The plugin has to be connected and signed in; otherwise `not_connected` or `needs_signin`, and the draft stays `open`.
+2. The draft is marked `sending` on disk, then the send tool is called with the text **as last edited**. A draft that is not
+   `open` is not sent: a second Send answers with what the first one came to.
+3. `sent` when the server said so. `failed` when the server refused or was never reached; the person may send it again.
+   `unsure` when the request went out and no answer came: it may have arrived, so nothing sends it again by itself, and the
+   person decides after looking. A draft found `sending` when the daemon starts (it stopped in between) becomes `unsure`.
+4. The chat entry and the audit record say which app it went through and how it ended, never the text of a token.
+
+### Commands and operations
+
+| Command | Operation | Result |
+| --- | --- | --- |
+| `connector list` | `connector.list` | also `available`: the built-ins that are not connected yet |
+| `connector show <id>` | `connector.show` | also `installed`, `needs_signin`, `signin`, `setup`, `sends` |
+| `connector client <id>` | (the vault) | stores the client ID and secret from standard input |
+| `connector connect <id> [--no-browser] [--port <n>] [--client]` | `connector.signin`, `connector.signin.status` | signs in and connects; `github` takes a token as a bearer plugin does |
+| (stopping it) | `connector.signin.cancel` | `cancelled` |
+| `draft send <id>` | `draft.send` | the `draft`; `not_connected`, `needs_signin`, `send_failed`, `unsure` |
+
+### Tests
+
+`tests/builtin_connectors.rs` runs each flow against a stand-in on `127.0.0.1` that is the MCP server and the authorization
+server in one: discovery, registration and PKCE for Notion; the person's own client, renewal, a refused renewal and the shared
+client for Google; a token for GitHub; the grades and the hidden send tools; a mail draft that reaches the stand-in once (edited
+first, sent twice, refused, unanswered, asked about, disconnected); a draft caught mid-send by a restart; the Slack connector
+beside a Slack channel bot; and the command line with a running daemon. No test speaks to a real service.
+
+### Limits
+
+- Nothing here was run against the real services; the endpoints, scopes and tool names are from their documentation.
+- Scopes are fixed by connector. GitHub connects with a token only.
+- Sign-in needs the daemon running, and a browser on the same machine (the redirect is a loopback address).
+- A draft carries plain text; the apps' own drafts (in Gmail's Drafts folder) are not made.
 
 ## Roadmap
 

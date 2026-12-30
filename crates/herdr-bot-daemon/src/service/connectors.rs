@@ -36,7 +36,7 @@ use crate::config::BotConfig;
 use crate::connectors::mcp::{Client, McpError};
 use crate::connectors::{
     self, Auth, AuthKind, Connector, GRADES, Grade, Kind, Manifest, Plugin, Plugins, Policy,
-    Status, ToolInfo, Transport, Variable, result, secret_name, split_name, tool_name,
+    Status, ToolInfo, Transport, Variable, builtin, result, secret_name, split_name, tool_name,
 };
 use crate::core::{BOT_LABEL, TASK_LABEL};
 use crate::guard;
@@ -119,7 +119,11 @@ type Asked = (String, &'static str);
 #[derive(Default)]
 pub(super) struct Connectors {
     /// Held while a plugin's files, or the plugins of a bot, are read, changed and written.
-    changing: Mutex<()>,
+    pub(super) changing: Mutex<()>,
+    /// The sign-in of each plugin that is under way, or the last that ended (see `signin`).
+    pub(super) signins: Mutex<HashMap<String, Arc<super::signin::Run>>>,
+    /// When the token of a plugin was last renewed.
+    pub(super) renewed: Mutex<HashMap<String, Instant>>,
     /// The servers that are spoken to now, by plugin.
     clients: Mutex<HashMap<String, Arc<Client>>>,
     /// Held per plugin while its server is started, so that two calls start one.
@@ -160,7 +164,7 @@ fn not_found(id: &str) -> ServiceError {
 
 /// A line that can be shown and recorded: one line, with nothing in it that
 /// looks like a secret or is one of the vault's.
-fn shown(text: &str) -> String {
+pub(super) fn shown(text: &str) -> String {
     let line: String = text
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -184,11 +188,11 @@ fn keys(args: &Value) -> String {
 }
 
 impl Service {
-    fn plugins(&self) -> Plugins {
-        Plugins::new(&self.home)
+    pub(super) fn plugins(&self) -> Plugins {
+        Plugins::new(&self.home).with(self.options.connector_endpoints.clone())
     }
 
-    fn plugin(&self, id: &str) -> Result<Plugin, ServiceError> {
+    pub(super) fn plugin(&self, id: &str) -> Result<Plugin, ServiceError> {
         connectors::validate_id(id)?;
         self.plugins().load(id).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => not_found(id),
@@ -219,7 +223,7 @@ impl Service {
             .collect())
     }
 
-    fn secret(&self, plugin: &Plugin, name: &str) -> Result<String, ServiceError> {
+    pub(super) fn secret(&self, plugin: &Plugin, name: &str) -> Result<String, ServiceError> {
         self.vault.get(name)?.ok_or_else(|| {
             let error = format!("{} is not signed in: the secret {name} is not in the vault. Connect it again (connector connect {})", plugin.manifest.name, plugin.id());
             ServiceError::new("missing_secret", error)
@@ -227,17 +231,26 @@ impl Service {
     }
 
     /// The connection to the plugin's server: the one there is, or a new one.
-    fn connector_client(&self, plugin: &Plugin) -> Result<Arc<Client>, ServiceError> {
-        let id = plugin.id();
-        let starting = self
-            .connectors
+    /// What is held while a plugin's server is started or its token renewed.
+    pub(super) fn connector_starting(&self, id: &str) -> Arc<Mutex<()>> {
+        self.connectors
             .starting
             .lock()
             .unwrap()
             .entry(id.to_owned())
             .or_default()
-            .clone();
+            .clone()
+    }
+
+    fn connector_client(&self, plugin: &Plugin) -> Result<Arc<Client>, ServiceError> {
+        let id = plugin.id();
+        let starting = self.connector_starting(id);
         let _starting = starting.lock().unwrap();
+        // A token that is about to end is renewed first, and the connection
+        // that was made with the old one is not used again.
+        if self.renew_if_due(plugin)? {
+            self.connector_hang_up(id);
+        }
         if let Some(client) = self
             .connectors
             .clients
@@ -249,10 +262,7 @@ impl Service {
             return Ok(client.clone());
         }
         let connector = &plugin.connector;
-        let token = match &connector.auth.secret {
-            Some(name) => Some(self.secret(plugin, name)?),
-            None => None,
-        };
+        let token = self.token_for(plugin)?;
         let limits = self.options.connector_limits;
         let started = match connector.transport {
             Transport::Http => {
@@ -312,7 +322,7 @@ impl Service {
     }
 
     /// Ends the connection to a plugin's server, if there is one.
-    fn connector_hang_up(&self, id: &str) {
+    pub(super) fn connector_hang_up(&self, id: &str) {
         let client = self.connectors.clients.lock().unwrap().remove(id);
         if let Some(client) = client {
             client.close();
@@ -320,30 +330,64 @@ impl Service {
     }
 
     /// Calls a tool of the plugin's server, and makes its answer data.
+    /// `by_person`: the person decided this very call themselves, so a
+    /// server that asks whether it is meant is told yes.
     fn connector_run(
         &self,
         plugin: &Plugin,
         tool: &str,
         args: &Value,
+        by_person: bool,
     ) -> Result<Value, ServiceError> {
-        let client = self.connector_client(plugin)?;
-        let called = client.call(tool, args);
-        if !client.alive() {
-            self.connector_hang_up(plugin.id());
-        }
+        let called = self.connector_call_server(plugin, tool, args, by_person);
         match called {
             Ok(answer) => Ok(result::clean(plugin.id(), tool, &answer)),
-            Err(e) => {
-                if e == McpError::Unauthorized {
-                    self.connector_problem(plugin.id(), "the server did not take the sign-in");
+            Err(Reached::No(e)) => Err(e),
+            Err(Reached::Maybe(e)) => Err(self.mcp_failed(plugin, &e)),
+        }
+    }
+
+    /// The call itself. A token that the server no longer takes is renewed
+    /// once, where the plugin signs in with the browser: the server refused
+    /// the call, so it did nothing, and the call is made once more.
+    pub(super) fn connector_call_server(
+        &self,
+        plugin: &Plugin,
+        tool: &str,
+        args: &Value,
+        by_person: bool,
+    ) -> Result<Value, Reached> {
+        let renews = plugin.connector.auth.kind == AuthKind::Oauth;
+        let mut again = renews;
+        loop {
+            let began = Instant::now();
+            let client = self.connector_client(plugin).map_err(Reached::No)?;
+            let called = client.call_decided(tool, args, by_person);
+            if !client.alive() {
+                self.connector_hang_up(plugin.id());
+            }
+            match called {
+                Ok(answer) => return Ok(answer),
+                Err(McpError::Unauthorized) if again => {
+                    again = false;
+                    self.connector_hang_up(plugin.id());
+                    self.renew_after_refusal(plugin, began).map_err(Reached::No)?;
                 }
-                Err(self.mcp_failed(plugin, &e))
+                Err(McpError::Unauthorized) => {
+                    if !renews {
+                        self.connector_problem(plugin.id(), "the server did not take the sign-in");
+                    }
+                    return Err(Reached::No(self.mcp_failed(plugin, &McpError::Unauthorized)));
+                }
+                // Its own no to the request: nothing happened.
+                Err(e @ McpError::Rpc { .. }) => return Err(Reached::No(self.mcp_failed(plugin, &e))),
+                Err(e) => return Err(Reached::Maybe(e)),
             }
         }
     }
 
     /// Writes down why a plugin does not work, for the person's list.
-    fn connector_problem(&self, id: &str, problem: &str) {
+    pub(super) fn connector_problem(&self, id: &str, problem: &str) {
         let _changing = self.connectors.changing.lock().unwrap();
         let Ok(mut plugin) = self.plugins().load(id) else {
             return;
@@ -363,7 +407,7 @@ impl Service {
             .collect()
     }
 
-    fn plugin_json(&self, plugin: &Plugin) -> Result<Value, ServiceError> {
+    pub(super) fn plugin_json(&self, plugin: &Plugin) -> Result<Value, ServiceError> {
         let missing = self.missing_secrets(plugin)?;
         let secrets: Vec<_> = plugin
             .connector
@@ -384,6 +428,8 @@ impl Service {
             "server": plugin.status.server, "tools": plugin.status.tools.len(), "offered": plugin.offered().count(),
             "unconfirmed": unconfirmed, "default_grade": plugin.policy.default_grade, "outside_reads": plugin.policy.outside_reads,
             "secrets": secrets, "bots": self.bots_with(plugin.id()),
+            "installed": self.plugins().exists(plugin.id()), "needs_signin": plugin.needs_signin(), "signin": self.signin_json(plugin)?,
+            "setup": builtin_of(plugin).and_then(builtin::setup), "sends": builtin_of(plugin).and_then(builtin::sender).map(|sender| sender.kind),
         }))
     }
 
@@ -401,7 +447,14 @@ impl Service {
             .into_iter()
             .map(|(id, error)| json!({ "id": id, "error": error }))
             .collect();
-        Ok(json!({ "plugins": plugins, "problems": problems }))
+        // What comes with Nightherd and was not touched yet: there to connect.
+        let available: Vec<_> = self.plugins().available().iter().map(|plugin| {
+            json!({
+                "id": plugin.id(), "name": plugin.manifest.name, "description": plugin.manifest.description, "kind": plugin.manifest.kind,
+                "auth": plugin.connector.auth.kind, "place": plugin.connector.place(), "setup": builtin::setup(plugin.id()),
+            })
+        }).collect();
+        Ok(json!({ "plugins": plugins, "problems": problems, "available": available }))
     }
 
     pub(super) fn connector_show(&self, params: Params) -> Reply {
@@ -550,8 +603,23 @@ impl Service {
         params.only(&["id", "caller"])?;
         self.person_only(&params)?;
         let id = params.text("id")?;
+        let (plugin, enabled) = self.connect_now(&id)?;
+        Ok(json!({ "plugin": self.plugin_json(&plugin)?, "enabled_for": enabled }))
+    }
+
+    /// Connects `id` with what is in the vault: the plugin as it is then,
+    /// and the bots that got it by that.
+    pub(super) fn connect_now(&self, id: &str) -> Result<(Plugin, Vec<String>), ServiceError> {
+        let id = id.to_owned();
         let plugin = self.plugin(&id)?;
         let missing = self.missing_secrets(&plugin)?;
+        if !missing.is_empty() && plugin.connector.auth.kind == AuthKind::Oauth {
+            let error = format!(
+                "{} is signed in to with your browser first: connector connect {id}",
+                plugin.manifest.name
+            );
+            return Err(ServiceError::new("missing_secret", error));
+        }
         if !missing.is_empty() {
             let error = format!(
                 "{} needs {} in the vault first. connector connect {id} reads a token from standard input, and connector secret {id} <VARIABLE> a variable's value",
@@ -595,6 +663,7 @@ impl Service {
                 tools_at: Some(now),
                 tools,
                 skipped,
+                signin: plugin.status.signin.take(),
             };
             self.plugins().save_status(&id, &plugin.status)?;
             (plugin, first)
@@ -614,7 +683,7 @@ impl Service {
             enabled.push(primary);
         }
         self.connect_cards_settle(&id);
-        Ok(json!({ "plugin": self.plugin_json(&plugin)?, "enabled_for": enabled }))
+        Ok((plugin, enabled))
     }
 
     /// Signs out: the connection ends, its tools are offered to nobody, and
@@ -629,9 +698,13 @@ impl Service {
             let mut plugin = self.plugin(&id)?;
             plugin.status.connected = false;
             plugin.status.problem = None;
+            if !keep {
+                plugin.status.signin = None;
+            }
             self.plugins().save_status(&id, &plugin.status)?;
             plugin
         };
+        self.signin_cancel(&id);
         self.connector_hang_up(&id);
         self.connector_approvals_drop(|waiting| {
             split_name(&waiting.tool).is_some_and(|(plugin, _)| plugin == id)
@@ -652,12 +725,18 @@ impl Service {
             return Ok(Vec::new());
         }
         let mut deleted = Vec::new();
-        for name in self
-            .vault
-            .names()?
-            .into_iter()
-            .filter(|name| connectors::is_secret_of(id, name))
-        {
+        // The client that several built-in plugins sign in with goes with
+        // the last of them that is signed in.
+        let (client_id, client_secret) = builtin::client_names(id);
+        let stored = self.vault.names()?;
+        let shared = builtin::is_builtin(id)
+            && builtin::same_client(id)
+                .iter()
+                .all(|other| !stored.contains(&secret_name(other, "token")));
+        for name in stored.into_iter().filter(|name| {
+            connectors::is_secret_of(id, name)
+                || (shared && (*name == client_id || *name == client_secret))
+        }) {
             if self.vault.delete(&name)? {
                 self.audited(audit::PERSON, None, "secret", name.clone(), "deleted");
                 deleted.push(name);
@@ -674,6 +753,7 @@ impl Service {
         if !self.plugins().exists(&id) {
             return Err(not_found(&id));
         }
+        self.signin_cancel(&id);
         self.connector_hang_up(&id);
         self.connector_approvals_drop(|waiting| {
             split_name(&waiting.tool).is_some_and(|(plugin, _)| plugin == id)
@@ -786,6 +866,16 @@ impl Service {
                     ),
                 ));
             }
+            // What sends in the person's name with a plugin that comes with
+            // Nightherd is never made a bot's to call.
+            if builtin_of(&plugin).and_then(|id| builtin::default_grade(id, &tool)) == Some(Grade::Send)
+                && grade.offered()
+            {
+                return Err(invalid(format!(
+                    "{tool} of {} sends in your name: it stays send (you send what a bot drafted), or is blocked",
+                    plugin.manifest.name
+                )));
+            }
             let (before, confirmed) = plugin.policy.grade(&tool);
             let before = if confirmed {
                 before.word()
@@ -820,6 +910,7 @@ impl Service {
             plugin.policy.outside_reads = outside;
         }
         self.plugins().save_policy(&id, &plugin.policy)?;
+        let plugin = self.plugin(&id)?;
         self.audited(
             audit::PERSON,
             None,
@@ -880,7 +971,7 @@ impl Service {
         let (id, tool) = (params.text("id")?, params.text("tool")?);
         let args = arguments(&params)?;
         let plugin = self.plugin(&id)?;
-        if !plugin.status.connected {
+        if !plugin.usable() {
             return Err(ServiceError::new(
                 "not_connected",
                 format!(
@@ -898,7 +989,7 @@ impl Service {
                 ),
             ));
         }
-        let ran = self.connector_run(&plugin, &tool, &args);
+        let ran = self.connector_run(&plugin, &tool, &args, true);
         let outcome = if ran.is_ok() { "ran" } else { "failed" };
         self.audited(
             audit::PERSON,
@@ -943,7 +1034,7 @@ impl Service {
             let Ok(plugin) = self.plugins().load(id) else {
                 continue;
             };
-            if !plugin.status.connected {
+            if !plugin.usable() {
                 continue;
             }
             let tools: Vec<_> = plugin
@@ -1032,7 +1123,8 @@ impl Service {
         let config = self.connector_bot(&params)?;
         let bot = config.id.clone();
         let app = params.text("app")?.trim().to_lowercase();
-        let known = self.plugins().list()?.0;
+        let mut known = self.plugins().list()?.0;
+        known.extend(self.plugins().available());
         let Some(plugin) = known
             .iter()
             .find(|plugin| plugin.id() == app || plugin.manifest.name.to_lowercase() == app)
@@ -1049,7 +1141,7 @@ impl Service {
         };
         let id = plugin.id().to_owned();
         let enabled = config.plugins.contains(&id);
-        let needs = match (plugin.status.connected, enabled) {
+        let needs = match (plugin.usable(), enabled) {
             (true, true) => return Ok(json!({ "bot": bot, "app": id, "state": "ready" })),
             (false, _) => "connect",
             (true, false) => "enable",
@@ -1130,7 +1222,7 @@ impl Service {
         for (bot, entry) in asked {
             let on = registry::load(&self.home, &bot)
                 .is_ok_and(|config| config.plugins.iter().any(|one| one == id));
-            if !plugin.status.connected || !on {
+            if !plugin.usable() || !on {
                 continue;
             }
             let connect = json!({ "plugin": id, "name": plugin.manifest.name, "bot": bot, "needs": null, "state": "done" });
@@ -1192,6 +1284,15 @@ impl Service {
                 ),
             );
         }
+        if plugin.needs_signin() {
+            return refuse(
+                "not_connected",
+                format!(
+                    "{} has to be signed in to again by the person. Ask them with connect_app",
+                    plugin.manifest.name
+                ),
+            );
+        }
         if !plugin.status.tools.iter().any(|known| known.name == tool) {
             return Err(ServiceError::new(
                 "not_found",
@@ -1206,6 +1307,8 @@ impl Service {
         let turn = self.active_turn(bot);
         let outside = self.store().outside(bot);
         let summary = format!("{name} ({}) with {}", grade.word(), keys(&args));
+        // The person's own yes to this very call, at a card.
+        let mut by_person = false;
         match self.connector_step(
             &config, &plugin, tool, &args, grade, confirmed, outside, &turn,
         ) {
@@ -1216,11 +1319,32 @@ impl Service {
                     Some(rule) => json!({ "by": by, "reason": reason, "rule": rule }),
                     None => json!({ "by": by, "reason": reason }),
                 };
-                self.connector_wait(&config, &actor, &name, &args, grade, turn, review, &summary)?;
+                self.connector_wait(
+                    &config,
+                    &actor,
+                    &name,
+                    &args,
+                    grade,
+                    turn.clone(),
+                    review,
+                    &summary,
+                )?;
+                by_person = true;
             }
         }
+        // The service's own tool for drafts makes a draft here instead:
+        // the person sees it in the chat, changes it, and sends it.
+        if let Some(sender) = builtin_of(&plugin)
+            .and_then(builtin::sender)
+            .filter(|sender| sender.draft_tool == tool)
+        {
+            let drafted = self.connector_draft(&config, &plugin, &sender, &args, turn, outside);
+            let outcome = if drafted.is_ok() { "drafted" } else { "failed" };
+            self.audited(&actor, Some(bot), "connector", summary, outcome);
+            return Ok(json!({ "tool": name, "grade": grade, "result": drafted? }));
+        }
         // 4. The call, and 5. its answer as data.
-        let ran = self.connector_run(&plugin, tool, &args);
+        let ran = self.connector_run(&plugin, tool, &args, by_person);
         match &ran {
             Ok(_) => self.audited(&actor, Some(bot), "connector", summary, "ran"),
             Err(e) => self.audited(
@@ -1755,11 +1879,28 @@ impl Service {
 
     /// The daemon ends: so does every server it started.
     pub fn close_connectors(&self) {
+        // Nobody listens for a browser any more.
+        for (_, run) in self.connectors.signins.lock().unwrap().drain() {
+            run.cancel();
+        }
         let clients: Vec<_> = self.connectors.clients.lock().unwrap().drain().collect();
         for (_, client) in clients {
             client.close();
         }
     }
+}
+
+/// Whether a call reached the server, as far as anybody can tell.
+pub(super) enum Reached {
+    /// It did not, or the server refused it: nothing happened.
+    No(ServiceError),
+    /// It may have: no answer, or one that cannot be read.
+    Maybe(McpError),
+}
+
+/// The id of the plugin, if it is one that comes with Nightherd.
+pub(super) fn builtin_of(plugin: &Plugin) -> Option<&str> {
+    (plugin.manifest.kind == Kind::Builtin).then(|| plugin.id())
 }
 
 /// What a tool is called with: one object.

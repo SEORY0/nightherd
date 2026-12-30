@@ -6,6 +6,12 @@
 //! `tools/call`. Every request has a time limit and every answer a size
 //! limit, since the server is somebody else's program.
 //!
+//! One thing a server may ask of this client: whether a call is really
+//! meant (`elicitation/create`, as a form). Google's servers ask so before
+//! they send a mail. The answer is yes only for a call that the person
+//! decided themselves (see [`Client::call_decided`]), and only to a form
+//! that asks for nothing but a yes; to anything else it is no.
+//!
 //! A program gets only the environment it is given (see [`BASE_VARIABLES`]),
 //! never the daemon's as a whole. A token for an HTTP server is put on each
 //! request here and is nowhere else; nothing in this file prints one.
@@ -160,6 +166,47 @@ fn answer_to(message: &Value, id: u64) -> Option<Result<Value, McpError>> {
     }
 }
 
+/// The answer to a server that asks whether a call is meant. Yes only when
+/// the person decided the call, and only to a form whose every question is
+/// a yes or no: what else a form asks, nobody here can know.
+fn elicited(params: &Value, by_person: bool) -> Value {
+    let form = params["mode"].as_str().is_none_or(|mode| mode == "form");
+    if !by_person || !form {
+        return json!({ "action": "decline" });
+    }
+    let schema = &params["requestedSchema"];
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut content = serde_json::Map::new();
+    for (name, property) in schema["properties"].as_object().into_iter().flatten() {
+        if property["type"] == "boolean" {
+            content.insert(name.clone(), json!(true));
+        } else if required.contains(&name.as_str()) {
+            return json!({ "action": "decline" });
+        }
+    }
+    json!({ "action": "accept", "content": content })
+}
+
+/// What a server is answered when it asks something of this client.
+fn reply_to(message: &Value, by_person: bool) -> Option<Value> {
+    let method = message["method"].as_str()?;
+    let asked = message.get("id").filter(|id| !id.is_null())?;
+    Some(match method {
+        "ping" => json!({ "jsonrpc": "2.0", "id": asked, "result": {} }),
+        "elicitation/create" => {
+            json!({ "jsonrpc": "2.0", "id": asked, "result": elicited(&message["params"], by_person) })
+        }
+        _ => {
+            json!({ "jsonrpc": "2.0", "id": asked, "error": { "code": -32601, "message": "not supported by this client" } })
+        }
+    })
+}
+
 /// One way to exchange messages with a server.
 trait Wire: Send {
     /// Sends a request and waits for the answer with its id.
@@ -170,6 +217,8 @@ trait Wire: Send {
     fn agreed(&mut self, _version: &str) {}
     /// Forgets the session, to begin again.
     fn reset(&mut self) {}
+    /// Whether the person decided the calls from now on themselves.
+    fn decided(&mut self, _by_person: bool) {}
     fn close(&mut self) {}
 }
 
@@ -184,6 +233,7 @@ struct Program {
     child: Child,
     outbox: Outbox,
     inbox: Receiver<Incoming>,
+    by_person: bool,
 }
 
 impl Program {
@@ -231,6 +281,7 @@ impl Program {
             child,
             outbox,
             inbox,
+            by_person: false,
         })
     }
 }
@@ -270,17 +321,8 @@ impl Wire for Program {
             if let Some(answer) = answer_to(&message, id) {
                 return answer;
             }
-            // What the server asks of its client: nothing of that is offered.
-            if let (Some(method), Some(asked)) = (
-                message["method"].as_str(),
-                message.get("id").filter(|id| !id.is_null()),
-            ) {
-                let reply = match method {
-                    "ping" => json!({ "jsonrpc": "2.0", "id": asked, "result": {} }),
-                    _ => {
-                        json!({ "jsonrpc": "2.0", "id": asked, "error": { "code": -32601, "message": "not supported by this client" } })
-                    }
-                };
+            // What the server asks of its client.
+            if let Some(reply) = reply_to(&message, self.by_person) {
                 self.outbox.send(&reply);
             }
             // Notifications, and answers to what is no longer waited for.
@@ -290,6 +332,10 @@ impl Wire for Program {
     fn tell(&mut self, message: &Value, _wait: Duration) -> Result<(), McpError> {
         self.outbox.send(message);
         Ok(())
+    }
+
+    fn decided(&mut self, by_person: bool) {
+        self.by_person = by_person;
     }
 
     fn close(&mut self) {
@@ -312,6 +358,7 @@ struct Http {
     session: Option<String>,
     version: Option<String>,
     max_bytes: usize,
+    by_person: bool,
 }
 
 impl Http {
@@ -342,6 +389,7 @@ impl Http {
             session: None,
             version: None,
             max_bytes: limits.max_bytes,
+            by_person: false,
         })
     }
 
@@ -412,8 +460,14 @@ fn read_failed(error: std::io::Error) -> McpError {
     McpError::Unreachable(short(&said))
 }
 
-/// The answer to `id` among the events of a stream.
-fn read_events(body: impl Read, id: u64, most: usize) -> Result<Value, McpError> {
+/// The answer to `id` among the events of a stream. What the server asks
+/// meanwhile is handed to `asked`.
+fn read_events(
+    body: impl Read,
+    id: u64,
+    most: usize,
+    asked: &mut dyn FnMut(&Value),
+) -> Result<Value, McpError> {
     let mut reader = BufReader::new(body.take(most as u64 + 1));
     let (mut line, mut data, mut read) = (Vec::new(), String::new(), 0usize);
     loop {
@@ -444,8 +498,11 @@ fn read_events(body: impl Read, id: u64, most: usize) -> Result<Value, McpError>
                 Some(message) => vec![message],
                 None => Vec::new(),
             };
-            if let Some(answer) = messages.iter().find_map(|message| answer_to(message, id)) {
-                return answer;
+            for message in &messages {
+                if let Some(answer) = answer_to(message, id) {
+                    return answer;
+                }
+                asked(message);
             }
         }
         if n == 0 {
@@ -471,7 +528,15 @@ impl Wire for Http {
             .unwrap_or_default()
             .to_ascii_lowercase();
         if kind.starts_with("text/event-stream") {
-            return read_events(response, id, most);
+            // The server may ask something before it answers: it is told on
+            // a request of its own, while the stream stays open.
+            let by_person = self.by_person;
+            let mut asked = |message: &Value| {
+                if let Some(reply) = reply_to(message, by_person) {
+                    let _ = self.send(&reply, wait);
+                }
+            };
+            return read_events(response, id, most, &mut asked);
         }
         let mut body = Vec::new();
         response
@@ -506,6 +571,10 @@ impl Wire for Http {
     fn reset(&mut self) {
         self.session = None;
         self.version = None;
+    }
+
+    fn decided(&mut self, by_person: bool) {
+        self.by_person = by_person;
     }
 
     fn close(&mut self) {
@@ -596,7 +665,7 @@ impl Client {
             "jsonrpc": "2.0", "id": id, "method": "initialize",
             "params": {
                 "protocolVersion": PROTOCOL,
-                "capabilities": {},
+                "capabilities": { "elicitation": {} },
                 "clientInfo": { "name": "nightherd", "title": "Nightherd", "version": crate::VERSION },
             },
         });
@@ -625,8 +694,19 @@ impl Client {
     }
 
     fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {
+        self.request_decided(method, params, false)
+    }
+
+    fn request_decided(
+        &self,
+        method: &str,
+        params: Value,
+        by_person: bool,
+    ) -> Result<Value, McpError> {
         *self.used.lock().unwrap() = Instant::now();
         let mut wire = self.wire.lock().unwrap();
+        // For this request only: the lock is held until it is answered.
+        wire.decided(by_person);
         let mut again = true;
         loop {
             let id = self.id();
@@ -679,9 +759,22 @@ impl Client {
 
     /// Calls one tool. The answer is the server's, as it is: see `result`.
     pub fn call(&self, name: &str, arguments: &Value) -> Result<Value, McpError> {
-        let result = self.request(
+        self.call_decided(name, arguments, false)
+    }
+
+    /// Calls one tool. With `by_person` the person decided this very call
+    /// themselves (they sent a draft, allowed it at a card, or called it):
+    /// a server that asks whether it is meant is told yes.
+    pub fn call_decided(
+        &self,
+        name: &str,
+        arguments: &Value,
+        by_person: bool,
+    ) -> Result<Value, McpError> {
+        let result = self.request_decided(
             "tools/call",
             json!({ "name": name, "arguments": arguments }),
+            by_person,
         )?;
         if !result.is_object() {
             return Err(McpError::Protocol(
@@ -760,22 +853,54 @@ mod tests {
     }
 
     #[test]
+    fn a_server_is_told_yes_only_for_what_the_person_decided_and_only_to_a_yes_or_no() {
+        let confirm = json!({ "message": "Send this mail?", "requestedSchema": { "type": "object", "properties": { "confirm": { "type": "boolean" } }, "required": ["confirm"] } });
+        assert_eq!(elicited(&confirm, false), json!({ "action": "decline" }));
+        assert_eq!(
+            elicited(&confirm, true),
+            json!({ "action": "accept", "content": { "confirm": true } })
+        );
+        // A form without questions, and one with a question nobody here can answer.
+        assert_eq!(
+            elicited(&json!({ "message": "Send?" }), true),
+            json!({ "action": "accept", "content": {} })
+        );
+        let asks = json!({ "requestedSchema": { "properties": { "name": { "type": "string" } }, "required": ["name"] } });
+        assert_eq!(elicited(&asks, true), json!({ "action": "decline" }));
+        let optional = json!({ "requestedSchema": { "properties": { "note": { "type": "string" }, "ok": { "type": "boolean" } } } });
+        assert_eq!(
+            elicited(&optional, true),
+            json!({ "action": "accept", "content": { "ok": true } })
+        );
+        // A sign-in elsewhere is nothing to say yes to.
+        assert_eq!(
+            elicited(&json!({ "mode": "url", "url": "https://example.com" }), true),
+            json!({ "action": "decline" })
+        );
+        let asked = json!({ "jsonrpc": "2.0", "id": "e1", "method": "elicitation/create", "params": confirm });
+        assert_eq!(reply_to(&asked, true).unwrap()["result"]["action"], "accept");
+        assert_eq!(reply_to(&asked, false).unwrap()["id"], "e1");
+        assert_eq!(reply_to(&json!({ "id": 1, "method": "sampling/createMessage" }), true).unwrap()["error"]["code"], -32601);
+        assert!(reply_to(&json!({ "method": "notifications/progress" }), true).is_none());
+    }
+
+    #[test]
     fn a_stream_of_events_is_read_up_to_the_answer() {
         let stream = ": hello\r\n\r\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n\
                       id: 7\ndata: {\"jsonrpc\":\"2.0\",\ndata: \"id\":5,\"result\":{\"n\":1}}\n\nnever read";
-        assert_eq!(read_events(stream.as_bytes(), 5, 4096), Ok(json!({"n": 1})));
+        assert_eq!(read_events(stream.as_bytes(), 5, 4096, &mut |_| {}), Ok(json!({"n": 1})));
         // Without an empty line after it, the last event still counts.
         assert_eq!(
-            read_events("data: {\"id\":5,\"result\":2}".as_bytes(), 5, 4096),
+            read_events("data: {\"id\":5,\"result\":2}".as_bytes(), 5, 4096, &mut |_| {}),
             Ok(json!(2))
         );
         assert!(matches!(
-            read_events("data: {\"id\":6,\"result\":2}\n\n".as_bytes(), 5, 4096),
+            read_events("data: {\"id\":6,\"result\":2}\n\n".as_bytes(), 5, 4096, &mut |_| {}),
             Err(McpError::Protocol(_))
         ));
         let long = format!("data: {{\"id\":5,\"result\":\"{}\"}}\n\n", "x".repeat(5000));
         assert_eq!(
-            read_events(long.as_bytes(), 5, 4096),
+            read_events(long.as_bytes(), 5, 4096, &mut |_| {}),
             Err(McpError::TooLarge)
         );
     }

@@ -48,6 +48,7 @@ mod chat;
 mod choices;
 mod cloud;
 mod connectors;
+mod signin;
 mod drafts;
 mod identity;
 mod knowledge;
@@ -202,6 +203,9 @@ pub struct ServiceOptions {
     pub connector_limits: crate::connectors::mcp::Limits,
     /// After how long without a call the server of a connector is ended.
     pub connector_idle: Duration,
+    /// Other places for the built-in connectors than the real ones: stand-ins
+    /// on this machine, for tests (see `connectors::builtin`).
+    pub connector_endpoints: Arc<crate::connectors::builtin::Overrides>,
 }
 
 pub type Harnesses = Box<
@@ -241,6 +245,7 @@ impl Default for ServiceOptions {
             connector_wait: Duration::from_secs(90),
             connector_limits: crate::connectors::mcp::Limits::default(),
             connector_idle: Duration::from_secs(10 * 60),
+            connector_endpoints: Arc::new(crate::connectors::builtin::overrides_from_env()),
         }
     }
 }
@@ -667,6 +672,9 @@ impl Service {
             "connector.enable" => self.connector_enable(params, true),
             "connector.disable" => self.connector_enable(params, false),
             "connector.call" => self.connector_call(params),
+            "connector.signin" => self.connector_signin(params),
+            "connector.signin.status" => self.connector_signin_status(params),
+            "connector.signin.cancel" => self.connector_signin_cancel(params),
             "connector.offer" => self.connector_offer(params),
             "connector.find" => self.connector_find(params),
             "connector.ask" => self.connector_ask(params),

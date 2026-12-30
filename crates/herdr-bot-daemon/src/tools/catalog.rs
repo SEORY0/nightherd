@@ -294,6 +294,7 @@ pub fn all() -> Vec<Tool> {
              sending anything yourself. No passwords, keys or private numbers.",
             json!({
                 "kind": text("What it is, in one word: email, message, post, comment..."),
+                "app": text("The connected app that sends it when the person does, if one is to: gmail for a mail (target: the addresses, title: the subject), slack for a Slack message (target: the id of the channel or person). Leave out otherwise"),
                 "target": text("Where it would go: an address, a person, a place. One line"),
                 "title": text("A subject or headline, if it has one. One line"),
                 "body": text("The whole text, as it would be sent"),
@@ -574,7 +575,7 @@ pub fn request(tool: &str, given: &Value, bot: &str) -> Option<Request> {
             pass(as_bot("search", bot).with("scope", "chats").with("past", true), &names)
         }
         "draft" => {
-            let names = ["kind", "target", "title", "body"].map(|name| (name, name));
+            let names = ["kind", "app", "target", "title", "body"].map(|name| (name, name));
             // Named here, so that a transport that has to ask twice drafts it once.
             let drafted = Request::new("draft.create").with("bot", bot).with("client_id", new_message_id(time::now_ms()));
             pass(drafted, &names)

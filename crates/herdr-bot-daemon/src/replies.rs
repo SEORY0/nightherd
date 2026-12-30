@@ -52,7 +52,7 @@ fn connector_tools(home: &BotHome, bot: &str) -> Vec<String> {
     let plugins = crate::connectors::Plugins::new(home);
     let known = config.plugins.iter().filter_map(|id| plugins.load(id).ok());
     let mut tools = Vec::new();
-    for plugin in known.filter(|plugin| plugin.status.connected) {
+    for plugin in known.filter(|plugin| plugin.usable()) {
         tools.extend(plugin.offered().map(|(tool, _, _)| format!("mcp__herdr__{}", crate::connectors::tool_name(plugin.id(), &tool.name))));
     }
     tools

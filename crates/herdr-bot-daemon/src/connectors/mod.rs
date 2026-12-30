@@ -13,6 +13,11 @@
 //! - `status.json`: whether it is connected, and the tools its server listed
 //!   then.
 //!
+//! The plugins that come with Nightherd (see `builtin`) are there without a
+//! folder. Their `plugin.json` and `connector.json` are written for whoever
+//! reads them, and what counts is what this build says; their `policy.json`
+//! holds only what the person changed.
+//!
 //! No file here has a secret. A token is in the vault under a name such as
 //! `connector.<id>.token`, and the files only say that name. What a bot may do
 //! with a plugin is decided in `service::connectors`, where every call passes.
@@ -30,7 +35,9 @@ use crate::guard::{self, Risk};
 use crate::paths::BotHome;
 use crate::store::create_private_dir;
 
+pub mod builtin;
 pub mod mcp;
+pub mod oauth;
 pub mod result;
 
 /// Between a plugin's id and the name of one of its tools: `gmail__get_draft`.
@@ -318,6 +325,30 @@ pub struct Status {
     /// takes, or more than [`MAX_TOOLS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<String>,
+    /// For a plugin that is signed in to with the browser: where its tokens
+    /// are from and how long they hold. The tokens are in the vault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signin: Option<SignedIn>,
+}
+
+/// What is known of a sign-in, beside the tokens themselves.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SignedIn {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    /// Where the refresh token is taken to: the endpoint that gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// When the access token ends, in milliseconds since 1970, if the
+    /// service said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    /// The tokens are no longer taken and cannot be renewed: the person
+    /// has to sign in again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_signin: bool,
 }
 
 /// All that is kept of one plugin.
@@ -332,6 +363,16 @@ pub struct Plugin {
 impl Plugin {
     pub fn id(&self) -> &str {
         &self.manifest.id
+    }
+
+    /// Whether the person has to sign in again before it can be used.
+    pub fn needs_signin(&self) -> bool {
+        self.status.signin.as_ref().is_some_and(|signin| signin.needs_signin)
+    }
+
+    /// Whether its tools can be called now.
+    pub fn usable(&self) -> bool {
+        self.status.connected && !self.needs_signin()
     }
 
     /// The tools a bot is shown: those its server listed, without the grades
@@ -687,13 +728,43 @@ pub fn kept_tools(listed: &[Value]) -> (Vec<ToolInfo>, Vec<String>) {
 #[derive(Clone, Debug)]
 pub struct Plugins {
     dir: PathBuf,
+    /// Other places for built-in plugins, for tests (see `builtin`).
+    overrides: std::sync::Arc<builtin::Overrides>,
 }
 
 impl Plugins {
     pub fn new(home: &BotHome) -> Self {
         Self {
             dir: home.state_dir().join("plugins"),
+            overrides: Default::default(),
         }
+    }
+
+    /// The same, with built-in plugins at other places.
+    pub fn with(mut self, overrides: std::sync::Arc<builtin::Overrides>) -> Self {
+        self.overrides = overrides;
+        self
+    }
+
+    pub fn overrides(&self) -> &builtin::Overrides {
+        &self.overrides
+    }
+
+    /// The built-in plugin `id`, unless the person has a server of their
+    /// own under that id.
+    fn builtin(&self, id: &str) -> Option<Plugin> {
+        let plugin = builtin::plugin(id, &self.overrides)?;
+        let own = fs::read_to_string(self.dir.join(id).join("plugin.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Manifest>(&text).ok())
+            .is_some_and(|manifest| manifest.kind == Kind::Custom);
+        (!own).then_some(plugin)
+    }
+
+    /// The built-in plugins that the person did nothing with yet.
+    pub fn available(&self) -> Vec<Plugin> {
+        let ids = builtin::IDS.into_iter().filter(|id| !self.exists(id));
+        ids.filter_map(|id| self.builtin(id)).collect()
     }
 
     pub fn dir(&self) -> &std::path::Path {
@@ -739,6 +810,7 @@ impl Plugins {
 
     pub fn load(&self, id: &str) -> io::Result<Plugin> {
         let folder = self.folder(id)?;
+        let builtin = self.builtin(id);
         let read = |name: &str| -> io::Result<Option<Value>> {
             match fs::read_to_string(folder.join(name)) {
                 Ok(text) => serde_json::from_str(&text).map(Some).map_err(|e| {
@@ -762,6 +834,21 @@ impl Plugins {
                     format!("{name} of the plugin {id}: {e}"),
                 )
             })
+        }
+        // What comes with Nightherd is what this build says, whatever a file
+        // says: only the person's grades and the state of the connection are read.
+        if let Some(mut plugin) = builtin {
+            let changed = match read("policy.json")? {
+                Some(policy) => Some(parsed(id, "policy.json", policy)?),
+                None => None,
+            };
+            plugin.policy = builtin::policy(id, changed);
+            let status = read("status.json")
+                .ok()
+                .flatten()
+                .and_then(|status| serde_json::from_value(status).ok());
+            plugin.status = status.unwrap_or_default();
+            return Ok(plugin);
         }
         let Some(manifest) = read("plugin.json")? else {
             return Err(io::Error::new(
@@ -805,8 +892,18 @@ impl Plugins {
     fn write(&self, id: &str, name: &str, value: &impl Serialize) -> io::Result<()> {
         let folder = self.folder(id)?;
         create_private_dir(&folder)?;
-        let text = serde_json::to_string_pretty(value).map_err(io::Error::other)?;
-        write_atomic(&folder.join(name), format!("{text}\n").as_bytes())
+        let put = |name: &str, value: Value| {
+            let text = serde_json::to_string_pretty(&value).map_err(io::Error::other)?;
+            write_atomic(&folder.join(name), format!("{text}\n").as_bytes())
+        };
+        // With the first thing kept of a built-in plugin its folder is one.
+        if !folder.join("plugin.json").is_file()
+            && let Some(plugin) = self.builtin(id)
+        {
+            put("connector.json", serde_json::to_value(&plugin.connector).map_err(io::Error::other)?)?;
+            put("plugin.json", serde_json::to_value(&plugin.manifest).map_err(io::Error::other)?)?;
+        }
+        put(name, serde_json::to_value(value).map_err(io::Error::other)?)
     }
 
     /// Writes a new plugin, or all of one that is there.
@@ -829,8 +926,13 @@ impl Plugins {
         self.write(id, "plugin.json", &plugin.manifest)
     }
 
+    /// Of a built-in plugin only what the person changed is written, so
+    /// that what a later build says of the other tools counts.
     pub fn save_policy(&self, id: &str, policy: &Policy) -> io::Result<()> {
-        self.write(id, "policy.json", policy)
+        match self.builtin(id) {
+            Some(_) => self.write(id, "policy.json", &builtin::changes(id, policy)),
+            None => self.write(id, "policy.json", policy),
+        }
     }
 
     pub fn save_status(&self, id: &str, status: &Status) -> io::Result<()> {
