@@ -2,6 +2,7 @@
 // under a letter. What was picked stays in the card, and the others go. `host`
 // is the Bots view, `ui` is what gpui gives.
 
+import { askedBy } from "./coding.js";
 import { blend, card, edge, fill, link, lit } from "./look.js";
 import { waits } from "./transcript.js";
 
@@ -79,7 +80,9 @@ export class Choices {
       // What is settled steps back behind the answer.
       .child(v_flex().px(8).pb(open ? 8 : 11).gap(7).when(!open, (el) => el.opacity(0.6)).children(host.body(t, one.id, question)));
     const other = (id) => host.bots.find((bot) => bot.id === id)?.name ?? `@${id}`;
-    const whose = choice.asker ? `${choice.asker.name || other(choice.asker.id)} asks, at work on what this bot handed over. Your answer goes to it.`
+    // A subagent of this bot asks: the answer is its own, and the bot is not given it.
+    const whose = choice.subagent ? `${askedBy(host, choice.subagent).text} Your answer goes to it.`
+      : choice.asker ? `${choice.asker.name || other(choice.asker.id)} asks, at work on what this bot handed over. Your answer goes to it.`
       : choice.shownIn?.startsWith("bot:") ? `Also in your chat with ${other(choice.shownIn.slice(4))}, where this work began.` : "";
     if (whose) frame = frame.child(note(whose).pb(6));
     if (!open) return picked?.length ? frame.children(picked.map((place) => this.option(t, id, place, options[place] ?? { label: "" }, { on: true }))) : frame.child(note(picked ? "Skipped" : "Answered in your own words").pb(6));

@@ -26,7 +26,7 @@ The coding agent sees the project, but nothing of what was said here. What you l
 6. **How far to go**: only change files, or commit as well. Pushing, opening a pull request and deploying only if the person asked for it.
 7. **What to report**: what changed and where, how it was tested with what result, what is still open.
 
-Start it with the tool `start_coding`, with the `folder` and a `description` of a few words. Tell the person in one line that it is at work, and end your turn. The report comes as a message.
+Start it with the tool `start_coding`, with the `folder` and a `description` of a few words. The person sees it as a card in this chat and can follow it from there; what it needs them for, it asks them itself. Tell the person in one line that it is at work, and end your turn. The report comes as a message.
 
 **When the report comes**
 

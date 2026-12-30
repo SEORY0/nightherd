@@ -15,6 +15,12 @@ export const TEMPLATES = [
   { icon: "archive", name: "The week in short", when: "fri 17:00", text: "Tell me in a few lines what was finished this week in the folder you work in, what is still open, and what you would take up next." },
 ];
 const AWAKE = { off: "Never", working: "While bots work", always: "Always" };
+/** How the jobs that bots hand over run, unless a job says it: the name of each choice, and what it means. */
+const SUBAGENTS = {
+  auto: ["Automatic", "Without a terminal where that was tried for real, else in one"],
+  adapter: ["Without a terminal", "Wherever its program can: it asks in the chat of its bot"],
+  terminal: ["In a terminal", "In a terminal of its own, to watch and answer there"],
+};
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
 
 export class AutomationsPage extends RoutinesPage {
@@ -75,7 +81,10 @@ export class AutomationsPage extends RoutinesPage {
       .when(Boolean(autostart?.supported), (el) => el.child(line("in", "Start when I log in", "Bots come back by themselves after a restart of this computer",
         toggle(this.ui, t, "bots-background-login", autostart.enabled, "Start when I log in", tell(["autostart", autostart.enabled ? "off" : "on"]), { off: busy }))))
       .when(Boolean(settings?.keep_awake_supported), (el) => el.child(line("awake", "Keep this computer awake", "Otherwise bots sleep with it, as they do when you close a laptop",
-        h_flex().flex_none().gap(5).children(Object.entries(AWAKE).map(([key, name]) => host.chip(t, `bots-background-awake-${key}`, name, busy ? () => {} : tell(["settings", "set", "keep-awake", key]), settings.keep_awake === key))))));
+        h_flex().flex_none().gap(5).children(Object.entries(AWAKE).map(([key, name]) => host.chip(t, `bots-background-awake-${key}`, name, busy ? () => {} : tell(["settings", "set", "keep-awake", key]), settings.keep_awake === key))))))
+      // A daemon from before does not say it.
+      .when(Boolean(settings?.subagents), (el) => el.child(line("subagents", "Subagents run", SUBAGENTS[settings.subagents]?.[1] ?? "",
+        h_flex().flex_none().gap(5).children(Object.entries(SUBAGENTS).map(([key, [name]]) => host.chip(t, `bots-background-subagents-${key}`, name, busy ? () => {} : tell(["settings", "set", "subagents", key]), settings.subagents === key))))));
   }
 
   flip(t, routine) {

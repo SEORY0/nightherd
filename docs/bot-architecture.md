@@ -506,8 +506,8 @@ memory to edit, the skills, and the history with **Undo**. The list marks a bot 
 
 ## Phase 4: subagents
 
-A bot can hand a job to a subagent: a program of its own, in a core terminal that belongs to the bot's. The bot goes on or ends
-its turn. When the job is over, the report comes back as a message in the bot's queue, delivered like any other.
+A bot can hand a job to a subagent: a program of its own, in a core terminal that belongs to the bot's (since Phase 23 also
+without a terminal, see "Subagents without a terminal"). The bot goes on or ends its turn. When the job is over, the report comes back as a message in the bot's queue, delivered like any other.
 
 ### From the job to the report
 
@@ -4002,10 +4002,47 @@ library's section).
 
 ## Phase 23: bots that work together
 
-Subagents on a harness, their approvals in the chat of their bot, and the work tree are described with Phase 16 ("The work tree").
-This part is what bots do with each other: a whole job handed over, a question to the person from a bot that works for another one,
-a room answered by what a bot says, and a bot that addresses the person. The code is `src/service/collab.rs`; tests are in
-`tests/collab.rs`.
+The work tree is described with Phase 16 ("The work tree"). This part begins with subagents that run on a harness's adapter
+(`src/service/jobs.rs`, tests in `tests/jobs.rs`), and goes on with what bots do with each other: a whole job handed over, a question
+to the person from a bot that works for another one, a room answered by what a bot says, and a bot that addresses the person
+(`src/service/collab.rs`, tests in `tests/collab.rs`).
+
+### Subagents without a terminal
+
+Until this phase every subagent ran in a core terminal (Phase 4). Now a job can run as one session of its harness, behind the same
+adapter a bot uses (Phase 16), as a child of the daemon.
+
+- **Which way.** `job_driver` decides when the job starts, and the job keeps it (`driver` in its record: `structured`, `acp` or
+  `terminal`; a job from before runs in a terminal). The person's setting `subagents` says how jobs run unless a job says it:
+  `auto` (the default: without a terminal where the harness was tried that way with a real account, as for a bot, and in a terminal
+  otherwise), `adapter` (without a terminal for every harness that has an adapter) or `terminal` (always in one). It is set with
+  `nightherd-botd settings set subagents auto|adapter|terminal` and shown by `settings show`. For one job the person says
+  `task start --driver structured|acp|terminal`; a bot that names a driver is refused (`not_allowed`). A command of the person's own
+  runs in a terminal, or as an ACP agent with `--driver acp`. Work for the cloud is handed over in a terminal as before.
+- **What it has.** The job as its first message (`prompts/job.md`), a folder, and no persona, memory or other tools of its bot. Its
+  session has an endpoint of its own where the daemon knows it by its job, and `nightherd-botd mcp <task> --job` gives it three
+  tools: `ask_person`, `find_tool` and `use_tool`. Connected apps reach it only when the job names them: `task start --apps
+  <app>,<app>` (the tool `task` has `apps`), each one turned on for its bot; a job in a terminal has none, and `--apps` is refused
+  there. It starts no jobs of its own.
+- **Approvals.** What its harness asks before it uses a tool passes the same safety review as its bot's requests (Phase 18). What
+  is left for the person is an approval card in the chat of its bot, written by `task:<id>` with `subagent: {id, title}`;
+  `approval list` and `overview` name the subagent too. `approval allow|deny` is the person's alone, as ever. While something
+  waits, the job is `blocked`.
+- **Questions.** `ask_person` from the job, or a question its harness asks by itself, is a choice card in the chat of its bot with
+  the same `subagent`. The person's answer goes into the job's session and is not given to the bot (it is on record as cancelled,
+  "given to the subagent … that asked"). When the person writes something else instead, the job is told to go on without an answer.
+- **The report** is what the session wrote last when its turn ended. It goes to the bot as any job's report does.
+- **The card.** Every job that is not a routine's run, in a terminal or not, has one entry `job-<id>` in the chat of its bot (kind
+  `system`, written by `task:<id>`, in the turn that started it), which the daemon rewrites whenever something of it changes:
+  `type: "job"`, `task`, `title`, `harness`, `driver`, `coding`, `cloud` (when it is for the cloud), `state`, a `progress` line while
+  it is under way ("Starting", "Working", "Using <tool>", or the first line of what it wrote last), `report` (up to 2,000 bytes,
+  with `report_clipped`; `task show` has all of it) or `error` once it is over, `terminal` where it has one, and `origin_conv` and
+  `work_tree`: where the work it belongs to began, and the piece of work it stops with. `text` is the same in one line, for a
+  window that does not know the card.
+- **Stopping.** `task stop`, `bot stop` of its bot, and a stop of whatever handed the work over (the work tree) close the session;
+  what still waited to be allowed expires.
+- **A restart.** A session lives in the daemon. A job whose session was under way when the daemon stopped fails with that reason,
+  its bot is told, and it is not begun again.
 
 ### A whole job: `hand_off`
 
@@ -4084,17 +4121,41 @@ themselves is never noticed.
   bot whose program has no MCP can call them from a `nightherd-tool` block. `ask_person` says where the question shows.
 - The tools' layer of the prompt grew to 2,304 bytes for them (`budget::TOOLS`). `prompts/role.md` tells a bot that handed-over
   work is its own, `prompts/tools.md` names both tools, `prompts/handoff.md` is new.
-- Skills: `team-handoff` (when to ask and when to hand over, questions that go to the person, how to answer in a room) and
-  `delegate-well` (a job's questions reach the person).
-- The window (`defaults/mods/bots`): a card for a job handed over and for its result, with who handed it over; the question card of
-  another bot with "…asks, at work on what this bot handed over" and the answer sent to that bot; "Addressed to you" under a room's
-  message; a notification when a bot addresses the person; and no private copy of what a bot said in a room.
+- Skills: `team-handoff` (when to ask and when to hand over, questions that go to the person, how to answer in a room),
+  `delegate-well` (a job is a card in the chat, its questions reach the person under its own name, and it has only the connected
+  apps named in `apps`) and `hand-over-coding` (the same card for coding work).
+- The window (`defaults/mods/bots`):
+  - **The job card.** The entry `job-<id>` is drawn as a card in the chat of the bot (`Chat.job`, `jobSaid` in `timeline.js`): the
+    title, the state (Starting, Working, Needs you, Done, Failed, Stopped), whose work it is and how it runs ("Subagent · Claude Code
+    without a terminal", "Coding agent · Grok in a terminal", "Claude in the cloud"), the progress line while it is under way, and
+    the error or the report once it is over; a long report is folded. "Watch" (or "Respond" while it waits) leads to its terminal
+    where it has one; without one "Details" opens the bot's jobs with that job unfolded, where the job's text and the whole report
+    are. "Stop" ends that job alone (`task stop`). The message that tells the bot how the job ended is then one line ("Ada was told
+    how … ended") and not the report once more; a chat without the card shows it as before.
+  - **Whose card it is.** An approval card and a question card with `subagent` say "A subagent asks, at work on "<title>"." (or
+    "The coding agent asks…"), the question adds "Your answer goes to it.", and what waits over the place to write and on the first
+    page says "A subagent of <bot> wants to use …". `overview` gives `subagent` for a waiting question as it did for an approval.
+  - **The setting.** Automations, "In the background", has "Subagents run": Automatic, Without a terminal, In a terminal
+    (`settings set subagents`). A daemon from before does not say the setting, and the line is left out.
+  - A job without a terminal has no place to be watched: its row over the place to write says "Details", and the button to the
+    terminals does not count it as work that goes on there.
+  - A card for a job handed over and for its result, with who handed it over ("could not finish the job" for one that failed,
+    which the result's entry says with `failed: true`); the question card of another bot with "…asks, at work on what this bot
+    handed over" and the answer sent to that bot; "Addressed to you" under a room's message; a notification when a bot addresses
+    the person; and no private copy of what a bot said in a room.
+  - **Unread.** In a bot's chat, what is shown there for somebody else counts as said to the person, as the bot's own words do
+    (`timeline::said`, and `said` in `timeline.js`): what a subagent or another bot asks, and what came of a job that was handed
+    over. A job's card does not.
 
 ### Limits
 
-- Who was addressed and what was skipped is kept in memory only: a notice that was not shown before the daemon restarts is lost, as
-  is a `skip_reply` whose turn ends after a restart (the answer is then posted).
-- A question from work that began in a room shows in the asker's chat only.
+- Who was addressed and not told yet, and what was skipped, is kept in `.state/collab.json` and read at a start, so a restart
+  neither loses a notice nor posts an answer that was skipped. Which questions show where the work began is found again from the
+  questions themselves.
+- A question from work that began in a room shows in the asker's chat only, and the person is notified of it as of any question. The
+  room has no card for it: the answer is a message to the asker, whose next turn is no turn of the room, so what it says after the
+  answer would not come back to the room either. Bringing both there is left for later.
+- A subagent in a terminal asks in its terminal, as before: `ask_person` and connected apps are for jobs without one.
 - An approval of a bot that works for another bot waits in its own chat, where the person is notified as for any approval; only a
   subagent's approvals move to its bot's chat.
 - The result of a handed-over job is shown as the other bot wrote it. Nothing checks it against what was asked.
@@ -4126,7 +4187,7 @@ themselves is never noticed.
 | **20** | Memory, the daemon's first part: facts that every bot knows (profile, rules, world, projects) and each bot's own notes, saved at once with where they are from, with a history of what changed, corrections, and forgetting that removes a fact everywhere and tells running bots. No secrets or contact details, and no rule from anybody but the person. The tools `remember`, `correct`, `forget` and `recall`, and two layers of the prompt for the rules and what is known. Second part: one search over memory and earlier conversations, by words (Korean stems and character pairs, ids whole) and, with a local embedder the person sets up, by meaning, merged and filtered by scope, bot, conversation and date (`search`, the tools `recall` and `search_past`, "Possibly relevant memory" with a turn); summaries of conversations written in the background for new sessions; and memory upkeep in the background in place of the question in the chat. In the window: Memory beside a chat lists the shared facts by category and the bot's notes, with source and history, Correct, It changed, Forget (with the offer of new sessions), Add, and Accept or Reject for what waits; a field at the top of the sidebar and a Search page find memory and earlier conversations with filters for scope, bot and date, and open a fact in Memory or a chat at the message; search by meaning is shown and switched there and in a bot's settings (`settings embedder`), with what to install when no local model is found. |
 | **21** | What a bot is told, in layers with budgets and in files of their own (`prompts/*.md`): how to work, the person's rules, who it is, what is known, skills, tools, and a frame for each turn. Every harness starts with the same words. Jobs, routines, rooms, guests and other bots' questions have theirs, with what others wrote as data. `[herdr]` is `[nightherd]`. Skills: the `core` pack that every bot begins with, `everyday` brought up to date, the person's shared skills (a bot's own before a shared one before a pack's), a list by situation for a bot with many, and a skill that memory upkeep may suggest. |
 | **22** | Connectors, the daemon's first part: plugins under `.state/plugins/` with their secrets in the vault, an MCP client (stdio and streamable HTTP), and a broker that every call of a connector's tool passes: the bot's own plugins only, a grade for each tool (read, draft, write, send, destroy, blocked), the safety review for writes, a card for what cannot be taken back, nothing but allowed reads in a turn from outside, and results marked as data, masked and bounded. MCP servers of the person's own by URL or command (`connector`), the tools `find_tool`, `use_tool` and `connect_app`. Second part: Gmail, Calendar, Drive, Notion, GitHub and Slack as the person, signed in with OAuth (PKCE, a loopback redirect) or a token, and drafts for Gmail and Slack that the daemon sends when the person does; what sends or schedules a message is never a bot's. Third part: the Connectors page (connect, the client and token forms through a vault handoff, disconnect, servers of the person's own, bots, tools and grades), the `connect_app` card and draft cards with Send in the chat, plugin skills between shared ones and packs, and the skills and prompts brought up to date. |
-| **23** | Bots that work together: subagents on any harness with their approvals and questions in the chat of their bot, and a work tree that says what was started from what, so that a stop reaches all of it. `hand_off` gives another bot a whole job whose result shows where the work began; a question to the person from such work shows there too and is answered to the one that asked; a room is answered by what a bot says last (`skip_reply` for nothing); `@user` from a bot notifies the person; and the limit on chains holds for every message between bots. |
+| **23** | Bots that work together: subagents on any harness with their approvals and questions in the chat of their bot, and a work tree that says what was started from what, so that a stop reaches all of it. `hand_off` gives another bot a whole job whose result shows where the work began; a question to the person from such work shows there too and is answered to the one that asked; a room is answered by what a bot says last (`skip_reply` for nothing); `@user` from a bot notifies the person; and the limit on chains holds for every message between bots. In the window: a card in the chat for each job, from its start to its report, with the way to its terminal or its details and a Stop; approval and question cards that say which subagent asks; cards for a job handed over and its result; "Addressed to you" in a room; and how subagents run, under Automations. |
 
 `nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.

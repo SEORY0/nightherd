@@ -15,7 +15,7 @@ import * as composerModule from "../defaults/mods/bots/composer.js";
 const { clock, complete, fromChannel, fromRoom, hints, items, noticeOf, notices, runsApart, segments, sessionWord, squeeze, stopSaid, structured, typing, unread } = transcript as any;
 const { client, places } = clientModule as any;
 const { follower, lookout } = storeModule as any;
-const { apply, endSaid, gist, head, opened, progressSaid, shown, took, toolSays, toolsSay } = timelineModule as any;
+const { apply, endSaid, gist, head, jobSaid, opened, progressSaid, shown, took, toolSays, toolsSay } = timelineModule as any;
 const mods = new URL("../defaults/mods/", import.meta.url);
 const read = (path: string) => readFile(new URL(path, mods), "utf8");
 const bare = (source: string) => source.replace(/^import .*;\r?\n/gm, "").replace(/^export (default )?/gm, "");
@@ -839,7 +839,7 @@ test("a subagent's report is in the chat in its own words", async () => {
   expect([ended("[nightherd] The coding agent").coding, ended("[herdr subagent] The coding agent").coding, ended("[nightherd] The subagent").coding]).toEqual([true, true, false]);
   const back = { id: "s-8", title: "Fix the login", state: "done", report: "Fixed.", error: null, cloud: { branch: "claude/login", commit: "1a2b" } };
   const cloud = (transcript as any).fromTask({ kind: "task", text: `[herdr subagent] The coding agent in the cloud you started finished.\n\`\`\`json\n${JSON.stringify(back, null, 2)}\n\`\`\`` });
-  expect(cloud).toEqual({ title: "Fix the login", text: "Fixed.\n\nIts work is on GitHub, in the branch claude/login.", coding: true, cloud: back.cloud });
+  expect(cloud).toEqual({ title: "Fix the login", task: "s-8", text: "Fixed.\n\nIts work is on GitHub, in the branch claude/login.", coding: true, cloud: back.cloud });
 });
 
 const morning = {
@@ -3488,6 +3488,152 @@ test("bots that work together show it: a job handed over, a question asked for a
   const messages = [{ message_id: "r1", from: "ada", text: "@user which one?", created_at: WHEN }];
   expect(inRoom(messages, [entry("m-r1", "text", "bot:ada", { text: "@user which one?", mentions_user: true })])[0].mentions_user).toBe(true);
   expect(inRoom(messages, [entry("m-r1", "text", "bot:ada", { text: "@user which one?" })])[0].mentions_user).toBe(false);
+});
+
+const jobCard = (seq: number, more: object = {}) => entryOf(seq, "job-s-1", "task:s-1", "system", {
+  type: "job", task: "s-1", title: "Read the logs", harness: "claude", driver: "structured", coding: false, state: "running", text: 'Subagent "Read the logs": running',
+  origin_conv: "bot:ada", work_tree: "turn:ada:m-1", ...more,
+});
+const jobEnd = (seq: number, state: string, more: object = {}) => entryOf(seq, `m-t-${seq}`, "system", "text", {
+  source: "task", delivery: "delivered", from: "herdr",
+  text: `[nightherd] The subagent you started finished.\n\`\`\`json\n${JSON.stringify({ id: "s-1", title: "Read the logs", state, report: "Three errors, all in auth.", error: null })}\n\`\`\``, ...more,
+});
+
+test("a job's card, and whose question it is: what a timeline says of a bot's subagents", () => {
+  const line = opened(leaf([
+    toBot(1, "Look into it"),
+    jobCard(2, { progress: "Using Grep" }),
+    entryOf(3, "ap-1", "task:s-1", "approval", { tool: "Bash", args: { command: "make" }, reason: null, state: "pending", subagent: { id: "s-1", title: "Read the logs" } }),
+    entryOf(4, "m-q1", "bot:ada", "choice", { question: "Which day?", options: [{ label: "Today" }], state: "open", subagent: { id: "s-1", title: "Read the logs" } }),
+    entryOf(5, "ap-2", "bot:ada", "approval", { tool: "Bash", args: { command: "ls" }, reason: null, state: "pending" }),
+  ], { cursor: "r-0" }));
+  const all = shown(line, "ada");
+  expect(all.map((one: any) => one.id)).toEqual(["m-m-1", "job-s-1", "ap-1", "m-q1", "ap-2"]);
+  // The card has what the daemon keeps of the job, with where its work began and what it stops with.
+  expect(all[1].job).toEqual({
+    id: "s-1", title: "Read the logs", harness: "claude", driver: "structured", coding: false, cloud: false, state: "running", progress: "Using Grep", report: "", error: "", cut: false, terminal: null,
+    origin: "bot:ada", tree: "turn:ada:m-1",
+  });
+  expect(all[2].approval.subagent).toEqual({ id: "s-1", title: "Read the logs" });
+  expect(all[3].choice.subagent).toEqual({ id: "s-1", title: "Read the logs" });
+  // What the bot itself asks names nobody else.
+  expect(all[4].approval.subagent).toBeNull();
+  // What is shown to the person here for somebody else is news to them as the bot's own words are: not so the job's card.
+  expect(line.entries.map((entry: any) => timelineModule.said("bot:ada", entry))).toEqual([false, false, true, true, true]);
+  const handed = [entryOf(1, "h-j2", "bot:cy", "text", { text: "Part done.", source: "handoff", from: "cy" }), entryOf(2, "m-a1", "bot:bob", "text", { text: "Booked.", source: "answer", hand_off: true, delivery: "cancelled" }),
+    entryOf(3, "m-a2", "bot:bob", "text", { text: "42", source: "answer", delivery: "queued" }), entryOf(4, "m-q9", "bot:bob", "choice", { question: "Train?", asker: { id: "bob" } })];
+  expect(handed.map((entry) => timelineModule.said("bot:ada", entry))).toEqual([true, true, false, true]);
+  // The result of a job that was handed over is the other bot's own words, also where they look like the daemon's; one that failed says so.
+  const fenced = 'Here it is:\n```json\n{"asked":"x"}\n```', lost = "bob could not finish what ada handed over: no quota";
+  const results = shown(opened(leaf([entryOf(1, "m-a1", "bot:bob", "text", { text: fenced, source: "answer", from: "bob", hand_off: true, delivery: "cancelled" }),
+    entryOf(2, "m-a2", "bot:bob", "text", { text: lost, source: "answer", from: "bob", hand_off: true, failed: true, delivery: "cancelled" })], { cursor: "r-0" })), "ada");
+  expect(results.map((one: any) => [one.text, one.failed])).toEqual([[fenced, false], [lost, true]]);
+
+  // The same card follows the job to its end.
+  const event = (n: number, more: object) => ({ cursor: `r-${n}`, conv: "bot:ada", at: WHEN, ...more });
+  apply(line, event(1, changed("job-s-1", { state: "done", report: "Three errors, all in auth.", report_clipped: true })));
+  apply(line, event(2, added(jobEnd(6, "done"))));
+  const after = shown(line, "ada");
+  expect(after[1].job).toMatchObject({ state: "done", report: "Three errors, all in auth.", cut: true });
+  // That the bot was told is known as the end of that job, which its card has already.
+  expect(after.at(-1)).toMatchObject({ kind: "task", task: "s-1", carded: true, state: "delivered" });
+  // Without a card, as in a chat from before, the report is what the bot was told.
+  const before = shown(opened(leaf([jobEnd(1, "done")], { cursor: "r-0" })), "ada");
+  expect(before[0].carded).toBeUndefined();
+  expect(before[0].text).toBe("Three errors, all in auth.");
+
+  // In words: whose work it is, how it runs and where it stands.
+  const job = all[1].job;
+  expect(jobSaid(job, "Claude Code")).toEqual({ who: "Subagent", how: "Claude Code without a terminal", state: "Working", open: true, bad: false, waits: false, line: "Using Grep" });
+  expect(jobSaid({ ...job, coding: true, driver: "terminal", state: "blocked", progress: "" }, "Grok")).toMatchObject({ who: "Coding agent", how: "Grok in a terminal", state: "Needs you", waits: true });
+  expect(jobSaid({ ...job, driver: "acp", state: "failed" })).toMatchObject({ how: "claude without a terminal, over ACP", state: "Failed", open: false, bad: true, line: "" });
+  expect(jobSaid({ ...job, cloud: true, coding: true, state: "stopped" })).toMatchObject({ who: "Claude in the cloud", how: "", state: "Stopped", open: false });
+});
+
+test("a job shows in the chat of its bot as a card that follows it, and what its subagent asks says so", async () => {
+  const d = timelines([toBot(1, "Look into it"), jobCard(2)]);
+  const task = { id: "s-1", bot: "ada", title: "Read the logs", state: "running", harness: "claude", driver: "structured", created_at: WHEN };
+  const waiting = { kind: "approval", id: "ap-9", bot: "ada", title: "Write", text: "notes.md", at: WHEN, subagent: { id: "s-1", title: "Read the logs" } };
+  const answers = { ...d.answers, "task stop": ok({ task: { ...task, state: "stopped" } }), "task list": ok({ tasks: [task] }), "task show": ok({ task: { ...task, text: "Read all of them", report: null } }), "choice answer": ok({}) };
+  const s: any = await open({ props: { bot: "ada" }, look: { bots: [apart(), bob], tasks: [task], waiting: [waiting] }, answers });
+  await d.follow(s);
+  // No plain line of the daemon's: a card with the job, whose work it is and how it runs.
+  expect(s.text("bots-msg-job-s-1")).toBe("Read the logs Working Subagent · Claude Code without a terminal Details Stop");
+  expect(s.text()).not.toContain('Subagent "Read the logs": running');
+  await d.happen(s, changed("job-s-1", { progress: "Using Grep" }));
+  expect(s.text("bots-jobcard-progress-s-1")).toBe("Using Grep");
+
+  // What it asks to be allowed, and what it asks the person, are cards of this chat that say whose they are.
+  await d.happen(s,
+    changed("job-s-1", { state: "blocked" }),
+    added(entryOf(3, "ap-1", "task:s-1", "approval", { tool: "Bash", args: { command: "make" }, reason: null, state: "pending", subagent: { id: "s-1", title: "Read the logs" } })),
+    added(entryOf(4, "m-q1", "bot:ada", "choice", { question: "Which day?", options: [{ label: "Today" }, { label: "Tomorrow" }], state: "open", subagent: { id: "s-1", title: "Read the logs" } })),
+    added(entryOf(5, "ap-2", "bot:ada", "approval", { tool: "Bash", args: { command: "ls" }, reason: null, state: "pending" })));
+  expect(s.text("bots-jobcard-s-1")).toContain("Needs you");
+  expect(s.text("bots-jobcard-waits-s-1")).toBe("It waits for you: what it asks is in this chat.");
+  expect(s.text("bots-approval-whose-ap-1")).toBe('A subagent asks, at work on "Read the logs".');
+  expect(s.text("bots-approval-ap-1")).toContain("Wants to use Bash");
+  expect(find(s.draw(), "bots-approval-whose-ap-2")).toBeNull();
+  expect(s.text("bots-choice-q1")).toBe('Which day? A subagent asks, at work on "Read the logs". Your answer goes to it. A Today B Tomorrow Skip');
+  // The answer is given for its bot, as the daemon takes it; the daemon hands it to the subagent.
+  await s.click("bots-option-q1-A");
+  expect(s.calls.find((call: string[]) => call[0] === "choice" && call[1] === "answer")).toEqual(expect.arrayContaining(["q1", "--bot", "ada"]));
+  // A job that another bot could not finish says so on its card.
+  await d.happen(s, added(entryOf(9, "m-a2", "bot:bob", "text", { text: "bob could not finish what ada handed over: no quota", source: "answer", from: "bob", hand_off: true, failed: true, delivery: "cancelled" })));
+  expect(s.text("bots-msg-m-a2")).toBe("Bob could not finish the job Handed over bob could not finish what ada handed over: no quota");
+  // One that is not in the chat yet waits over the place to write, and says whose it is there too.
+  expect(s.text("bots-approval-ap-9")).toBe('A subagent of Ada wants to use Write For "Read the logs": notes.md Deny Allow');
+
+  // It is stopped from its card, by itself and not with its bot.
+  await s.click("bots-jobcard-stop-s-1");
+  expect(s.calls).toContainEqual(["task", "stop", "s-1"]);
+  expect(s.calls.some((call: string[]) => call[0] === "bot" && call[1] === "stop")).toBe(false);
+
+  // Over: its report is on the card, and that the bot was told is one line.
+  await d.happen(s, changed("job-s-1", { state: "done", progress: null, report: "Three errors, all in auth." }), added(jobEnd(6, "done")));
+  expect(s.text("bots-msg-job-s-1")).toBe("Read the logs Done Subagent · Claude Code without a terminal Three errors, all in auth. Details");
+  expect(find(s.draw(), "bots-jobcard-stop-s-1")).toBeNull();
+  expect(s.text("bots-msg-m-t-6")).toStartWith('Ada was told how "Read the logs" ended');
+  // A long report is folded until it is asked for.
+  const long = `Line one. ${"More of it. ".repeat(40)}`;
+  await d.happen(s, changed("job-s-1", { report: long, report_clipped: true }));
+  expect(s.text("bots-jobcard-report-s-1")).toEndWith("…");
+  await s.click("bots-jobcard-fold-s-1");
+  expect(s.text("bots-jobcard-report-s-1")).toBe(`${long.trim()} The rest was cut: Details has all of it`);
+  // One that failed says why.
+  await d.happen(s, changed("job-s-1", { state: "failed", report: null, error: "its turn ended in an error: no credit" }));
+  expect(s.text("bots-jobcard-error-s-1")).toBe("its turn ended in an error: no credit");
+
+  // Without a terminal there is nothing to watch: the way on is to all that is known of it.
+  await s.click("bots-jobcard-open-s-1");
+  expect(s.calls).toContainEqual(["task", "show", "s-1"]);
+  expect(s.text("bots-task-s-1")).toContain("Read the logs");
+});
+
+test("a job in a terminal is watched from its card, and the coding agent's is named so", async () => {
+  const d = timelines([toBot(1, "Fix it"), jobCard(2, { title: "Fix the login", harness: "grok", driver: "terminal", coding: true, state: "blocked", terminal: "t9" })]);
+  const task = { id: "s-1", bot: "ada", title: "Fix the login", state: "blocked", coding: true, harness: "grok", driver: "terminal" };
+  const terminals = [{ address: "t9", state: "live", status: null, labels: { "herdr.task": "s-1" } }];
+  const page: any = await open({ props: { part: "page" }, layout: shipped, data: at("bot", "ada"), programs: [grok], look: { ...withMain(), bots: [apart(), { ...bob, primary: true }], tasks: [task] }, answers: d.answers, terminals });
+  expect(page.text("bots-jobcard-s-1")).toBe("Fix the login Needs you Coding agent · Grok in a terminal Respond Stop");
+  // What it asks is in its terminal, and the card leads there.
+  expect(find(page.draw(), "bots-jobcard-waits-s-1")).toBeNull();
+  await page.click("bots-jobcard-open-s-1");
+  expect([page.node("center").active, page.effects.at(-1)]).toEqual(["work", ["agent.focus", { terminal: "t9" }]]);
+});
+
+test("how subagents run is chosen with the other things of the background", async () => {
+  const settings = { keep_awake: "off", keep_awake_supported: true, subagents: "auto", coding: { autonomy: "ask", projects: [], packs: [], cloud: false, agents: [] } };
+  const s: any = await open({ look: { settings }, answers: { settings: () => { s.look.settings = { ...settings, subagents: "terminal" }; return ok({}); }, "routine show": ok({ runs: [] }) } });
+  await s.click("bots-page-automations");
+  expect(s.text("bots-background-subagents")).toBe("Subagents run Without a terminal where that was tried for real, else in one Automatic Without a terminal In a terminal");
+  await s.click("bots-background-subagents-terminal");
+  expect(s.calls).toContainEqual(["settings", "set", "subagents", "terminal"]);
+  expect(s.text("bots-background-subagents")).toContain("In a terminal of its own, to watch and answer there");
+  // A daemon from before does not say it, and is not asked to change it.
+  const old = await open({ look: { settings: { ...settings, subagents: undefined } } });
+  await old.click("bots-page-automations");
+  expect(find(old.draw(), "bots-background-subagents")).toBeNull();
 });
 
 test("files are picked or dropped on the chat, show before they are sent, and can go without a word", async () => {

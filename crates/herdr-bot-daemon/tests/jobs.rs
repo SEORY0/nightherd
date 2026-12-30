@@ -541,6 +541,15 @@ fn what_a_subagent_asks_the_person_is_answered_to_it() {
         "{open}"
     );
     assert_eq!(fakes.state(&id), "blocked");
+    // What waits for the person says so too, for the window's first page.
+    let overview = fakes.ok("overview", json!({}));
+    let waits = overview["waiting"].as_array().unwrap();
+    let waits = waits.iter().find(|one| one["kind"] == "choice").unwrap();
+    assert_eq!(
+        (&waits["id"], &waits["subagent"]),
+        (&json!(choice), &json!({"id": id, "title": "Pick"})),
+        "{waits}"
+    );
 
     let before = fakes.log().len();
     fakes.ok(

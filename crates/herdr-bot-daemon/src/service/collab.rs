@@ -22,15 +22,19 @@
 //! **`@user`.** A bot that addresses the person, in a room or in its answer,
 //! is a notice for the person, and a mark on the room's message.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::routines::plain;
 use super::subagents::{MAX_REPORT_BYTES, clip};
 use super::{Params, Reply, Service, ServiceError, USER};
+use crate::files::write_atomic;
 use crate::mentions;
+use crate::paths::BotHome;
 use crate::prompt::template::{fill, part};
 use crate::registry;
 use crate::rooms::NewRoomMessage;
@@ -49,19 +53,40 @@ const MAX_MENTIONS: usize = 50;
 /// What is left of a room's message for the frame around it.
 const ROOM_FRAME_BYTES: usize = 4_096;
 
+/// Under `.state/`: who said it has nothing to add to a room, and what the
+/// person was not told of yet. Both outlast the daemon, so that a restart
+/// neither posts an answer that was skipped nor loses a notice.
+const KEPT: &str = "collab.json";
+
 /// A bot addressed the person.
+#[derive(Clone, Serialize, Deserialize)]
 struct Mention {
     id: u64,
     bot: String,
     /// The room it was said in, or none for the bot's own chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     room: Option<String>,
     text: String,
     /// The entry of the conversation that has it, where that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     entry: Option<String>,
+}
+
+/// What is kept in [`KEPT`].
+#[derive(Default, Serialize, Deserialize)]
+struct Kept {
+    #[serde(default)]
+    skips: HashMap<String, String>,
+    #[serde(default)]
+    mentions: Vec<Mention>,
+    #[serde(default)]
+    next_mention: u64,
 }
 
 #[derive(Default)]
 pub(super) struct Collab {
+    /// Where the skips and the mentions are kept; none keeps them in memory only.
+    path: Option<PathBuf>,
     /// Bots that said they have nothing to add to a room, each with the
     /// message that began the turn in which it said so.
     skips: Mutex<HashMap<String, String>>,
@@ -75,6 +100,49 @@ pub(super) struct Collab {
     /// Questions that also show where the work began, while they are open:
     /// the bot that asked, and that conversation.
     relayed: Mutex<HashMap<String, (String, String)>>,
+}
+
+impl Collab {
+    /// With what was kept before the daemon stopped. A file that cannot be
+    /// read is begun anew: nothing but notices and skips is in it.
+    pub(super) fn load(home: &BotHome) -> Self {
+        let path = home.state_dir().join(KEPT);
+        let kept = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<Kept>(&bytes).unwrap_or_else(|e| {
+                eprintln!(
+                    "nightherd-botd: {} cannot be read, and is begun anew: {e}",
+                    path.display()
+                );
+                Kept::default()
+            }),
+            Err(_) => Kept::default(),
+        };
+        // A number that was given out is not given out again.
+        let next = kept.mentions.iter().map(|mention| mention.id + 1).max();
+        Self {
+            path: Some(path),
+            skips: Mutex::new(kept.skips),
+            next_mention: AtomicU64::new(kept.next_mention.max(next.unwrap_or(0))),
+            mentions: Mutex::new(kept.mentions),
+            ..Self::default()
+        }
+    }
+
+    /// Writes the skips and the mentions down as they are now.
+    fn keep(&self) {
+        let Some(path) = &self.path else { return };
+        let kept = Kept {
+            skips: self.skips.lock().unwrap().clone(),
+            mentions: self.mentions.lock().unwrap().clone(),
+            next_mention: self.next_mention.load(Ordering::Relaxed),
+        };
+        let written = serde_json::to_vec(&kept)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| write_atomic(path, &bytes));
+        if let Err(e) = written {
+            eprintln!("nightherd-botd: cannot write {}: {e}", path.display());
+        }
+    }
 }
 
 /// The turn of a bot that a room's message began.
@@ -205,6 +273,10 @@ impl Service {
                 body,
             };
             self.chat_add_to(&conv, new);
+        } else if failed {
+            // Its card in that chat says that nothing came of it.
+            let entry = message_entry(&result.message_id);
+            self.chat_update(from, &entry, json!({ "failed": true }));
         }
         // The bot that handed it over learns of it with its next turn.
         let entry = message_entry(&result.message_id);
@@ -277,6 +349,9 @@ impl Service {
         whole: bool,
     ) -> Option<String> {
         let skipped = self.collab.skips.lock().unwrap().remove(bot);
+        if skipped.is_some() {
+            self.collab.keep();
+        }
         let (began, at) = self.room_turn(store, bot, turn)?;
         let skipped = skipped.is_some_and(|turn| turn == began);
         // An error, or what a terminal showed, is for the person alone.
@@ -372,6 +447,7 @@ impl Service {
         };
         drop(store);
         self.collab.skips.lock().unwrap().insert(bot.clone(), began);
+        self.collab.keep();
         Ok(json!({ "bot": bot, "room": at.room, "message": at.message_id, "skipped": true }))
     }
 
@@ -399,6 +475,7 @@ impl Service {
             let over = mentions.len().saturating_sub(MAX_MENTIONS);
             mentions.drain(..over);
         }
+        self.collab.keep();
         // Whoever follows the conversation knows at once.
         let fields = json!({ "bot": bot, "entry": entry });
         self.events.emit(&conv, "mention", &self.at(), fields);
@@ -430,8 +507,15 @@ impl Service {
     }
 
     pub(super) fn mention_told(&self, id: &str) {
-        let mut mentions = self.collab.mentions.lock().unwrap();
-        mentions.retain(|mention| mention.id.to_string() != id);
+        let before = {
+            let mut mentions = self.collab.mentions.lock().unwrap();
+            let before = mentions.len();
+            mentions.retain(|mention| mention.id.to_string() != id);
+            before != mentions.len()
+        };
+        if before {
+            self.collab.keep();
+        }
     }
 
     // Questions of a bot that works for another one

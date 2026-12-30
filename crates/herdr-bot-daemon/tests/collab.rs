@@ -448,6 +448,16 @@ fn the_result_of_a_job_handed_on_goes_to_the_chat_the_work_began_in_and_who_hand
         text.starts_with("c could not finish what a handed over: ") && text.contains("no quota"),
         "{text}"
     );
+    // Its card in the chat of a says that nothing came of it.
+    let entry = format!("m-{}", failed["message_id"].as_str().unwrap());
+    let shown = chat(&rig, "bot:a");
+    let card = shown.iter().find(|one| one["id"] == entry.as_str());
+    let card = card.unwrap_or_else(|| panic!("{shown:?}"));
+    assert_eq!(
+        (&card["body"]["hand_off"], &card["body"]["failed"]),
+        (&json!(true), &json!(true)),
+        "{card}"
+    );
 }
 
 #[test]
@@ -727,6 +737,47 @@ fn what_a_bot_says_last_in_a_rooms_turn_is_posted_to_the_room() {
         (&json!("a"), &Value::Null),
         "{mention}"
     );
+}
+
+#[test]
+fn a_restart_keeps_what_was_skipped_and_who_was_addressed() {
+    let mut rig = Rig::new();
+    let (a, b) = room(&rig, json!({}));
+    rig.ok("room.send", json!({"room": "r", "text": "@a what now?"}));
+    work(&rig, "a", &a);
+    ends(&rig, "a", "@user please decide by Friday.");
+    assert_eq!(said(&rig).len(), 2);
+
+    // b says it has nothing to add, and the daemon stops before its turn ends.
+    rig.ok("room.send", json!({"room": "r", "text": "@b and you?"}));
+    work(&rig, "b", &b);
+    rig.ok("room.skip", json!({"bot": "b", "caller": b}));
+    assert_eq!(said(&rig).len(), 3);
+    rig.restart();
+
+    // What it says last is still not posted, and the person is still told who addressed them.
+    ends(&rig, "b", "Nothing to add.");
+    assert_eq!(said(&rig).len(), 3, "{:?}", said(&rig));
+    let told = notices(&rig);
+    let mention = told.iter().find(|notice| notice["kind"] == "mention");
+    let mention = mention.unwrap_or_else(|| panic!("{told:?}"));
+    assert_eq!(
+        (&mention["bot"], &mention["room"]),
+        (&json!("a"), &json!("r")),
+        "{mention}"
+    );
+    // Told once: neither again now, nor after one more restart.
+    rig.restart();
+    let again = notices(&rig);
+    assert!(
+        again.iter().all(|notice| notice["kind"] != "mention"),
+        "{again:?}"
+    );
+    // The skip was for that one turn: the next answer of b is posted.
+    rig.ok("room.send", json!({"room": "r", "text": "@b sure?"}));
+    work(&rig, "b", &b);
+    ends(&rig, "b", "Sure.");
+    assert_eq!(said(&rig).last().unwrap()["text"], "Sure.");
 }
 
 /// The last thing on record that the bot said.

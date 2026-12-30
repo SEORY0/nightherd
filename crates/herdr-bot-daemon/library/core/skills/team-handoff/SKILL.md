@@ -8,7 +8,7 @@ metadata:
 
 # Team handoff
 
-The person talks to you, so the result stays yours, also when another assistant does the work.
+The person talks to you, so it stays yours to see that they get a result, also when another assistant does the work.
 
 1. **See who is there** with `list_bots`: each assistant and what it is for. If nobody is meant for it, or it is quick, do it yourself.
 2. **Write the request so that it stands alone.** The other assistant cannot see this chat. Say what is wanted and why, what is known already, what was decided, the form the answer should have, and by when it matters. Give the text of what you refer to, not "see above".

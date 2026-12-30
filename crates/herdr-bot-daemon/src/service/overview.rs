@@ -59,9 +59,14 @@ impl Service {
                 }));
             }
             for asked in store.open(&bot.id) {
-                all.push(json!({
+                let mut waits = json!({
                     "kind": "choice", "id": asked.message_id, "bot": bot.id, "title": "", "text": preview(&asked.text), "at": asked.created_at,
-                }));
+                });
+                // Asked by a subagent of that bot, which gets the answer.
+                if let Some(job) = asked.task.as_ref().and_then(|task| store.tasks.find(task)) {
+                    waits["subagent"] = json!({ "id": job.id, "title": job.title });
+                }
+                all.push(waits);
             }
         }
         // Facts that a bot saved and that wait for the person (see `memory`).

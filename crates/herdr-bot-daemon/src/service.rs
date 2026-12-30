@@ -490,7 +490,7 @@ impl Service {
             forgets: AtomicU64::new(0),
             upkeep_marks: Mutex::default(),
             connectors: connectors::Connectors::default(),
-            collab: collab::Collab::default(),
+            collab: collab::Collab::load(home),
         };
         // Deliveries of room messages that a crash kept from being queued.
         {

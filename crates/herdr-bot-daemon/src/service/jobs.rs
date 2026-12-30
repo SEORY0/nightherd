@@ -909,6 +909,9 @@ fn card(task: &Task) -> Value {
             body[key] = value;
         }
     }
+    if task.cloud.is_some() {
+        body["cloud"] = json!(true);
+    }
     if task
         .report
         .as_ref()
