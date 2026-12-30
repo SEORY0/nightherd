@@ -91,7 +91,7 @@ pub(super) struct Place {
 }
 
 impl Service {
-    fn blobs(&self) -> Blobs {
+    pub(super) fn blobs(&self) -> Blobs {
         Blobs::of(&self.home)
     }
 

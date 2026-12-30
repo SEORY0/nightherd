@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use super::channels::for_the_person;
+use super::channels::{Reported, for_the_person};
 use super::choices::CHOICE;
 use super::questions::QUESTION;
 use super::sessions::APPROVAL;
@@ -30,7 +30,7 @@ use crate::prompt::situation;
 use crate::registry;
 use crate::rooms::NewRoomMessage;
 use crate::routines::{
-    Cause, DELIVER_DM, DELIVER_ORIGIN, DELIVER_ROOM, MAX_CONSECUTIVE_FAILURES, NOTHING_NEW, Outcome, Routine, RoutineOrigin, RoutineState,
+    Cause, DELIVER_CHANNEL, DELIVER_DM, DELIVER_ORIGIN, DELIVER_ROOM, MAX_CONSECUTIVE_FAILURES, NOTHING_NEW, Outcome, Routine, RoutineOrigin, RoutineState,
     Run, RunState, TriggerMeta, says_nothing,
 };
 use crate::schedule::{self, Due, On, Trigger, When};
@@ -1468,7 +1468,7 @@ impl Service {
         // What there is to tell. A quiet run that found nothing tells nobody anything.
         let report = answer.as_ref().filter(|a| !nothing_new && !says_nothing(a));
         let delivered_to = match report {
-            Some(text) => match self.deliver(routine, run, text)? {
+            Some(text) => match self.deliver(routine, run, text, unsure)? {
                 Some(to) => Some(to),
                 // Stopped, or gone with its bot, whose transcript must not begin again.
                 None => return Ok(()),
@@ -1491,10 +1491,14 @@ impl Service {
     }
 
     /// Puts what a run has to say where the routine's reports go: the chat
-    /// with its bot, the conversation it was asked for in, or a room. A room
-    /// that is gone, or that the bot is no longer in, leaves it in the chat
-    /// with a note. Returns where it went; nothing for a run that is over.
-    fn deliver(&self, routine: &Routine, run: &Run, text: &str) -> Result<Option<String>, ServiceError> {
+    /// with its bot, the conversation it was asked for in, a room, or a
+    /// linked channel of a messenger. A room that is gone, or that the bot
+    /// is no longer in, leaves it in the chat with a note; so does a channel
+    /// whose link is gone or off. To a channel it goes by itself only where
+    /// the person said that routines report (`notices`): anywhere else it
+    /// waits for their word, and is in the chat meanwhile. Returns where it
+    /// went; nothing for a run that is over.
+    fn deliver(&self, routine: &Routine, run: &Run, text: &str, unsure: bool) -> Result<Option<String>, ServiceError> {
         let wanted = match routine.deliver_to.as_deref() {
             Some(DELIVER_ORIGIN) => routine.origin.as_ref().and_then(|origin| origin.conv.strip_prefix(room_conv("").as_str())).map(str::to_owned),
             Some(to) => to.strip_prefix(DELIVER_ROOM).map(str::to_owned),
@@ -1527,6 +1531,15 @@ impl Service {
                 Err(e) => note = Some(format!("_The room {room} could not take this report ({}), so it is here._", e.message)),
             }
         }
+        let mut went = DELIVER_DM.to_owned();
+        if let Some(link) = routine.deliver_channel() {
+            match self.report_to_channel(&mut store, routine, run, link, text, unsure)? {
+                Reported::Queued => went = format!("{DELIVER_CHANNEL}{link}"),
+                // It is in the chat as what waits for their word, with what it says.
+                Reported::Waits => {}
+                Reported::Not(why) => note = Some(format!("_This report could not go to its channel ({why}), so it is here._")),
+            }
+        }
         // A bot in its own session has answered in its transcript already.
         if run.task.is_some() || note.is_some() {
             let text = match &note {
@@ -1536,7 +1549,7 @@ impl Service {
             let found = NewReply { id: Some(format!("run-{}", run.id)), text, by_routine: true, ..NewReply::default() };
             store.reply(&run.bot, found, now)?;
         }
-        Ok(Some(DELIVER_DM.to_owned()))
+        Ok(Some(went))
     }
 
     /// A run of a routine ended: counts it, ends a routine that had its

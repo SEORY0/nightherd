@@ -1067,6 +1067,11 @@ impl Store {
         }
     }
 
+    /// Whether a message may come from outside: what it begins is asked about.
+    pub fn from_outside(&self, message: &Message) -> bool {
+        self.is_from_outside(message)
+    }
+
     /// Whether what the bot does now may.
     pub fn outside(&self, bot: &str) -> bool {
         self.began(bot).is_some_and(|message| self.is_from_outside(message))

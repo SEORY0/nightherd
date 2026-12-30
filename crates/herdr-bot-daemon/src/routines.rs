@@ -57,6 +57,8 @@ const MAX_CURSOR_BYTES: usize = 500;
 pub const DELIVER_DM: &str = "dm";
 pub const DELIVER_ORIGIN: &str = "origin";
 pub const DELIVER_ROOM: &str = "room:";
+/// A linked channel of a messenger, by the name of its link: `channel:<link>`.
+pub const DELIVER_CHANNEL: &str = "channel:";
 
 pub fn says_nothing(answer: &str) -> bool {
     answer.trim_matches(|c: char| !c.is_alphanumeric()) == NOTHING_NEW
@@ -222,6 +224,11 @@ impl Routine {
         self.deliver_to.as_deref()?.strip_prefix(DELIVER_ROOM)
     }
 
+    /// The link of the channel its reports go to.
+    pub fn deliver_channel(&self) -> Option<&str> {
+        self.deliver_to.as_deref()?.strip_prefix(DELIVER_CHANNEL)
+    }
+
     fn day(&self, now: u64) -> Option<String> {
         Some(schedule::day(now, &schedule::zone(&self.time_zone).ok()?).to_string())
     }
@@ -287,10 +294,13 @@ impl Routine {
             None | Some(DELIVER_DM) => {}
             Some(DELIVER_ORIGIN) if self.origin.is_some() => {}
             Some(DELIVER_ORIGIN) => return Err(invalid("it was made in no conversation that its reports could go back to")),
-            Some(to) => match to.strip_prefix(DELIVER_ROOM) {
-                Some(room) => validate_bot_id(room)
+            Some(to) => match (to.strip_prefix(DELIVER_ROOM), to.strip_prefix(DELIVER_CHANNEL)) {
+                (Some(room), _) => validate_bot_id(room)
                     .map_err(|_| invalid(format!("invalid room id {room:?}: use 1-64 letters, digits, '-' or '_'")))?,
-                None => return Err(invalid(format!("reports go to \"dm\", \"origin\" or \"room:<id>\", not to {to:?}"))),
+                // A link is named as a connection's links are: no blanks, nothing that is not printed.
+                (_, Some(link)) => validate_bot_id(link)
+                    .map_err(|_| invalid(format!("invalid channel link {link:?}: use the name of a link, 1-64 letters, digits, '-' or '_'")))?,
+                _ => return Err(invalid(format!("reports go to \"dm\", \"origin\", \"room:<id>\" or \"channel:<link>\", not to {to:?}"))),
             },
         }
         if self.last_report.as_ref().is_some_and(|report| report.len() > MAX_LAST_REPORT_BYTES) {
@@ -896,7 +906,7 @@ mod tests {
         refused(|r| r.expires_at = Some("soon".into()));
         refused(|r| r.expires_at = Some("2026-02-30".into()));
 
-        for to in ["dm", "room:team", "room:ops_2", " dm "] {
+        for to in ["dm", "room:team", "room:ops_2", " dm ", "channel:eng", "channel:ops-2"] {
             let mut routine = routine();
             routine.deliver_to = Some(to.into());
             routine.validate().unwrap();
@@ -904,8 +914,11 @@ mod tests {
         }
         assert_eq!(checked(|r| r.deliver_to = Some("room:team".into())).unwrap().deliver_room(), Some("team"));
         assert_eq!(checked(|r| r.deliver_to = Some("dm".into())).unwrap().deliver_room(), None);
+        let to_channel = checked(|r| r.deliver_to = Some("channel:eng".into())).unwrap();
+        assert_eq!((to_channel.deliver_channel(), to_channel.deliver_room()), (Some("eng"), None));
         assert_eq!(checked(|r| r.deliver_to = Some(" ".into())).unwrap().deliver_to, None);
-        for to in ["room:", "room:a/b", "room:../x", "room:two words", "slack:#general", "everyone", "mail:a@b.c", "Room:team"] {
+        let bad = ["room:", "room:a/b", "room:../x", "room:two words", "slack:#general", "everyone", "mail:a@b.c", "Room:team"];
+        for to in bad.into_iter().chain(["channel:", "channel:two words", "channel:a\tb", "channel:../x", "channel:#general", "Channel:eng"]) {
             let mut routine = routine();
             routine.deliver_to = Some(to.into());
             assert!(routine.validate().is_err(), "{to}");

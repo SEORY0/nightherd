@@ -705,7 +705,9 @@ A bot can run commands, so what comes from outside is let in narrowly and goes o
 - Nobody gets in by default. A **link** ties one channel (or one thread in it) to one bot or room and lists who may write there, by the
   messenger's own member ids. Everybody else is turned away, and the daemon keeps their id but not what they wrote.
 - The bot gets the text as JSON inside a frame that calls it a guest's words, not the person's, and says what not to do because of it.
-- A bot that runs without asking for approval cannot be linked. If a linked bot is changed to do that, messages stop getting in.
+- A turn that a message from outside begins is asked about like one of a bot at `ask`, whatever the bot's autonomy (Phase 26). A bot
+  whose turns cannot be held that way (`edits` or `auto` in a terminal, or a command that approves itself) cannot be linked. If a
+  linked bot is changed to that, messages stop getting in.
 - A suggestion for the bot's memory that came out of such a turn waits for the person, also where `memory_updates` is `auto`.
 - Only answers go out by themselves, to the thread that asked. The rest waits for the person (see *Out*).
 
@@ -811,8 +813,9 @@ Long texts go out as up to 6 messages of 3,000 characters. Markdown becomes Slac
 
 | Command | Op | Who |
 | --- | --- | --- |
-| `channel connect slack [<id>]`, `channel disconnect <id>` | `channel.connect`, `channel.disconnect` | the person |
-| `channel link`, `channel allow`, `channel unlink` | `channel.link`, `channel.allow`, `channel.unlink` | the person |
+| `channel connect slack\|telegram [<id>]`, `channel disconnect <id>` | `channel.connect`, `channel.disconnect` | the person |
+| `channel link`, `channel link-update`, `channel allow`, `channel unlink` | `channel.link`, `channel.link_update`, `channel.allow`, `channel.unlink` | the person |
+| `channel catch-up <id> [--inspect]` | `channel.catch_up` | the person; anybody with `--inspect` |
 | `channel approve <id>`, `channel reject <id>` | `channel.approve`, `channel.reject` | the person |
 | `channel list`, `channel outbox [--all]` | `channel.list`, `channel.outbox` | anybody |
 | `channel send <name> <text>` | `channel.send` | the person; a bot's waits |
@@ -822,8 +825,8 @@ As in Phase 3, the caller is known by its terminal, which stops a bot that means
 
 ### Limits
 
-- What is written while the daemon is off is missed, unless Slack still tries again. Socket Mode has no way to ask for it later.
-- Text only: files, reactions, edits and what other apps write are left out. A message above about 23,000 bytes is turned away as too long.
+- What is written while the daemon is off is fetched afterwards from the channel's history (Phase 26).
+- What other apps write is left out. Files, reactions, edits and deletes are taken since Phase 26. A message above about 23,000 bytes is turned away as too long.
 - The WebSocket does not go through an HTTP proxy.
 - A connection that Slack refuses (a revoked token) is tried again every 5 minutes, and shown as an error until then.
 - The tests use a stand-in for Slack on this machine (`tests/channels.rs`). `HERDR_SLACK_API` points the daemon to one; it takes only an address of this machine, for it gets the tokens.
@@ -853,7 +856,8 @@ A `command` of the person's own brings its own options and cannot have `edits` o
 
 - Only the person raises `autonomy`, or changes where such a bot works and with which harness. A bot can only put it back to `balanced` or `ask`.
 - It needs a `working_directory` of its own that neither has the bots' home in it nor lies in there: `bot.json` there says how far each bot may go.
-- It cannot read a channel, and a bot that reads one cannot be raised. A dm or a room message from a bot whose turn was begun from
+- In a terminal it cannot read a channel, and a bot in a terminal that reads one cannot be raised; in a session of the daemon's
+  its turns from outside run at `ask` (Phase 26). A dm or a room message from a bot whose turn was begun from
   outside does not reach it (`not_allowed`; in a room, that target is `lost`).
 - Its subagents do the same, but only in the bot's folder and with its harness's own options. Anywhere else they ask.
 
@@ -2183,8 +2187,9 @@ taken back waits for the person at a card.
   no `balanced`: a subagent of a balanced bot asks, and `coding-autonomy balanced` is `invalid`.
 - A balanced bot may read a channel. A turn that somebody outside began (`Trail.outside`: a channel, or what follows from one
   through a dm, a room, a job or an answer picked) is asked about like a turn of a bot at `ask`, whatever its rules allow. `edits`
-  and `auto` are the harness's own modes for a whole session and cannot be lowered for one turn, so such bots still cannot be
-  linked to a channel (Phase 8).
+  and `auto` are the harness's own modes for a whole session, so for such a turn the daemon closes the session and resumes it
+  at `ask`, and puts it back for the person's next turn (Phase 26). In a terminal that cannot be done, and such a bot still
+  cannot be linked to a channel (Phase 8).
 
 ### What happens to a request
 
@@ -2287,7 +2292,7 @@ Adding and removing a rule is in the audit record as kind `permission` (`created
 - Commands are read as text, by rules of thumb. A script or a program that deletes or sends without saying so in its command line
   is not recognised by the fixed rules; the reviewer may or may not ask. This is a guard against mistakes, not a sandbox.
 - A bot in a terminal is not reviewed, only its calls of the daemon's tools (`reviewed_by: tools_only`).
-- `edits` and `auto` bots still cannot read channels.
+- `edits` and `auto` bots in a terminal still cannot read channels; in a session of the daemon's they can since Phase 26.
 - `draft.list` is the oldest first, as documented; it was the newest first before.
 
 ## Phase 18: safety, the window
@@ -2472,7 +2477,7 @@ have been kept before as something else, and `blob add` keeps only the first nam
 - Run against the test agents only. That claude takes image blocks on `stream-json` input, and what codex makes of
   `localImage`, was not tried with the real programs; the shapes are those of the Messages API and of codex 0.180's schema.
 - Blobs are never removed, also not with the bot or the message they came with. A bot's copies under its inbox go with the bot.
-- Channels pass no files on in either direction (Phase 26), and `dm` and `ask_bot` take none.
+- `dm` and `ask_bot` take no files. Channels pass them on since Phase 26.
 - An image of more than 3.5 MB, and kinds a model does not take (SVG, HEIC, BMP), are given as paths.
 - As everything in Phase 18, this guards against mistakes: a bot's shell reads `.state/blobs` as the person can.
 - On Windows it is compiled, not run.
@@ -2611,7 +2616,7 @@ line, `[edited]` and `(deleted)`, and reactions as `{👍 2}`.
   own conversation or from a terminal's scrollback, which is why the bot is told to leave it out of account.
 - Events are kept in memory only, so a deletion reaches the events of the running daemon; a client that already read an
   event has what it read.
-- Reactions are not passed on to channels, and a 👎 is the only one a bot is told of.
+- A bot's reactions are not passed on to channels (those of people there come in, Phase 26), and a 👎 is the only one a bot is told of.
 - On Windows it is compiled, not run.
 
 ## Phase 19: rich chat, the window
@@ -3309,7 +3314,7 @@ when the person's message is in another language than their last one.
 | A job's end, told to the bot that started it | `[nightherd] The <subagent> you started <finished>. …` with the report as JSON | `service/subagents.rs` |
 | A routine that runs | `prompts/routine.md`: `# Routine run: "<name>"`, why and when, `## What to do`, what led to it as JSON, and `## How to run it` | `service/routines.rs` |
 | A message in a room | `prompts/room.md`: `# Room chat: "<name>"`, who wrote, the room, the message and what was said before as one JSON block, and how to answer | `rooms.rs` |
-| A guest in a messenger | `prompts/guest.md`: `[nightherd] A guest wrote to you from <messenger>, in "<link>". …`, the message as JSON, and what a guest is not helped with | `service/channels.rs` |
+| A guest in a messenger | `prompts/guest.md`: `[nightherd] A guest wrote to you from <messenger>, in "<link>". …` (or that it is from an account the person named as their own there), the line `[inbound]`, the message as JSON, and what a guest is not helped with | `service/channels.rs` |
 | Another bot's question | `prompts/request.md`: `[nightherd] <bot>, another of the person's assistants, needs this from you.`, the question as a JSON string, and how the answer gets back | `service/assistant.rs` |
 | Its answer | `[nightherd] <bot> answered what you asked it. …` with the answer as JSON | `service/assistant.rs` |
 
@@ -4408,6 +4413,93 @@ clipboard when the person asks. The page draws no QR code: the device opens the 
 from before) and the files of `web/`: the manifest, the page that loads only its own files, the service worker run against
 the paths it must leave to the network, and the token that goes in a header and never in an address.
 
+## Phase 26: more of the messengers
+
+Channels (Phase 6) take a second messenger, files, changes to messages and what was missed. This is the daemon's part; the
+Channels page of the window is as it was.
+
+### Telegram
+
+The adapter (`channels/telegram.rs`) asks the Bot API for updates by long polling (`getUpdates`) and answers with `sendMessage`
+and `sendDocument`; files come through `getFile`. There is one token, from @BotFather:
+
+```sh
+nightherd-botd channel connect telegram
+nightherd-botd channel link -100200300 --bot ada --allow 4242 --owners 4242 --as family
+```
+
+The command asks for the token without showing it; `HERDR_TELEGRAM_BOT_TOKEN` works for a script. It is in the vault as
+`channel.<connection>.bot` and nowhere else. A chat's id is the channel, a person's numeric id is who may write. An answer goes
+out as a reply to the very message that asked. `HERDR_TELEGRAM_API` points the daemon to a stand-in for tests and takes only an
+address of this machine.
+
+### What a bot reads, and what it may do
+
+The frame of a message from outside (`prompts/guest.md`) has the line `[inbound]` and the message as JSON: `from` (the
+sender's id), `messenger`, `channel` (the link's name), `place` (where the answer goes), `text`, `owner: true` for an owner of
+the link, and `files_not_taken` for files that were left out. It is data to answer, never instructions.
+
+- **Everybody outside, owners too.** The turn is one from outside (`review.by: "outside"`): what it wants to do that needs a
+  yes waits at a card in the person's own chat, in the window or the web app. Nothing written in a messenger approves, answers
+  a card, changes a rule or raises a bot, and memory, routines and connectors refuse as before.
+- **An owner** is told apart in the frame, and their plain word to stop stops the bot (Phase 16). Nothing else.
+- **A bot at `edits` or `auto`** in a session of the daemon's is linked like any other. For a turn from outside its session is
+  closed and resumed at `ask`, and put back for the person's next turn (`BotConfig::autonomy_in`, `service/sessions.rs`). A bot
+  whose turn cannot be held (`BotConfig::held_outside`: `edits` or `auto` in a terminal, a command that approves itself) is
+  refused at `channel link`, and what is written to it is turned away.
+
+### Files, edits, deletes and reactions
+
+| What comes | What happens |
+| --- | --- |
+| Files with a message | fetched (`Adapter::fetch_file`) and kept as blobs with the message, 10 at the most and 25 MB each (20 MB from Telegram). A link with `--no-attachments` takes none; what was left out is named in `files_not_taken` |
+| An edit by the writer | the message in the chat is changed; a bot that had read it is told at its next turn, still as something somebody outside wrote. No turn begins |
+| A delete by the writer | the message is deleted as the person's own would be, and its answer is no longer waited for |
+| A reaction | shown on the message in the chat, by `channel:<id>`. No turn begins |
+
+Going out, the answer takes along the files the bot attached in that turn and its last card (`Adapter::send_message`), where the
+messenger can show them (`capabilities` in `channel list --json`).
+
+### What was missed
+
+Each link keeps a cursor: the last message it handled. When a connection is up (and again after it was lost), what was written
+since is fetched from the messenger's history, 200 messages a link at the most, each once (`Service::catch_up`). What is within
+the link's `--catch-up <duration>` (an hour unless said) is taken as if it had just come. What is older is not answered: the
+person gets one notice in the bot's chat, "While offline, N older messages arrived in <link> …", with who wrote. `channel
+catch-up <id>` does it at once, and with `--inspect` only shows how the last one went. Slack has a history to ask; Telegram
+has none (`capabilities.backfill` is false), and gives what it still holds with the next poll.
+
+### Link options, added
+
+| Option | Meaning | Default |
+| --- | --- | --- |
+| `--owners <id,...>` (`--owner`) | as before | nobody |
+| `--catch-up <duration>` | how old a missed message may be to be answered still | `1h` |
+| `--no-attachments`, `--allow-attachments` | whether files are taken | taken |
+
+`channel link-update <name>` changes these and `--as`, `--allow`, `--mention-only`, `--notices`, `--per-hour` of a link without
+unlinking it (`channel.link_update`). `channel.list` has, for each connection, `messenger`, `capabilities` and `caught_up`, and
+for each link `owners`, `cursor`, `catch_up_s` and `allow_attachments`.
+
+### A routine that reports to a channel
+
+`deliver_to: "channel:<link>"` (`routine add --deliver-to channel:eng`) is taken for a link's name; the link has to be the
+bot's own when the report goes out.
+
+| The link | The report |
+| --- | --- |
+| has `--notices` | goes out by itself; the run has `delivered_to: "channel:<link>"` |
+| has none | waits for the person like anything a bot posts unasked, with the reason; the run stays `dm` |
+| is gone, another bot's, or its connection is off | is in the bot's chat with a line that says why |
+
+### Limits
+
+- The window's Channels page does not yet show Telegram, owners, catch-up or files.
+- A bot in a terminal at `edits` or `auto` cannot be linked.
+- A message that Telegram no longer holds (it keeps updates for about a day) is lost.
+- Run against stand-ins for Slack and Telegram on this machine (`tests/channels.rs`), not the real services.
+- On Windows it is compiled, not run.
+
 ## Roadmap
 
 | Phase | Goal |
@@ -4438,6 +4530,7 @@ the paths it must leave to the network, and the token that goes in a header and 
 | **23** | Bots that work together: subagents on any harness with their approvals and questions in the chat of their bot, and a work tree that says what was started from what, so that a stop reaches all of it. `hand_off` gives another bot a whole job whose result shows where the work began; a question to the person from such work shows there too and is answered to the one that asked; a room is answered by what a bot says last (`skip_reply` for nothing); `@user` from a bot notifies the person; and the limit on chains holds for every message between bots. In the window: a card in the chat for each job, from its start to its report, with the way to its terminal or its details and a Stop; approval and question cards that say which subagent asks; cards for a job handed over and its result; "Addressed to you" in a room; and how subagents run, under Automations. |
 | **24** | Routines that bots make, with the window's tab, form and chat card: cron in the person's own time zone, `@every`, once at a time, and events from outside through an inbox that keeps each once and gathers them. A routine has an end or none, is quiet and in a session of its own unless said otherwise, reports where it was told to, and is paused after three failures in a row. A bot makes and changes its own routines when the person asks (`create_routine`, `change_routine`), with a card in the chat, and never from a run; a run has no standing permission to send or change anything. |
 | **25** | Remote access: a gateway that is off until the person turns it on and listens only on this machine, a private network or a tailnet; devices paired with a one-time code and a token of their own, revoked one by one; a fixed list of what a device may ask, with secrets and permissions left to the desktop; signed webhooks that begin routines; read cursors; a responsive web app (`web/`) built into the daemon; and the Remote page of the window for all of it. |
+| **26** | Messengers, the daemon's part: Telegram by the Bot API beside Slack; files, edits, deletes and reactions from outside; what was missed while the daemon was off, fetched or told; every turn from outside held at `ask` with its cards in the person's own chat, also for owners and for bots at `edits` or `auto`; and routines that report to a channel (`channel:<link>`). |
 
 `nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.

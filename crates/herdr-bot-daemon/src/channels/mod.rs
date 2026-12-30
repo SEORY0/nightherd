@@ -52,6 +52,14 @@ impl Messenger {
         }
     }
 
+    /// What its adapter can do beyond plain text.
+    pub fn capabilities(self) -> Capabilities {
+        match self {
+            Messenger::Slack => slack::CAPABILITIES,
+            Messenger::Telegram => telegram::CAPABILITIES,
+        }
+    }
+
     /// Fails when a token is missing; nothing is sent yet.
     pub fn adapter(self, secrets: Secrets) -> io::Result<Arc<dyn Adapter>> {
         match self {

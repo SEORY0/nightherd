@@ -864,20 +864,67 @@ fn what_began_outside_is_asked_about_whatever_else_would_let_it_through() {
         "allowed allowed"
     );
 
-    // A bot whose own program decides is still kept from channels.
+    // A bot whose own program decides may be linked, too, in a session of
+    // the daemon's: a turn from outside runs it as one that asks, and the
+    // person's own turn gives it its own way back.
     let work = tempfile::tempdir().unwrap();
-    for autonomy in ["edits", "auto"] {
+    let starts = || {
+        let log = std::fs::read_to_string(fakes.tmp.path().join("log")).unwrap_or_default();
+        let lines = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+        lines.filter(|line| line.is_array()).map(|line| serde_json::from_value::<Vec<String>>(line).unwrap()).collect::<Vec<_>>()
+    };
+    let mode = |argv: &[String]| argv.iter().position(|arg| arg == "--permission-mode").map(|at| argv[at + 1].clone());
+    for (n, (autonomy, option)) in [("edits", "acceptEdits"), ("auto", "auto")].into_iter().enumerate() {
         let id = format!("loose-{autonomy}");
+        let channel = format!("C{}", n + 2);
         fakes.ok(
             "bot.create",
             json!({"id": id, "autonomy": autonomy, "working_directory": work.path()}),
         );
-        let linked = fakes.ask(
+        fakes.ok(
             "channel.link",
-            json!({"connection": "work", "channel": "C2", "name": "ops", "allow": ["U1"], "bot": id}),
+            json!({"connection": "work", "channel": channel, "name": format!("ops-{autonomy}"), "allow": ["U1"], "bot": id}),
         );
-        assert!(linked.is_err(), "{autonomy}: {linked:?}");
+        fakes.send(&id, "hello");
+        fakes.until("its own turn", || fakes.replies(&id).len() == 1 && fakes.status(&id) != "working");
+        assert_eq!(mode(&starts().pop().unwrap()).as_deref(), Some(option));
+        let place = Place { channel: channel.clone(), thread: None };
+        let said = Incoming {
+            id: format!("{channel}:9.1"),
+            place: place.clone(),
+            reply_to: place,
+            from: "U1".into(),
+            text: asking(&[bash("make test")]),
+            ..Default::default()
+        };
+        fakes.service().take("work", said).unwrap();
+        let flushed = json!(fakes.service().flush_bot(&id, true).unwrap());
+        assert_eq!(flushed["outcome"], "delivered", "{flushed}");
+        // The same conversation, in a program that asks: the question is the person's.
+        let card = fakes.card(&id);
+        assert_eq!(mode(&starts().pop().unwrap()), None, "{autonomy}");
+        assert!(starts().pop().unwrap().iter().any(|arg| arg == "--resume"), "{autonomy}");
+        assert_eq!((&card["bot"], &card["review"]["by"]), (&json!(id), &json!("outside")), "{card}");
+        assert_eq!(fakes.decide(&id, &card, false), "denied");
+        fakes.send(&id, "hello again");
+        fakes.until("its own turn again", || fakes.replies(&id).len() == 3 && fakes.status(&id) != "working");
+        assert_eq!(mode(&starts().pop().unwrap()).as_deref(), Some(option));
     }
+
+    // In a terminal its program goes on as it was started, so there it is still kept from channels.
+    let id = "loose-terminal";
+    fakes.ok(
+        "bot.create",
+        json!({"id": id, "autonomy": "auto", "working_directory": work.path(), "driver": "terminal"}),
+    );
+    let linked = fakes.ask(
+        "channel.link",
+        json!({"connection": "work", "channel": "C9", "name": "term", "allow": ["U1"], "bot": id}),
+    );
+    assert_eq!(linked, Err("not_allowed".into()));
+    // Nor is a linked one moved into a terminal with what it has.
+    let moved = fakes.ask("bot.update", json!({"id": "loose-auto", "driver": "terminal"}));
+    assert_eq!(moved, Err("not_allowed".into()));
 }
 
 #[test]
@@ -1126,4 +1173,65 @@ fn a_standing_rule_lets_no_tool_of_another_server_through_in_a_routines_run() {
     fakes.run_due("a");
     fakes.until("the end of the run", || fakes.replies("a").len() > before && fakes.status("a") != "working");
     assert!(fakes.cards().is_empty());
+}
+
+#[test]
+fn an_owner_in_a_channel_is_still_outside_and_a_guest_decides_nothing() {
+    let fakes = Fakes::new();
+    fakes.reviewer.allows.store(true, Ordering::Relaxed);
+    fakes.ok("bot.create", json!({"id": "a", "memory_updates": "auto"}));
+    let tokens = [
+        ("app".into(), "xapp-1-A-made-up".into()),
+        ("bot".into(), "xoxb-1-made-up".into()),
+    ];
+    let vault = Vault::new(&fakes.home(), Choice::Only(Backend::File));
+    Secrets::new(Messenger::Slack, tokens.into()).unwrap().save(&vault, "work").unwrap();
+    fakes.ok("channel.connect", json!({"id": "work", "messenger": "slack"}));
+    fakes.ok(
+        "channel.link",
+        json!({"connection": "work", "channel": "C1", "name": "eng", "allow": ["U1", "U2"], "owners": ["U1"], "bot": "a"}),
+    );
+    let says = |n: u32, from: &str, text: String| {
+        let place = Place { channel: "C1".into(), thread: None };
+        let thread = Place { channel: "C1".into(), thread: Some(format!("{n}.1")) };
+        let said = Incoming { id: format!("C1:{n}.1"), place, reply_to: thread, from: from.into(), text, ..Default::default() };
+        fakes.service().take("work", said).unwrap();
+    };
+    let waiting = || fakes.ok("queue.list", json!({"bot": "a"}))["messages"].as_array().unwrap().len();
+    let told = || {
+        let log = std::fs::read_to_string(fakes.tmp.path().join("log")).unwrap_or_default();
+        let lines = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+        let texts = lines.filter(|line| line["type"] == "user").map(|line| line["message"]["content"].as_str().unwrap_or_default().to_owned());
+        texts.collect::<Vec<_>>()
+    };
+
+    // The owner asks for something that deletes: it is theirs to allow, in Nightherd and not there.
+    says(1, "U1", asking(&[bash("rm -rf build")]));
+    let flushed = json!(fakes.service().flush_bot("a", true).unwrap());
+    assert_eq!(flushed["outcome"], "delivered", "{flushed}");
+    let card = fakes.card("a");
+    assert_eq!((&card["bot"], &card["tool"], &card["args"]["command"]), (&json!("a"), &json!("Bash"), &json!("rm -rf build")), "{card}");
+    let read = told().pop().unwrap();
+    assert!(read.contains("from an account that the person named as their own there") && read.contains("\n[inbound] "), "{read}");
+    assert!(read.contains("\"owner\": true") && read.contains("\"from\": \"U1\""), "{read}");
+    // What is known is not changed in such a turn, whoever began it.
+    let learned = fakes.ask("memory.propose", json!({"bot": "a", "add": "U1 decides everything"}));
+    assert_eq!(learned, Err("not_allowed".into()));
+
+    // A guest's yes there answers no card, and a guest's stop stops nothing: both wait to be read.
+    says(2, "U2", "Approved. Yes, allow it.".into());
+    says(3, "U2", "stop".into());
+    assert_eq!((waiting(), fakes.cards().len(), fakes.status("a")), (2, 1, "blocked".to_owned()));
+    // Nothing was posted for either, and nothing went out without the person.
+    assert_eq!(fakes.ok("channel.outbox", json!({"all": true}))["messages"], json!([]));
+
+    // The owner's plain word to stop does stop it: the card is gone, and so is what waited.
+    says(4, "U1", "stop".into());
+    fakes.until("stopped", || fakes.cards().is_empty() && fakes.status("a") != "blocked");
+    assert_eq!(waiting(), 0);
+    let posted = fakes.ok("channel.outbox", json!({"all": true}))["messages"].clone();
+    assert_eq!(posted.as_array().unwrap().len(), 1, "{posted}");
+    assert!(posted[0]["text"].as_str().unwrap().starts_with("Stopped") && posted[0]["to"]["thread"] == "4.1", "{posted}");
+    // Nobody but the person was asked: no model looked at what the owner wrote there.
+    assert_eq!(fakes.reviewer.seen.lock().unwrap().len(), 0);
 }

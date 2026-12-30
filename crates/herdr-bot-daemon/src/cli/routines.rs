@@ -24,7 +24,9 @@ Routines
       --quiet, --no-quiet   say nothing when nothing is new (default: quiet)
       --expires-at <time>   when it is over: \"2026-12-31\" or \"2026-12-31 18:00\"
       --max-runs <n>        after so many runs it is over (a single time has one)
-      --deliver-to <where>  where its reports go: dm (default), origin, or room:<id>
+      --deliver-to <where>  where its reports go: dm (default), origin, room:<id>, or
+                            channel:<link> (a linked channel of the bot's; there it
+                            waits for you unless the link has --notices)
       --debounce <time>     how long events from outside are gathered into one run
                             (default 5s)
       --no-notify, --notify no notification when a run ends
@@ -189,7 +191,7 @@ fn settings(mut request: Request, args: &Args) -> Result<Request> {
 }
 
 /// `90s`, `5m`, `2h`, `1d`, or seconds.
-fn seconds(option: &str, text: &str) -> Result<u64> {
+pub(super) fn seconds(option: &str, text: &str) -> Result<u64> {
     let (number, unit) = match text.char_indices().last() {
         Some((at, 's')) => (&text[..at], 1),
         Some((at, 'm')) => (&text[..at], 60),

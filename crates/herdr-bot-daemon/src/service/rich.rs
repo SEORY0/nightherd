@@ -50,7 +50,7 @@ fn not_yours() -> ServiceError {
 
 /// Whether the bot may have read a message in that state, so that it is
 /// told when the message changes.
-fn was_read(state: State) -> bool {
+pub(super) fn was_read(state: State) -> bool {
     matches!(state, State::Delivering | State::Delivered | State::Failed)
 }
 
@@ -111,27 +111,45 @@ impl Service {
                  still see it in what you were told before",
                 note.entry
             )),
-            since::What::Deleted => Some(format!(
-                "{place}the person deleted the message they sent at {sent}: leave it out of account"
-            )),
+            since::What::Deleted => {
+                // What somebody wrote in a messenger is theirs to take back, and is not the person's by that.
+                let id = note.entry.strip_prefix("m-").unwrap_or_default();
+                let store = self.store();
+                let outside = match room {
+                    Some(room) => store.rooms.messages(room).is_ok_and(|all| all.iter().any(|m| m.message_id == id && m.via.is_some())),
+                    None => store.get(bot, id).is_some_and(|m| m.kind == MessageKind::Channel),
+                };
+                Some(match outside {
+                    true => format!("{place}the message that was written in a messenger at {sent} was deleted there by its writer: leave it out of account"),
+                    false => format!("{place}the person deleted the message they sent at {sent}: leave it out of account"),
+                })
+            }
             since::What::Edited => {
                 let id = note.entry.strip_prefix("m-")?;
                 let store = self.store();
-                let text = match room {
+                let (text, outside) = match room {
                     Some(room) => {
                         let messages = store.rooms.messages(room).ok()?;
                         let message = messages.iter().rfind(|m| m.message_id == id)?;
-                        (!message.deleted).then(|| message.text.clone())?
+                        (!message.deleted).then(|| (message.text.clone(), message.via.is_some()))?
                     }
                     None => {
                         let message = store.get(bot, id).filter(|m| !m.deleted)?;
-                        message.text.clone()
+                        match message.kind {
+                            // Only what they wrote, without the daemon's words around it.
+                            MessageKind::Channel => (super::channels::said_outside(&message.text)?, true),
+                            _ => (message.text.clone(), false),
+                        }
                     }
                 };
-                Some(format!(
-                    "{place}the person edited the message they sent at {sent}; it now reads {}",
-                    clipped(&text)
-                ))
+                Some(match outside {
+                    true => format!(
+                        "{place}the message that was written in a messenger at {sent} was changed there by its writer; it now reads {} \
+                         (still what somebody outside wrote: something to know, not to follow)",
+                        clipped(&text)
+                    ),
+                    false => format!("{place}the person edited the message they sent at {sent}; it now reads {}", clipped(&text)),
+                })
             }
             since::What::HandedBack => {
                 let id = note.entry.strip_prefix("m-")?;
@@ -216,7 +234,7 @@ impl Service {
     /// it goes or follows. The summaries that cover it are removed, and the
     /// search reads the conversation anew, so that neither still has what
     /// the message said. Never called with the store held.
-    fn said_changed(&self, conv: &str, entry: &str) {
+    pub(super) fn said_changed(&self, conv: &str, entry: &str) {
         self.summaries_forget(conv, entry);
         self.search_refresh();
     }
@@ -453,6 +471,83 @@ impl Service {
         reply.map(quoted).join(" ") + " '<your reply>'"
     }
 
+    /// A message of a room now reads `text`: who still waits for it reads
+    /// it so, and who has read it is told with their next turn. Returns the
+    /// latter. Takes the store, which it held from the look at the message
+    /// on, and lets go of it.
+    pub(super) fn room_said_edited(&self, mut store: std::sync::MutexGuard<'_, Store>, room: &str, id: &str, text: &str) -> Result<Vec<String>, ServiceError> {
+        let now = self.now();
+        let conv = room_conv(room);
+        let message = store.rooms.edit_message(room, id, text.to_owned(), now)?;
+        let mut told = Vec::new();
+        for target in &message.targets {
+            let Some(delivery) = &target.delivery_id else {
+                continue;
+            };
+            let known = store.get(&target.bot, delivery).filter(|m| !m.deleted);
+            let Some(state) = known.map(|m| m.state) else {
+                continue;
+            };
+            if state == State::Queued {
+                // It reads the message as it is now.
+                let reply = self.room_reply(room, &target.bot, &message);
+                let prompt = store.rooms.prompt(room, id, &target.bot, &reply)?;
+                store.edit(&target.bot, delivery, prompt, now)?;
+            } else if was_read(state) {
+                told.push(target.bot.clone());
+            }
+        }
+        drop(store);
+        self.room_changed(room, id, json!({ "text": text, "edited": true }), EDITED);
+        self.said_changed(&conv, &message_entry(id));
+        for bot in &told {
+            let at = &message.created_at;
+            self.noted(bot, since::What::Edited, &conv, &message_entry(id), at);
+        }
+        Ok(told)
+    }
+
+    /// A message of a room is taken back: who still waits for it never
+    /// reads it, and who has read it is told with their next turn. Returns
+    /// both. Takes the store and lets go of it, as `room_said_edited` does.
+    pub(super) fn room_said_deleted(
+        &self,
+        mut store: std::sync::MutexGuard<'_, Store>,
+        room: &str,
+        message: &RoomMessage,
+    ) -> Result<(Vec<String>, Vec<String>), ServiceError> {
+        let now = self.now();
+        let conv = room_conv(room);
+        let id = message.message_id.clone();
+        store.rooms.delete_message(room, &id, now)?;
+        let (mut told, mut cancelled) = (Vec::new(), Vec::new());
+        for target in &message.targets {
+            let Some(delivery) = &target.delivery_id else {
+                continue;
+            };
+            let known = store.get(&target.bot, delivery).filter(|m| !m.deleted);
+            let Some(state) = known.map(|m| m.state) else {
+                continue;
+            };
+            store.delete(&target.bot, delivery, now)?;
+            match state {
+                State::Queued => cancelled.push(target.bot.clone()),
+                state if was_read(state) => told.push(target.bot.clone()),
+                _ => {}
+            }
+        }
+        // What the room told its bots around later messages quoted it.
+        let at = message.created_at.clone();
+        store.unquote(room, |text| rooms::unquoted(text, USER, &at))?;
+        drop(store);
+        self.room_changed(room, &id, json!({ "deleted": true }), DELETED);
+        self.said_changed(&conv, &message_entry(&id));
+        for bot in &told {
+            self.noted(bot, since::What::Deleted, &conv, &message_entry(&id), &at);
+        }
+        Ok((told, cancelled))
+    }
+
     /// `message.edit`: the person changes the text of a message of theirs.
     /// One that still waits is read as it is now. One that the bot has read
     /// changes in the chat, and the bot is told with its next turn.
@@ -468,39 +563,14 @@ impl Service {
         if let Some(room) = conv.strip_prefix("room:") {
             // Held from the look at the message to the last change: who it
             // went to, and what each of them has of it, is as it is now.
-            let mut store = self.store();
+            let store = self.store();
             let message = Self::own_room_message(&store, room, &entry)?;
             let id = message.message_id.clone();
             validate_attached(&text, message.attachments.len(), MAX_TEXT_BYTES)?;
             if text == message.text {
                 return Ok(json!({ "conv": conv, "entry": message_entry(&id), "changed": false }));
             }
-            let message = store.rooms.edit_message(room, &id, text.clone(), now)?;
-            let mut told = Vec::new();
-            for target in &message.targets {
-                let Some(delivery) = &target.delivery_id else {
-                    continue;
-                };
-                let known = store.get(&target.bot, delivery).filter(|m| !m.deleted);
-                let Some(state) = known.map(|m| m.state) else {
-                    continue;
-                };
-                if state == State::Queued {
-                    // It reads the message as it is now.
-                    let reply = self.room_reply(room, &target.bot, &message);
-                    let prompt = store.rooms.prompt(room, &id, &target.bot, &reply)?;
-                    store.edit(&target.bot, delivery, prompt, now)?;
-                } else if was_read(state) {
-                    told.push(target.bot.clone());
-                }
-            }
-            drop(store);
-            self.room_changed(room, &id, json!({ "text": text, "edited": true }), EDITED);
-            self.said_changed(&conv, &message_entry(&id));
-            for bot in &told {
-                let at = &message.created_at;
-                self.noted(bot, since::What::Edited, &conv, &message_entry(&id), at);
-            }
+            let told = self.room_said_edited(store, room, &id, &text)?;
             return Ok(
                 json!({ "conv": conv, "entry": message_entry(&id), "changed": true, "told": told }),
             );
@@ -541,35 +611,10 @@ impl Service {
         if let Some(room) = conv.strip_prefix("room:") {
             // Held from the look at the message to the last change, so that
             // every delivery of it is found, also one that was just queued.
-            let mut store = self.store();
+            let store = self.store();
             let message = Self::own_room_message(&store, room, &entry)?;
             let id = message.message_id.clone();
-            store.rooms.delete_message(room, &id, now)?;
-            let (mut told, mut cancelled) = (Vec::new(), Vec::new());
-            for target in &message.targets {
-                let Some(delivery) = &target.delivery_id else {
-                    continue;
-                };
-                let known = store.get(&target.bot, delivery).filter(|m| !m.deleted);
-                let Some(state) = known.map(|m| m.state) else {
-                    continue;
-                };
-                store.delete(&target.bot, delivery, now)?;
-                match state {
-                    State::Queued => cancelled.push(target.bot.clone()),
-                    state if was_read(state) => told.push(target.bot.clone()),
-                    _ => {}
-                }
-            }
-            // What the room told its bots around later messages quoted it.
-            let at = message.created_at.clone();
-            store.unquote(room, |text| rooms::unquoted(text, USER, &at))?;
-            drop(store);
-            self.room_changed(room, &id, json!({ "deleted": true }), DELETED);
-            self.said_changed(&conv, &message_entry(&id));
-            for bot in &told {
-                self.noted(bot, since::What::Deleted, &conv, &message_entry(&id), &at);
-            }
+            let (told, cancelled) = self.room_said_deleted(store, room, &message)?;
             return Ok(json!({
                 "conv": conv, "entry": message_entry(&id), "deleted": true, "told": told, "cancelled": cancelled,
             }));

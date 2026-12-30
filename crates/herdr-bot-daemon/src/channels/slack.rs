@@ -57,6 +57,9 @@ const MAX_HEADER_CHARS: usize = 150;
 
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
+/// What the adapter can do, also while nothing is connected.
+pub const CAPABILITIES: Capabilities = Capabilities { threads: true, attachments: true, reactions: true, edits: true, backfill: true, cards: true };
+
 pub struct Slack {
     api: String,
     http: reqwest::blocking::Client,
@@ -396,7 +399,7 @@ impl Adapter for Slack {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities { threads: true, attachments: true, reactions: true, edits: true, backfill: true, cards: true }
+        CAPABILITIES
     }
 }
 

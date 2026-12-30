@@ -10,6 +10,7 @@
 //! Part of the store, whose lock guards the files.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -197,6 +198,12 @@ pub struct Outgoing {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot: Option<String>,
     pub text: String,
+    /// Files that go along: the ids of their blobs (see `blobs`), never their bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
+    /// A card that goes along, for the messenger to show as it can.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<Value>,
     pub state: OutState,
     /// Why the person is asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -221,7 +228,7 @@ pub struct Outgoing {
 }
 
 /// What a sender asks for.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct NewOutgoing {
     pub key: Option<String>,
     pub connection: String,
@@ -231,6 +238,9 @@ pub struct NewOutgoing {
     pub text: String,
     /// Why the person has to accept it first; without one it goes out.
     pub reason: Option<String>,
+    /// The ids of the blobs that go along.
+    pub attachments: Vec<String>,
+    pub card: Option<Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -517,6 +527,8 @@ impl Channels {
             to: new.to,
             bot: new.bot,
             text: new.text,
+            attachments: new.attachments,
+            card: new.card,
             state: if new.reason.is_some() { OutState::Waiting } else { OutState::Queued },
             reason: new.reason,
             error: None,

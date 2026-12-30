@@ -379,6 +379,8 @@ pub struct Service {
     awake_failed: AtomicBool,
     lines: Lines,
     turned: Turned,
+    /// What was found of messages that came while the daemon was off.
+    caught: channels::Caught,
     /// The bots that run without a terminal.
     sessions: sessions::Sessions,
     /// The subagents that do.
@@ -477,6 +479,7 @@ impl Service {
             awake_failed: AtomicBool::new(false),
             lines: Lines::default(),
             turned: Turned::default(),
+            caught: channels::Caught::default(),
             sessions: sessions::Sessions::default(),
             jobs: jobs::Jobs::default(),
             terminal_state: terminals::Terminals::default(),
@@ -654,6 +657,8 @@ impl Service {
             "channel.disconnect" => self.channel_disconnect(params),
             "channel.link" => self.channel_link(params),
             "channel.allow" => self.channel_allow(params),
+            "channel.link_update" => self.channel_link_update(params),
+            "channel.catch_up" => self.channel_catch_up(params),
             "channel.unlink" => self.channel_unlink(params),
             "channel.list" => self.channel_list(params),
             "channel.links" => self.channel_links(params),
@@ -1013,9 +1018,12 @@ impl Service {
                 .channels
                 .links()
                 .find(|(_, link)| link.reader.is(&store, &id));
-            if let Some((_, link)) = link.filter(|_| config.autonomy.loose()) {
+            // In a session of the daemon's, a turn from there is held to
+            // asking. In a terminal its program would decide by itself.
+            if let Some((_, link)) = link.filter(|_| config.autonomy.loose() && !config.held_outside()) {
                 let error = format!(
-                    "{id} reads the channel {}, where others write to it, so it has to ask you first",
+                    "{id} reads the channel {}, where others write to it, and in a terminal it cannot be made to ask you \
+                     for a turn from there. Run it without a terminal (--driver structured), or leave it at balanced or ask",
                     link.name
                 );
                 return Err(ServiceError::new("not_allowed", error));
@@ -1164,7 +1172,7 @@ impl Service {
     /// What is written from outside must not get to a bot that does things
     /// without asking, also not through another one.
     fn may_tell(&self, store: &Store, from: &str, to: &BotConfig) -> Result<(), ServiceError> {
-        if to.unasked() && store.outside(from) {
+        if !to.held_outside() && store.outside(from) {
             let error = format!("{} does things without asking, and {from} was just written to from outside; the person has to pass it on", to.id);
             return Err(ServiceError::new("not_allowed", error));
         }

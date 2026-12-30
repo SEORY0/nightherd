@@ -52,7 +52,20 @@ const FILE_PATIENCE: Duration = Duration::from_secs(120);
 pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 /// What it takes of one.
 const MAX_SEND_BYTES: usize = 50 * 1024 * 1024;
+/// Messages that are known to be answered as answers, and not as topics.
+const MAX_REPLIES_KNOWN: usize = 4_096;
 const UPDATES: [&str; 3] = ["message", "edited_message", "message_reaction"];
+
+/// What the adapter can do, also while nothing is connected. Nothing is
+/// caught up by another way: Telegram hands over what was not fetched.
+pub const CAPABILITIES: Capabilities = Capabilities {
+    threads: true,
+    attachments: true,
+    reactions: true,
+    edits: true,
+    backfill: false,
+    cards: true,
+};
 
 pub struct Telegram {
     api: String,
@@ -395,14 +408,22 @@ impl Telegram {
             (_, message) if message.is_object() => (message, true),
             _ => return None,
         };
-        let found = written(message, me, edited)?;
+        let mut found = written(message, me, edited)?;
+        // A message that is in no thread is answered as an answer to it, so
+        // that the answer stands with what it answers.
+        if found.place.thread.is_none() {
+            found.reply_to.thread = found.external_id.clone();
+        }
         // A thread that is no topic is answered as an answer to its message.
-        if let (Some(thread), false) = (&found.place.thread, message["message_thread_id"].is_i64())
+        if let (Some(thread), false) = (&found.reply_to.thread, message["message_thread_id"].is_i64())
         {
-            self.replies
-                .lock()
-                .unwrap()
-                .insert(format!("{}:{thread}", found.place.channel));
+            let mut replies = self.replies.lock().unwrap();
+            // Not kept for good: one that is forgotten is found out again
+            // when it is answered (see `threaded`).
+            if replies.len() >= MAX_REPLIES_KNOWN {
+                replies.clear();
+            }
+            replies.insert(format!("{}:{thread}", found.reply_to.channel));
         }
         Some(found)
     }
@@ -568,14 +589,7 @@ impl Adapter for Telegram {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            threads: true,
-            attachments: true,
-            reactions: true,
-            edits: true,
-            backfill: false,
-            cards: true,
-        }
+        CAPABILITIES
     }
 }
 
@@ -1349,7 +1363,8 @@ mod tests {
             (
                 "-100200:41",
                 &place("-100200", None),
-                &place("-100200", None)
+                // Answered as an answer to it.
+                &place("-100200", Some("41"))
             )
         );
         assert_eq!(
@@ -1389,7 +1404,7 @@ mod tests {
         assert_eq!(answer.place, place("-100200", Some("30")));
         assert_eq!(
             *telegram.replies.lock().unwrap(),
-            HashSet::from(["-100200:30".to_owned()])
+            HashSet::from(["-100200:30".to_owned(), "-100200:41".to_owned()])
         );
 
         // Named, in any case of letters, or written to alone.
