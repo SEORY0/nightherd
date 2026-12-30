@@ -1102,7 +1102,7 @@ test("what the sidebar chose is what the page, the row over it and the panel sho
   await w.press("side", "bots-side-room-design");
   expect(w.text("panel", "bots-room-design")).toStartWith("In this room Ada host · not running Bob not running");
   await w.press("foot", "bots-first");
-  expect(w.text("head")).toBe("Overview Automations Channels Safety Search");
+  expect(w.text("head")).toBe("Overview Automations Channels Connectors Safety Search");
   expect(find(w.parts.page.draw(), "bots-home")).not.toBeNull();
 });
 
@@ -4243,4 +4243,552 @@ test("with a daemon from before, memory is the page of notes and the sidebar sti
   expect(find(w.parts.side.draw(), "bots-find-side")).toBeNull();
   await w.press("side", "bots-find-open");
   expect(w.data.get("bots.at")).toMatchObject({ kind: "page", id: "search" });
+});
+
+// Phase 22: connectors. The apps that come with Nightherd and servers of the person's own, who may use them, what
+// their tools may do, the card of a bot that asks for one, and drafts that an app sends when the person does.
+import * as connectorsModule from "../defaults/mods/bots/connectors.js";
+const { APPS, GRADES, addArgs, connectOf, connectSaid, gradeSaid, gradesFor, idFor, listed, missing, noteOf, serverOf, stateOf, wayOf, wordsOf } = connectorsModule as any;
+const { draftGoes, sendSaid, viaName } = safetyModule as any;
+
+const HANDOFF = "f".repeat(32), HANDED = `/bots/.state/vault/handoff/${HANDOFF}`;
+const plug = (id: string, name: string, more: object = {}) => ({
+  id, name, description: `About ${name}`, kind: "builtin", transport: "http", place: `https://${id}.example/mcp`, auth: "oauth", connected: false, connected_at: null, problem: null, server: null,
+  tools: 0, offered: 0, unconfirmed: 0, default_grade: "ask", outside_reads: false, secrets: [], bots: [], installed: true, needs_signin: false, signin: null, setup: null, sends: null, ...more,
+});
+const ownClient = (stored: boolean, needed = true) => ({ client: { kind: "own", id: "oauth-client.google.id", id_stored: stored, secret: "oauth-client.google.secret", secret_stored: stored && needed, secret_needed: needed }, needs_signin: false });
+const toolOf = (name: string, grade: string, more: object = {}) => ({ name, call: `x__${name}`, description: `${name} does it.\nMore about it.`, grade, confirmed: true, hint: null, offered: !["send", "blocked"].includes(grade), sends: false, ...more });
+const offer = (id: string, name: string, auth = "oauth") => ({ id, name, description: `About ${name}`, kind: "builtin", auth, place: `https://${id}.example/mcp`, setup: null });
+
+test("connectors are put in the window's words: what there is, how each stands, and how it is connected", () => {
+  const answer = {
+    plugins: [plug("slack", "Slack", { connected: true, tools: 5, bots: ["ada"] }), plug("notes", "Notes", { kind: "custom", auth: "none" }), plug("gmail", "Gmail"), plug("alpha", "Alpha", { kind: "custom", auth: "bearer" })],
+    available: [offer("github", "GitHub", "bearer"), offer("calendar", "Google Calendar")], problems: [{ id: "broken", error: "not JSON" }],
+  };
+  const all = listed(answer);
+  // The apps of Nightherd's in their order, touched or not; then the person's own by name.
+  expect(all.apps.map((one: any) => [one.id, one.installed])).toEqual([["gmail", true], ["calendar", false], ["github", false], ["slack", true]]);
+  expect(all.own.map((one: any) => one.id)).toEqual(["alpha", "notes"]);
+  expect(all.problems).toEqual([{ id: "broken", error: "not JSON" }]);
+  expect(all.apps[1]).toMatchObject({ connected: false, tools: 0, bots: [], secrets: [] });
+  expect(listed(null)).toEqual({ apps: [], own: [], problems: [] });
+  expect(APPS).toEqual(["gmail", "calendar", "drive", "notion", "github", "slack"]);
+
+  // The five states.
+  expect(stateOf(plug("gmail", "Gmail"))).toEqual({ key: "off", word: "Not connected", note: "", bad: false });
+  expect(stateOf(plug("gmail", "Gmail"), { state: "pending", url: "https://x" })).toMatchObject({ key: "waiting", word: "Waiting for sign-in" });
+  expect(stateOf(plug("gmail", "Gmail", { connected: true }))).toMatchObject({ key: "on", word: "Connected", bad: false });
+  expect(stateOf(plug("gmail", "Gmail", { connected: true, needs_signin: true, problem: "the token was refused" }))).toEqual({ key: "again", word: "Needs sign-in again", note: "the token was refused", bad: true });
+  expect(stateOf(plug("notes", "Notes", { problem: "cannot be reached" }))).toEqual({ key: "error", word: "Error", note: "cannot be reached", bad: true });
+  expect(stateOf(plug("gmail", "Gmail"), { state: "failed", problem: "You said no in the browser." })).toMatchObject({ key: "error", note: "You said no in the browser." });
+  // Waiting comes before what was wrong the last time.
+  expect(stateOf(plug("gmail", "Gmail", { problem: "old" }), { state: "pending" }).key).toBe("waiting");
+
+  // How the person connects it.
+  expect(wayOf(plug("notion", "Notion", { signin: { client: { kind: "registered" } } }))).toBe("signin");
+  expect(wayOf(plug("gmail", "Gmail", { signin: ownClient(false) }))).toBe("client");
+  expect(wayOf(plug("gmail", "Gmail", { signin: ownClient(true) }))).toBe("signin");
+  // A Slack app with PKCE has no secret to give: its ID is enough.
+  expect(wayOf(plug("slack", "Slack", { signin: { client: { kind: "own", id_stored: true, secret_stored: false, secret_needed: false } } }))).toBe("signin");
+  expect(wayOf(plug("gmail", "Gmail", { signin: { client: { kind: "own", id_stored: true, secret_stored: false, secret_needed: true } } }))).toBe("client");
+  expect([wayOf(plug("github", "GitHub", { auth: "bearer" })), wayOf(plug("notes", "Notes", { auth: "none" })), wayOf(offer("gmail", "Gmail"))]).toEqual(["token", "plain", "signin"]);
+  const secrets = [{ name: "connector.notes.token", stored: false }, { name: "connector.notes.env.API_KEY", stored: false }, { name: "connector.notes.env.OTHER", stored: true }];
+  expect(missing(plug("notes", "Notes", { secrets }))).toEqual([{ name: "connector.notes.token", short: "token", token: true }, { name: "connector.notes.env.API_KEY", short: "API_KEY", token: false }]);
+
+  const bots = [ada, bob];
+  expect(noteOf(plug("slack", "Slack", { connected: true, tools: 5, unconfirmed: 2, bots: ["ada", "zed"] }), { key: "on" }, bots)).toBe("5 tools · 2 not graded · for Ada, @zed");
+  expect(noteOf(plug("slack", "Slack", { connected: true, tools: 1 }), { key: "on" }, bots)).toBe("1 tool · no bot may use it yet");
+  expect(noteOf(plug("gmail", "Gmail"), { key: "off" }, bots)).toBe("About Gmail");
+  expect(noteOf(plug("gmail", "Gmail"), { key: "error", note: "cannot be reached" }, bots)).toBe("cannot be reached");
+  expect(noteOf(plug("gmail", "Gmail"), { key: "waiting" }, bots)).toBe("Finish signing in in your browser");
+});
+
+test("a tool's grade is said with what it means, and what sends in the person's name takes no grade a bot would get", () => {
+  expect(Object.keys(GRADES)).toEqual(["read", "draft", "write", "ask", "destroy", "send", "blocked"]);
+  expect(gradesFor(toolOf("search", "read"))).toEqual(["read", "draft", "write", "ask", "destroy", "send", "blocked"]);
+  // Sending, and scheduling, which is sending later: send or blocked, and nothing else.
+  for (const name of ["send_message", "slack_send_message", "slack_schedule_message"]) expect(gradesFor(toolOf(name, "send", { sends: true }))).toEqual(["send", "blocked"]);
+  expect(gradesFor(toolOf("slack_schedule_message", "blocked", { sends: true }))).toEqual(["send", "blocked"]);
+  expect(gradeSaid(toolOf("search", "read"))).toEqual({ word: "Read", note: "Runs at once", hint: "", open: false });
+  // One that nobody looked at says so; what the server says of it is a hint.
+  expect(gradeSaid(toolOf("wipe", "ask", { confirmed: false, hint: "destroy" }))).toEqual({ word: "Ask · not graded", note: "Waits for you each time", hint: "The server says it may delete. That is a hint and decides nothing.", open: true });
+  expect(gradeSaid(toolOf("look", "ask", { confirmed: false, hint: "read" })).hint).toBe("The server says it only reads. That is a hint and decides nothing.");
+  expect(gradeSaid(toolOf("x", "later")).word).toBe("later");
+  expect(GRADES.send[1]).toBe("Never a bot's: you send what it drafted");
+});
+
+test("a server of the person's own is added by its address or its command, and never with a secret among the words", () => {
+  expect(wordsOf(`npx -y "my server" --root '/a b/c' ""`)).toEqual(["npx", "-y", "my server", "--root", "/a b/c", ""]);
+  expect(wordsOf(`C:\\tools\\mcp.exe --port 8`)).toEqual(["C:\\tools\\mcp.exe", "--port", "8"]);
+  expect([wordsOf(`say "open`), wordsOf("   ")]).toEqual([null, []]);
+  expect(serverOf(" https://mcp.example.com/mcp ")).toEqual({ url: "https://mcp.example.com/mcp" });
+  expect(serverOf("http://127.0.0.1:8080/mcp")).toEqual({ url: "http://127.0.0.1:8080/mcp" });
+  expect(serverOf("uvx notes-mcp --stdio")).toEqual({ command: ["uvx", "notes-mcp", "--stdio"] });
+  expect(serverOf("https://mcp.example.com/a b").error).toBe("An address has no spaces in it.");
+  expect(serverOf("ftp://example.com/x").error).toBe("An address begins with https://, or http:// on this machine.");
+  expect(serverOf(`run "it`).error).toBe("A quote is not closed.");
+  expect([serverOf(""), serverOf("  "), serverOf(undefined)]).toEqual([null, null, null]);
+
+  expect(idFor("My Notes!", { url: "https://x" })).toBe("my-notes");
+  expect(idFor("", { url: "https://mcp.Example.com:8443/mcp?x=1" })).toBe("mcp-example-com");
+  expect(idFor("", { command: ["/usr/local/bin/notes-mcp.py", "--x"] })).toBe("notes-mcp");
+  expect(idFor("", { command: ["C:\\tools\\Files.exe"] })).toBe("files");
+  // Not one that is taken, by an app of Nightherd's or by another server, and none that the daemon keeps for itself.
+  expect([idFor("Gmail", { url: "https://x" }), idFor("notes", { url: "https://x" }, ["notes", "notes-2"]), idFor("MCP", { url: "https://x" }), idFor("한글", { url: "https://x" })]).toEqual(["gmail-2", "notes-3", "mcp-server", "server"]);
+  expect(idFor("x".repeat(60), { url: "https://x" }).length).toBeLessThanOrEqual(32);
+
+  expect(addArgs("notes", { name: " Notes ", server: { url: "https://mcp.example.com/mcp" } })).toEqual(["connector", "add", "notes", "--name=Notes", "--url=https://mcp.example.com/mcp"]);
+  expect(addArgs("notes", { server: { url: "https://mcp.example.com/mcp" }, token: true })).toEqual(["connector", "add", "notes", "--url=https://mcp.example.com/mcp", "--auth", "bearer"]);
+  expect(addArgs("notes", { name: "-n", server: { command: ["uvx", "notes-mcp", "--stdio"] }, token: true, variable: "NOTES_TOKEN" })).toEqual(["connector", "add", "notes", "--name=-n", "--auth", "bearer", "--token-env=NOTES_TOKEN", "--", "uvx", "notes-mcp", "--stdio"]);
+  expect(addArgs("notes", { server: { command: ["notes"] } })).toEqual(["connector", "add", "notes", "--", "notes"]);
+});
+
+test("the card of a bot that asks for an app, and a draft that an app sends, are said in few words", () => {
+  const asked = { plugin: "gmail", name: "Gmail", bot: "ada", needs: "connect", state: "pending" };
+  expect(connectOf(asked)).toEqual({ plugin: "gmail", name: "Gmail", bot: "ada", needs: "connect", done: false });
+  expect(connectOf({ ...asked, needs: null, state: "done" })).toMatchObject({ needs: null, done: true });
+  expect(connectOf({ ...asked, needs: "enable" })).toMatchObject({ needs: "enable", done: false });
+  // What is no such card is none, whatever it says.
+  expect([connectOf(null), connectOf(undefined), connectOf("gmail"), connectOf({ name: "Gmail" }), connectOf({ plugin: 7 })]).toEqual([null, null, null, null, null]);
+  expect(connectOf({ plugin: "x", needs: "run this" })).toMatchObject({ name: "x", needs: null, done: true });
+  expect(connectSaid(connectOf(asked), "Ada")).toEqual({ title: "Connect Gmail", button: "Connect" });
+  expect(connectSaid(connectOf({ ...asked, needs: "enable" }), "Ada")).toEqual({ title: "Turn Gmail on for Ada", button: "Turn on for Ada" });
+  expect(connectSaid(connectOf({ ...asked, state: "done", needs: null }), undefined)).toEqual({ title: "Gmail is connected and on for @ada", button: null });
+
+  // Where a draft goes, and who else gets it.
+  const viaMail = draftOf(mail({ connector: { plugin: "gmail", tool: "send_message", args: { cc: ["lee@example.com", "kim@example.com"], bcc: "boss@example.com", replyToMessageId: "m1" } } }));
+  expect(viaMail).toMatchObject({ via: "gmail", more: { bcc: "boss@example.com" } });
+  expect(draftGoes(viaMail)).toEqual(["Send hands it to Gmail, from your account to mina@example.com", "Cc: lee@example.com, kim@example.com", "Bcc: boss@example.com", "As a reply in its thread"]);
+  const viaSlack = draftOf({ id: "d-3", draft_kind: "slack", target: "C123", text: "Standup at ten.", state: "pending", via: "slack" }, "ada");
+  expect(viaSlack).toMatchObject({ via: "slack", more: null, kind: "slack" });
+  expect(draftGoes(viaSlack)).toEqual(["Send posts it with Slack, as you to C123"]);
+  expect(draftGoes({ ...viaSlack, more: { thread_ts: "1700.1", reply_broadcast: true } })).toEqual(["Send posts it with Slack, as you to C123, in a thread", "Also shown in the channel"]);
+  expect([draftGoes(draftOf(mail())), draftGoes(null)]).toEqual([[], []]);
+  expect([viaName("gmail"), viaName("slack"), viaName("notes")]).toEqual(["Gmail", "Slack", "notes"]);
+
+  // What went wrong with sending, without the daemon's words for a command line.
+  expect(sendSaid({ code: "unsure", message: "Gmail may or may not have sent it (timeout). Look in Gmail before you send it once more (draft send d-1 --again)" }, "gmail"))
+    .toBe("Gmail may or may not have sent it: no answer came back. Look in Gmail, then say on the card whether it was sent.");
+  expect(sendSaid({ code: "not_connected", message: "x (connector connect gmail)" }, "gmail")).toBe("Gmail is not connected, so nothing was sent and the draft is kept. Connect it under Connectors, then send the draft again.");
+  expect(sendSaid({ code: "needs_signin", message: "x" }, "slack")).toContain("Slack has to be signed in to again");
+  expect(sendSaid({ code: "send_failed", message: "Gmail did not send it: the address is not one (draft send d-1). The draft is kept; send it again when that is put right" }, "gmail"))
+    .toBe("Gmail did not send it: the address is not one. The draft is kept; send it again when that is put right");
+  expect([sendSaid({ code: "io", message: "disk" }, "gmail"), sendSaid(null, "gmail")]).toEqual([null, null]);
+});
+
+/** A daemon with connectors, as far as the page asks: what it has is changed by what the page does. */
+function connectorsOf() {
+  const it: any = {
+    plugins: [
+      plug("slack", "Slack", { connected: true, tools: 4, bots: ["ada"], signin: { client: { kind: "own", id_stored: true, secret_stored: false, secret_needed: false } }, sends: "slack" }),
+      plug("notes", "Notes", { kind: "custom", auth: "none", transport: "stdio", place: "uvx notes-mcp", connected: true, tools: 3, unconfirmed: 2, bots: [] }),
+    ],
+    available: [offer("gmail", "Gmail"), offer("calendar", "Google Calendar"), offer("drive", "Google Drive"), offer("notion", "Notion"), offer("github", "GitHub", "bearer")],
+    shown: {
+      gmail: plug("gmail", "Gmail", { installed: false, signin: ownClient(false), setup: "Make a Desktop app client in Google Cloud." }),
+      notion: plug("notion", "Notion", { installed: false, signin: { client: { kind: "registered" } } }),
+      github: plug("github", "GitHub", { installed: false, auth: "bearer", secrets: [{ name: "connector.github.token", stored: false }] }),
+    } as Record<string, any>,
+    tools: {
+      slack: [toolOf("slack_search_public", "read"), toolOf("slack_send_message", "send", { sends: true }), toolOf("slack_schedule_message", "send", { sends: true }), toolOf("slack_add_reaction", "ask")],
+      notes: [toolOf("search", "ask", { confirmed: false, hint: "read" }), toolOf("wipe", "ask", { confirmed: false, hint: "destroy" }), toolOf("create", "write")],
+    } as Record<string, any[]>,
+    runs: {} as Record<string, any>,
+    find: (id: string) => it.plugins.find((one: any) => one.id === id) ?? it.shown[id],
+  };
+  it.answers = {
+    ...safe(),
+    "connector list": () => ok({ plugins: it.plugins, available: it.available.filter((one: any) => !it.plugins.some((other: any) => other.id === one.id)), problems: [] }),
+    "connector show": (args: string[]) => it.find(args[2]) ? ok({ plugin: it.find(args[2]) }) : no("not_found", "no such plugin"),
+    "connector tools": (args: string[]) => ok({ id: args[2], connected: Boolean(it.find(args[2])?.connected), tools: it.tools[args[2]] ?? [], skipped: [], default_grade: it.find(args[2])?.default_grade ?? "ask", outside_reads: Boolean(it.find(args[2])?.outside_reads) }),
+    "connector signin": (args: string[]) => {
+      const id = args[2], run = it.runs[id];
+      if (args.includes("--cancel")) { delete it.runs[id]; return ok({ id, cancelled: Boolean(run) }); }
+      if (args.includes("--status")) return ok(run ? { id, signin: run.signin, state: run.state, plugin: it.find(id), ...(run.state === "pending" ? { url: run.url } : {}), ...(run.problem ? { problem: run.problem } : {}) } : { id, state: "none", plugin: it.find(id) });
+      if (it.find(id)?.signin?.client?.kind === "own" && !it.find(id).signin.client.id_stored) return no("missing_secret", "Gmail signs in with a client of your own");
+      // The browser comes back while the page waits: the next look says how it ended.
+      it.runs[id] = { signin: `s-${id}`, state: it.ends ?? "done", url: `https://accounts.example/authorize?client_id=c&state=st-${id}`, problem: it.ends === "failed" ? "You said no in the browser." : undefined };
+      if (it.runs[id].state === "done") it.connect(id);
+      return ok({ id, signin: `s-${id}`, state: "pending", url: it.runs[id].url, opened: false });
+    },
+    "connector client": (args: string[]) => { it.shown[args[2]].signin = ownClient(true); return ok({ id: args[2] }); },
+    "connector connect": (args: string[]) => { it.connect(args[2]); return ok({ plugin: it.find(args[2]), enabled_for: ["ada"] }); },
+    "connector disconnect": (args: string[]) => { Object.assign(it.find(args[2]), { connected: false, bots: it.find(args[2]).bots }); return ok({ plugin: it.find(args[2]), secrets_deleted: [`connector.${args[2]}.token`] }); },
+    "connector remove": (args: string[]) => { it.plugins = it.plugins.filter((one: any) => one.id !== args[2]); return ok({ removed: args[2] }); },
+    "connector enable": (args: string[]) => { it.find(args[2]).bots = [...it.find(args[2]).bots, args[4]]; return ok({ id: args[2], bot: args[4], enabled: true }); },
+    "connector disable": (args: string[]) => { it.find(args[2]).bots = it.find(args[2]).bots.filter((bot: string) => bot !== args[4]); return ok({ id: args[2], bot: args[4], enabled: false }); },
+    "connector grade": (args: string[]) => {
+      const plugin = it.find(args[2]);
+      if (args[3] === "--default") plugin.default_grade = args[4];
+      else if (args[3] === "--outside-reads") plugin.outside_reads = args[4] === "on";
+      else Object.assign(it.tools[args[2]].find((one: any) => one.name === args[3]), { grade: args[4], confirmed: true });
+      plugin.unconfirmed = (it.tools[args[2]] ?? []).filter((one: any) => !one.confirmed).length;
+      return ok({ id: args[2], policy: {} });
+    },
+    "connector add": (args: string[]) => {
+      const url = args.find((arg) => arg.startsWith("--url="))?.slice(6), token = args.includes("bearer");
+      it.plugins.push(plug(args[2], args.find((arg) => arg.startsWith("--name="))?.slice(7) ?? args[2], { kind: "custom", auth: token ? "bearer" : "none", place: url ?? args.slice(args.indexOf("--") + 1).join(" "), secrets: token ? [{ name: `connector.${args[2]}.token`, stored: false }] : [] }));
+      return ok({ plugin: it.find(args[2]) });
+    },
+    "vault handoff": (args: string[]) => args.includes("--cancel") ? ok({ cancelled: false }) : ok({ id: HANDOFF, path: HANDED }),
+  };
+  /** As the daemon does when a connector is reached: it is there, connected, and the main bot's. */
+  it.connect = (id: string) => {
+    if (!it.plugins.some((one: any) => one.id === id)) it.plugins.push({ ...it.shown[id], installed: true });
+    Object.assign(it.find(id), { connected: true, needs_signin: false, tools: 2, bots: ["ada"], secrets: (it.find(id).secrets ?? []).map((one: any) => ({ ...one, stored: true })) });
+    it.tools[id] ??= [toolOf("search_threads", "read"), toolOf("send_message", "send", { sends: true })];
+  };
+  return it;
+}
+
+test("the connectors page lists the apps and the person's servers, and signs in with a client that goes straight to the vault", async () => {
+  const daemon = connectorsOf(), s = await open({ answers: daemon.answers });
+  await s.click("bots-page-connectors");
+  const page = s.view.pages.connectors;
+  expect(s.view.page).toBe(page);
+  expect(s.calls).toContainEqual(["connector", "list"]);
+  // The six that come with Nightherd in their order, each with how it stands; then the person's own.
+  expect(["gmail", "calendar", "drive", "notion", "github", "slack"].map((id) => s.text(`bots-connector-${id}`))).toEqual([
+    "Gmail About Gmail Not connected", "Google Calendar About Google Calendar Not connected", "Google Drive About Google Drive Not connected", "Notion About Notion Not connected",
+    "GitHub About GitHub Not connected", "Slack 4 tools · for Ada Connected",
+  ]);
+  expect(s.text("bots-connector-notes")).toBe("Notes 3 tools · 2 not graded · no bot may use it yet Connected");
+  expect(s.text("bots-connectors")).toContain("Tokens are kept in the vault, and no bot is given them.");
+  expect(s.text("bots-connectors")).toContain("Nothing is sent by a bot: it drafts, and you send.");
+
+  // Gmail wants a client of the person's own first: the page says what to make, and takes it in a form.
+  await s.click("bots-connector-gmail");
+  expect(s.calls).toContainEqual(["connector", "show", "gmail"]);
+  expect(s.text("bots-connector-details-gmail")).toContain("Make a Desktop app client in Google Cloud.");
+  expect(s.text("bots-connector-connect-gmail")).toBe("Set up and connect");
+  // An app that was not touched yet has no bots and no tools to show.
+  expect(find(s.draw(), "bots-connector-bot-gmail-ada")).toBeNull();
+  await s.click("bots-connector-connect-gmail");
+  expect(s.calls.some((call: string[]) => call[1] === "signin" && !call.includes("--status"))).toBe(false);
+  expect(page.clientSecret.masked).toBe(true);
+  expect(s.text("bots-connector-client-gmail")).toContain("Both go straight to the vault, through a file that only you can read, never as part of a command. Nothing shows them again.");
+  // Both are needed for Google.
+  page.clientId.type("1234-abc.apps.googleusercontent.com");
+  expect(find(s.draw(), "bots-connector-client-store-gmail").click).toBeUndefined();
+  page.clientSecret.type("GOCSPX-made-up-secret");
+  await s.click("bots-connector-client-store-gmail");
+  expect(s.written).toEqual([[HANDED, "1234-abc.apps.googleusercontent.com\nGOCSPX-made-up-secret\n", ""]]);
+  expect(s.calls).toContainEqual(["connector", "client", "gmail", "--handoff", HANDOFF]);
+  // Neither is ever a word of a command, and the fields are empty afterwards.
+  expect(s.calls.some((call: string[]) => /GOCSPX|googleusercontent/.test(call.join(" ")))).toBe(false);
+  expect([page.clientId.value(), page.clientSecret.value()]).toEqual(["", ""]);
+  expect(s.text()).not.toContain("GOCSPX");
+  // Then the sign-in: the window opens the address itself, and the daemon is only asked how far it is.
+  expect(s.calls).toContainEqual(["connector", "signin", "gmail", "--no-browser"]);
+  expect(s.effects).toContainEqual(["open_url", "https://accounts.example/authorize?client_id=c&state=st-gmail"]);
+  expect(s.calls).toContainEqual(["connector", "signin", "gmail", "--status", "--wait", "15000"]);
+  expect(s.text()).toContain("Gmail is connected.");
+  expect(s.text("bots-connector-gmail")).toBe("Gmail 2 tools · for Ada Connected");
+  // The form is gone; what is left under its name is the way to give another client, and it shows neither.
+  expect(s.text("bots-connector-client-gmail")).toBe("Change client");
+  expect(find(s.draw(), "bots-connector-client-store-gmail")).toBeNull();
+  // Connected, it says who has it and what its tools may do; the one that sends is no bot's.
+  expect(s.text("bots-tool-gmail-send_message")).toContain("Send");
+  expect(s.text("bots-connector-details-gmail")).toContain("Disconnecting signs out and deletes its tokens from the vault.");
+
+  // Disconnecting takes two presses.
+  await s.click("bots-connector-disconnect-gmail");
+  expect(s.calls.some((call: string[]) => call[1] === "disconnect")).toBe(false);
+  await s.click("bots-sure-connector-disconnect-gmail");
+  expect(s.calls).toContainEqual(["connector", "disconnect", "gmail"]);
+  expect(s.text("bots-connector-gmail")).toContain("Not connected");
+});
+
+test("a sign-in shows its address while it waits, can be called off, and says when it failed", async () => {
+  const daemon = connectorsOf();
+  daemon.ends = "pending";
+  const s = await open({ answers: daemon.answers });
+  await s.click("bots-page-connectors");
+  const page = s.view.pages.connectors;
+  // The daemon registers itself with Notion: nothing to fill in. While the browser is away the page waits.
+  let asked = 0;
+  const status = daemon.answers["connector signin"];
+  daemon.answers["connector signin"] = s.answers["connector signin"] = (args: string[]) => args.includes("--wait") ? (asked++ ? new Promise(() => {}) : status(args)) : status(args);
+  await s.click("bots-connector-notion");
+  expect(s.text("bots-connector-connect-notion")).toBe("Connect");
+  await s.click("bots-connector-connect-notion");
+  expect(s.calls).toContainEqual(["connector", "signin", "notion", "--no-browser"]);
+  expect(s.text("bots-connector-notion")).toBe("Notion Finish signing in in your browser Waiting for sign-in");
+  expect(s.text("bots-connector-url-notion")).toBe("https://accounts.example/authorize?client_id=c&state=st-notion");
+  expect(s.text("bots-connector-signin-notion")).toContain("Nightherd waits here for it to come back, ten minutes at most.");
+  expect(find(s.draw(), "bots-connector-connect-notion")).toBeNull();
+  await s.click("bots-connector-copy-notion");
+  expect(s.effects).toContainEqual(["copy", "https://accounts.example/authorize?client_id=c&state=st-notion"]);
+  const opened = s.effects.filter(([kind]: [string]) => kind === "open_url").length;
+  await s.click("bots-connector-open-notion");
+  expect(s.effects.filter(([kind]: [string]) => kind === "open_url")).toHaveLength(opened + 1);
+  // Called off: nobody listens any more, and it is as it was.
+  await s.click("bots-connector-cancel-notion");
+  expect(s.calls).toContainEqual(["connector", "signin", "notion", "--cancel"]);
+  expect(s.text("bots-connector-notion")).toBe("Notion About Notion Not connected");
+  expect(page.runs.has("notion")).toBe(false);
+
+  // One that the person refused in the browser is an error to read, with the way to try again.
+  daemon.ends = "failed";
+  daemon.answers["connector signin"] = s.answers["connector signin"] = status;
+  await s.click("bots-connector-connect-notion");
+  expect(s.text("bots-connector-notion")).toBe("Notion You said no in the browser. Error");
+  expect(s.text("bots-connector-details-notion")).toContain("You said no in the browser.");
+  expect(s.text("bots-connector-connect-notion")).toBe("Connect");
+  // An address that is none of the web is shown and never opened.
+  daemon.ends = "pending";
+  const began = daemon.answers["connector signin"];
+  s.answers["connector signin"] = (args: string[]) => args.includes("--status") || args.includes("--cancel") ? (args.includes("--wait") ? new Promise(() => {}) : began(args)) : ok({ id: "notion", signin: "s-x", state: "pending", url: "file:///etc/passwd", opened: false });
+  const before = s.effects.filter(([kind]: [string]) => kind === "open_url").length;
+  await s.click("bots-connector-connect-notion");
+  expect(s.effects.filter(([kind]: [string]) => kind === "open_url")).toHaveLength(before);
+  expect(find(s.draw(), "bots-connector-open-notion")).toBeNull();
+
+  // One that another window began is found when the app is opened here.
+  const other = connectorsOf();
+  other.runs.slack = { signin: "s-other", state: "pending", url: "https://slack.example/oauth?state=x" };
+  other.find("slack").needs_signin = true;
+  const waits = other.answers["connector signin"];
+  other.answers["connector signin"] = (args: string[]) => args.includes("--wait") ? new Promise(() => {}) : waits(args);
+  const second = await open({ answers: other.answers });
+  await second.click("bots-page-connectors");
+  expect(second.text("bots-connector-slack")).toContain("Needs sign-in again");
+  await second.click("bots-connector-slack");
+  expect(second.text("bots-connector-url-slack")).toBe("https://slack.example/oauth?state=x");
+});
+
+test("a token goes to the vault through a file, and the person says which bots have an app and what its tools may do", async () => {
+  const daemon = connectorsOf(), s = await open({ answers: daemon.answers });
+  await s.click("bots-page-connectors");
+  const page = s.view.pages.connectors;
+  // GitHub takes a token: its field is drawn as a password, and its value goes through the file.
+  await s.click("bots-connector-github");
+  expect(page.token.masked).toBe(true);
+  expect(s.text("bots-connector-secret-github")).toContain("A personal access token from GitHub's settings");
+  expect(find(s.draw(), "bots-connector-secret-store-github").click).toBeUndefined();
+  page.token.type("ghx_made_up_0123456789");
+  await s.click("bots-connector-secret-store-github");
+  expect(s.written).toEqual([[HANDED, "ghx_made_up_0123456789", ""]]);
+  expect(s.calls).toContainEqual(["connector", "connect", "github", "--handoff", HANDOFF]);
+  expect(s.calls.some((call: string[]) => call.join(" ").includes("ghx_made_up"))).toBe(false);
+  expect(page.token.value()).toBe("");
+  expect(s.text("bots-connector-github")).toBe("GitHub 2 tools · for Ada Connected");
+  // The field is empty also when it could not be stored, and the handoff is taken back.
+  await s.click("bots-connector-github");
+  s.answers["connector connect"] = no("unauthorized", "GitHub refused the token");
+  daemon.find("github").secrets = [{ name: "connector.github.token", stored: false }];
+  daemon.find("github").connected = false;
+  await s.click("bots-connector-github");
+  page.token.type("ghx_another_0123456789");
+  await s.click("bots-connector-secret-store-github");
+  expect(s.calls).toContainEqual(["vault", "handoff", "--cancel", HANDOFF]);
+  expect(page.token.value()).toBe("");
+  expect(s.text()).toContain("GitHub refused the token");
+  expect(s.calls.some((call: string[]) => call.join(" ").includes("ghx_another"))).toBe(false);
+
+  // Which bots may use it.
+  await s.click("bots-connector-slack");
+  expect(s.text("bots-connector-details-slack")).toContain("Who may use it. The first time it connects, your main bot gets it; any other bot only when you say so.");
+  await s.click("bots-connector-bot-slack-bob");
+  expect(s.calls).toContainEqual(["connector", "enable", "slack", "--bot", "bob"]);
+  expect(s.text("bots-connector-slack")).toBe("Slack 4 tools · for Ada, Bob Connected");
+  await s.click("bots-connector-bot-slack-ada");
+  expect(s.calls).toContainEqual(["connector", "disable", "slack", "--bot", "ada"]);
+  expect(s.text("bots-connector-slack")).toBe("Slack 4 tools · for Bob Connected");
+
+  // Its tools with their grades. What sends, and what schedules a message, is offered only as send or blocked.
+  expect(s.text("bots-tool-slack-slack_search_public")).toBe("slack_search_public slack_search_public does it. Read");
+  for (const tool of ["slack_send_message", "slack_schedule_message"]) {
+    await s.click(`bots-grade-slack-${tool}`);
+    expect(s.text(`bots-grade-slack-${tool}-list`)).toContain("It sends in your name: never a bot's");
+    expect(["read", "draft", "write", "ask", "destroy"].map((grade) => find(s.draw(), `bots-grade-slack-${tool}-${grade}`))).toEqual([null, null, null, null, null]);
+    expect(find(s.draw(), `bots-grade-slack-${tool}-blocked`)).not.toBeNull();
+    await s.click(`bots-grade-slack-${tool}-send`);
+    expect(s.calls).toContainEqual(["connector", "grade", "slack", tool, "send"]);
+  }
+  // A reaction may be regraded as any other tool.
+  await s.click("bots-grade-slack-slack_add_reaction");
+  await s.click("bots-grade-slack-slack_add_reaction-blocked");
+  expect(s.calls).toContainEqual(["connector", "grade", "slack", "slack_add_reaction", "blocked"]);
+  expect(s.text("bots-tool-slack-slack_add_reaction")).toContain("Blocked");
+
+  // A server of the person's own: what it says of its tools is a hint, and each tool is graded by the person.
+  await s.click("bots-connector-notes");
+  expect(s.text("bots-connector-details-notes")).toContain("2 of them nobody graded yet. What a server of your own says about its tools decides nothing");
+  expect(s.text("bots-tool-notes-search")).toBe("search search does it. The server says it only reads. That is a hint and decides nothing. Ask · not graded");
+  await s.click("bots-grade-notes-search");
+  expect(s.text("bots-grade-notes-search-list")).toContain("Nobody graded it yet: a bot is asked about it each time");
+  await s.click("bots-grade-notes-search-read");
+  expect(s.calls).toContainEqual(["connector", "grade", "notes", "search", "read"]);
+  expect(s.text("bots-tool-notes-search")).toBe("search search does it. The server says it only reads. That is a hint and decides nothing. Read");
+  expect(s.text("bots-connector-notes")).toContain("1 not graded");
+  // What a tool counts as that nobody graded, and reading in a turn from outside.
+  await s.click("bots-connector-default-notes-blocked");
+  expect(s.calls).toContainEqual(["connector", "grade", "notes", "--default", "blocked"]);
+  await s.click("bots-connector-outside-notes");
+  expect(s.calls).toContainEqual(["connector", "grade", "notes", "--outside-reads", "on"]);
+  await s.click("bots-connector-outside-notes");
+  expect(s.calls).toContainEqual(["connector", "grade", "notes", "--outside-reads", "off"]);
+  await s.click("bots-connector-refresh-notes");
+  expect(s.calls).toContainEqual(["connector", "tools", "notes", "--refresh"]);
+  // Removing a server takes two presses; an app of Nightherd's cannot be removed.
+  expect(find(s.draw(), "bots-connector-remove-slack")).toBeNull();
+  await s.click("bots-connector-remove-notes");
+  await s.click("bots-sure-connector-remove-notes");
+  expect(s.calls).toContainEqual(["connector", "remove", "notes"]);
+  expect(find(s.draw(), "bots-connector-notes")).toBeNull();
+  expect(s.text("bots-connectors")).toContain("None yet.");
+});
+
+test("a server of the person's own is added from the page, and its token is asked for afterwards", async () => {
+  const daemon = connectorsOf(), s = await open({ answers: daemon.answers });
+  await s.click("bots-page-connectors");
+  const page = s.view.pages.connectors;
+  await s.click("bots-connector-new");
+  expect(find(s.draw(), "bots-connector-add").click).toBeUndefined();
+  page.place.type("ftp://example.com/x");
+  expect(s.text("bots-connector-form")).toContain("An address begins with https://, or http:// on this machine.");
+  expect(find(s.draw(), "bots-connector-add").click).toBeUndefined();
+  // By its address. The id is made from its name, and none that is taken.
+  page.name.type("Notes");
+  page.place.type("https://mcp.example.com/mcp");
+  expect(s.text("bots-connector-form")).toContain("Bots know its tools as notes-2__<tool>.");
+  expect(s.text("bots-connector-form")).toContain("Do not put a token or a password here.");
+  await s.click("bots-connector-token");
+  await s.click("bots-connector-add");
+  expect(s.calls).toContainEqual(["connector", "add", "notes-2", "--name=Notes", "--url=https://mcp.example.com/mcp", "--auth", "bearer"]);
+  expect(find(s.draw(), "bots-connector-form")).toBeNull();
+  // It is open, and asks for its token there.
+  expect(page.at).toBe("notes-2");
+  expect(s.text("bots-connector-secret-notes-2")).toContain("The token that the server takes.");
+  page.token.type("tok-made-up-0123456789");
+  await s.click("bots-connector-secret-store-notes-2");
+  expect(s.written).toEqual([[HANDED, "tok-made-up-0123456789", ""]]);
+  expect(s.calls).toContainEqual(["connector", "connect", "notes-2", "--handoff", HANDOFF]);
+  expect(s.calls.some((call: string[]) => call.join(" ").includes("tok-made-up"))).toBe(false);
+
+  // By its command: a program that takes its token in a variable has to say which.
+  await s.click("bots-connector-new");
+  page.place.type(`uvx files-mcp --root "/my files"`);
+  await s.click("bots-connector-token");
+  expect(s.text("bots-connector-form")).toContain("Say in which variable the program takes its token.");
+  expect(find(s.draw(), "bots-connector-add").click).toBeUndefined();
+  page.variable.type("FILES TOKEN");
+  expect(s.text("bots-connector-form")).toContain("A variable's name has letters, digits and _ in it.");
+  page.variable.type("FILES_TOKEN");
+  await s.click("bots-connector-add");
+  expect(s.calls).toContainEqual(["connector", "add", "uvx", "--auth", "bearer", "--token-env=FILES_TOKEN", "--", "uvx", "files-mcp", "--root", "/my files"]);
+  // One that was added but does not answer yet is there, with what went wrong.
+  s.answers["connector add"] = (args: string[]) => { daemon.plugins.push(plug(args[2], "Late", { kind: "custom", auth: "none", problem: "cannot be reached" })); return no("unreachable", `added ${args[2]}, but it does not connect yet: cannot be reached. Try connector connect ${args[2]} again`); };
+  await s.click("bots-connector-new");
+  page.name.type("Late");
+  page.place.type("http://127.0.0.1:9/mcp");
+  await s.click("bots-connector-add");
+  expect(find(s.draw(), "bots-connector-form")).toBeNull();
+  expect(s.text("bots-connector-late")).toBe("Late cannot be reached Error");
+  expect(s.text()).toContain("added late, but it does not connect yet");
+
+  // A daemon from before knows no connectors, and says so.
+  const old = await open({ answers: { "connector list": no("usage", 'unknown command "connector"') } });
+  await old.click("bots-page-connectors");
+  expect(old.text("bots-connectors")).toBe("The daemon that runs is from before there were connectors. Start it again to use them.");
+});
+
+test("a bot's card that asks for an app leads to the connectors page, and a draft for an app is sent, or said to have been, by the person", async () => {
+  const daemon = connectorsOf(), d = timelines([toBot(1, "What is in my inbox?")]);
+  const asks = (plugin: string, name: string, needs: string | null, state = "pending") => ({ card: { kind: "handoff", to: "you", what: `Connect ${name} so that Ada can use it.\nAda says: to read your inbox` }, connect: { plugin, name, bot: "ada", needs, state } });
+  const s = await open({ props: { bot: "ada" }, answers: { ...daemon.answers, ...d.answers, "draft done": ok({ draft: {}, duplicate: false }), "draft send": ok({ draft: {}, duplicate: false }) } });
+  await d.follow(s);
+  await d.happen(s, added(entryOf(2, "e-2", "bot:ada", "card", asks("gmail", "Gmail", "connect"))), added(entryOf(3, "e-3", "bot:ada", "card", asks("slack", "Slack", "enable"))));
+  // What it is for, and that connecting is the person's: the card takes no secret.
+  expect(s.text("bots-connect-e-2")).toBe("Connect Gmail Connect Gmail so that Ada can use it.\nAda says: to read your inbox Only you can connect it, under Connectors. Secrets go to the vault from there, never through this chat. Connect");
+  expect(s.text("bots-connect-e-3")).toContain("Turn Slack on for Ada");
+  expect(s.text("bots-connect-e-3")).toContain("It is connected. Only you say which bots may use it. Connectors Turn on for Ada");
+  // Turning it on for the bot is done from the card.
+  await s.click("bots-connect-on-e-3");
+  expect(s.calls).toContainEqual(["connector", "enable", "slack", "--bot", "ada"]);
+  await d.happen(s, changed("e-3", { connect: { plugin: "slack", name: "Slack", bot: "ada", needs: null, state: "done" } }));
+  expect(s.text("bots-connect-e-3")).toBe("Slack is connected and on for Ada");
+  expect(find(s.draw(), "bots-connect-on-e-3")).toBeNull();
+  // Connect opens the page at that app.
+  await s.click("bots-connect-open-e-2");
+  expect(s.view.page).toBe(s.view.pages.connectors);
+  expect(s.view.pages.connectors.at).toBe("gmail");
+  expect(s.calls).toContainEqual(["connector", "show", "gmail"]);
+  expect(find(s.draw(), "bots-connector-details-gmail")).not.toBeNull();
+
+  // A draft that Gmail sends when the person does: what goes out and where, with Send.
+  const body = { draft_kind: "email", target: "mina@example.com", title: "Friday", text: "See you at ten.", state: "pending", warning: null, outcome: null, via: "gmail" };
+  const listedDraft = mail({ connector: { plugin: "gmail", tool: "send_message", args: { cc: ["lee@example.com"] } } });
+  const c = timelines([toBot(1, "Tell Mina")]);
+  const m = await open({ props: { bot: "ada" }, answers: { ...safe([listedDraft]), ...c.answers, "draft send": ok({ draft: {}, duplicate: false }), "draft done": ok({ draft: {}, duplicate: false }), "draft discard": ok({ draft: {}, duplicate: false }) } });
+  await c.follow(m);
+  await c.happen(m, added(entryOf(2, "d-1", "bot:ada", "draft", body)));
+  expect(m.text("bots-draft-chat-d-1")).toBe("Ada · email draft to mina@example.com Waits for you Friday See you at ten. Send hands it to Gmail, from your account to mina@example.com Cc: lee@example.com Discard Edit Send");
+  expect(find(m.draw(), "bots-draft-copy-chat-d-1")).toBeNull();
+  await m.click("bots-draft-send-chat-d-1");
+  expect(m.calls).toContainEqual(["draft", "send", "d-1"]);
+  await c.happen(m, changed("d-1", { state: "sent", outcome: "sent with Gmail" }));
+  expect(m.text("bots-draft-chat-d-1")).toBe("Ada · email draft to mina@example.com Sent Friday See you at ten. sent with Gmail");
+
+  // No answer came back: nothing sends it again by itself, and the person says what happened.
+  await c.happen(m, added(entryOf(3, "d-2", "bot:ada", "draft", body)));
+  m.answers["draft send"] = no("unsure", "Gmail may or may not have sent it (no answer). Look in Gmail before you send it once more (draft send d-2 --again)");
+  await m.click("bots-draft-send-chat-d-2");
+  expect(m.text()).toContain("Gmail may or may not have sent it: no answer came back. Look in Gmail, then say on the card whether it was sent.");
+  expect(m.text()).not.toContain("draft send d-2");
+  await c.happen(m, changed("d-2", { state: "unsure", outcome: "Gmail may or may not have sent it (no answer)" }));
+  expect(m.text("bots-draft-chat-d-2")).toContain("May have been sent");
+  expect(m.text("bots-draft-chat-d-2")).toContain("Nothing sends it again by itself. Look in Gmail first: if it is there, say that it was sent; if not, send it again or discard it. Discard It was sent Send again");
+  expect(find(m.draw(), "bots-draft-edit-chat-d-2")).toBeNull();
+  await m.click("bots-draft-done-chat-d-2");
+  expect(m.calls).toContainEqual(["draft", "done", "d-2"]);
+  m.answers["draft send"] = ok({ draft: {}, duplicate: false });
+  await m.click("bots-draft-send-chat-d-2");
+  expect(m.calls).toContainEqual(["draft", "send", "d-2", "--again"]);
+
+  // The app refused, or is not connected: the draft is kept, with the way to the app and to send it again.
+  await c.happen(m, added(entryOf(4, "d-3", "bot:ada", "draft", body)));
+  m.answers["draft send"] = no("needs_signin", "Gmail has to be signed in to again, so nothing was sent and the draft stays as it is. Sign in (connector connect gmail) and send the draft again");
+  await m.click("bots-draft-send-chat-d-3");
+  expect(m.text()).toContain("Gmail has to be signed in to again, so nothing was sent and the draft is kept. Sign in under Connectors, then send the draft again.");
+  await c.happen(m, changed("d-3", { state: "failed", outcome: "Gmail did not send it: the address is not one" }));
+  expect(m.text("bots-draft-chat-d-3")).toContain("Could not be sent");
+  expect(m.text("bots-draft-chat-d-3")).toContain("Gmail did not send it: the address is not one Discard Connectors Send again");
+  await m.click("bots-draft-connectors-chat-d-3");
+  expect(m.view.page).toBe(m.view.pages.connectors);
+  expect(m.view.pages.connectors.at).toBe("gmail");
+
+  // A draft that no app sends is as before: the person copies it, and marks it as sent.
+  const plain = timelines([toBot(1, "Tell Mina")]);
+  const p = await open({ props: { bot: "ada" }, answers: { ...safe(), ...plain.answers } });
+  await plain.follow(p);
+  await plain.happen(p, added(entryOf(2, "d-9", "bot:ada", "draft", { ...body, via: undefined })));
+  expect(p.text("bots-draft-chat-d-9")).toContain("Nothing here can send this yet. Send it yourself, then mark it as sent. Discard Edit Copy Mark as sent");
+  expect(find(p.draw(), "bots-draft-goes-chat-d-9")).toBeNull();
+});
+
+test("the library shows the skills that a connected app brings, after the shared ones and before the packs", async () => {
+  const list = ok({
+    skills: [], shared: [], plugin: [{ plugin: "notes", name: "triage", description: "Sort the notes" }], plugin_problems: [{ id: "notes/odd", error: "the skill has no description" }],
+    packs: [{ id: "everyday", title: "Everyday", skills: [] }],
+  });
+  const answers = { ...shelf, "skill list": list, "skill show": ok({ text: "---\nname: triage\n---\nThe app's way.", plugin: "notes" }) };
+  const w = await shell({ data: { ...chat("ada"), "bots.tab": "library" }, look: { bots: [reads, bob] }, answers }), says = () => w.text("panel"), at = (id: string) => find(w.parts.panel.draw(), id);
+  for (const text of ["From its connected apps", "Sort the notes", "notes/odd can't be used: the skill has no description", "Its own and the shared ones come first; these come before the app's packs."]) expect(says()).toContain(text);
+  await w.press("panel", "bots-library-plugin-notes-triage");
+  expect(w.calls).toContainEqual(["skill", "show", "ada", "triage"]);
+  expect(says()).toContain("The app's way.");
+  expect(at("bots-library-use-triage")).not.toBeNull();
+  // It comes before the pack's skill of that name.
+  await w.press("panel", "bots-library-fold-everyday");
+  expect(textOf(at("bots-library-everyday-triage"))).toContain("a connected app's is used");
+  // A slash offers it with the bot's own.
+  const s = await open({ props: { bot: "ada" }, answers: { ...shelf, "skill list": ok({ skills: [{ name: "deploy", description: "Ship it" }], plugin: [{ plugin: "notes", name: "sort-notes", description: "Sort the notes" }], packs: [] }) } });
+  s.view.composer.type("/");
+  await s.settle();
+  expect((find(s.draw(), "bots-slash")?.children ?? []).map((row: any) => row.id)).toEqual(["bots-slash-deploy", "bots-slash-sort-notes", "bots-slash-library"]);
+  // With no app that brings one, the library says nothing of them.
+  const none = await shell({ data: { ...chat("ada"), "bots.tab": "library" }, look: { bots: [reads, bob] }, answers: { ...shelf, "skill list": ok({ skills: [], shared: [], packs: [] }) } });
+  expect(none.text("panel")).not.toContain("From its connected apps");
 });

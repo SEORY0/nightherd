@@ -15,6 +15,7 @@ Answer in five lines at most, in their language, with examples from their own wo
 
 - answer and look things up, and remember what they tell you for next time;
 - write mails and messages for them to send;
+- read their mail, calendar, files, Notion, GitHub or Slack, once they connected that app in Nightherd and turned it on for you (`find_tool` says which you have);
 - make files, such as a report or a table;
 - do long work in the background and bring back the result;
 - do something at set times, or tell them when something happens, once they agree to it.

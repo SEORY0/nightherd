@@ -21,10 +21,10 @@ export function offers(skills, typed) {
   return skills.filter((one) => (query ? one.name.toLowerCase().includes(query) : !one.quiet)).sort((a, b) => rank(a) - rank(b));
 }
 
-/** All that a message to a bot can begin with: its own skills, the shared ones, then those of its packs. */
+/** All that a message to a bot can begin with: its own skills, the shared ones, those of the apps it has, then those of its packs. */
 export async function repertoire(host, bot) {
-  const { skills = [], shared = [], packs = [] } = await host.botd(["skill", "list", bot]);
-  return [...skills, ...shared, ...packs.flatMap(({ id, skills }) => skills.map((one) => ({ ...one, quiet: isQuiet(host.library.find((pack) => pack.id === id), one.name) })))];
+  const { skills = [], shared = [], plugin = [], packs = [] } = await host.botd(["skill", "list", bot]);
+  return [...skills, ...shared, ...plugin, ...packs.flatMap(({ id, skills }) => skills.map((one) => ({ ...one, quiet: isQuiet(host.library.find((pack) => pack.id === id), one.name) })))];
 }
 
 /** Whether a skill of a pack is one that its other skills lead to, and that nobody needs to look for. */
@@ -67,7 +67,7 @@ export class LibraryPage {
     this.host = host;
     this.ui = ui;
     this.id = bot;
-    this.own = null; // { skills, held, problems, shared, shared_problems }; `shared` is null from a daemon that has no shared skills
+    this.own = null; // { skills, held, problems, shared, shared_problems, plugin, plugin_problems }; `shared` is null from a daemon that has no shared skills
     this.sure = null; // the shared skill that one more press removes
     this.error = null;
     this.asked = 0;
@@ -80,8 +80,8 @@ export class LibraryPage {
   async load() {
     const asked = ++this.asked;
     try {
-      const { skills = [], held = [], problems = [], shared = null, shared_problems = [] } = await this.host.botd(["skill", "list", this.id]);
-      if (asked === this.asked) Object.assign(this, { own: { skills, held, problems, shared, shared_problems }, error: null });
+      const { skills = [], held = [], problems = [], shared = null, shared_problems = [], plugin = [], plugin_problems = [] } = await this.host.botd(["skill", "list", this.id]);
+      if (asked === this.asked) Object.assign(this, { own: { skills, held, problems, shared, shared_problems, plugin, plugin_problems }, error: null });
     } catch (e) {
       if (asked === this.asked) this.error = e.message;
     }
@@ -151,12 +151,12 @@ export class LibraryPage {
   }
 
   /** What a pack says of itself, its switch, and its skills once somebody wants to see them. */
-  pack(t, pack, own) {
+  pack(t, pack, own, apps = new Set()) {
     const { div, h_flex, v_flex, svg } = this.ui, { host } = this, bot = this.bot(), { id, title, about, by, license, source, start, cost } = pack;
     const on = Boolean(bot?.packs?.includes(id)), open = this.open.has(id), folded = `${id}/more`;
     const skills = [...pack.skills].sort((a, b) => Number(b.name === start?.skill) - Number(a.name === start?.skill));
     const shown = skills.filter((one) => !isQuiet(pack, one.name)), more = skills.filter((one) => isQuiet(pack, one.name));
-    const row = (one) => this.skill(t, id, one, ["library", "show", id, one.name], on && !own.has(one.name) ? [this.use(t, one.name)] : [], own.has(one.name) ? "its own or a shared one is used" : "");
+    const row = (one) => this.skill(t, id, one, ["library", "show", id, one.name], on && !own.has(one.name) && !apps.has(one.name) ? [this.use(t, one.name)] : [], own.has(one.name) ? "its own or a shared one is used" : apps.has(one.name) ? "a connected app's is used" : "");
     const fold = (key, text) => h_flex().id(`bots-library-fold-${key}`).flex_none().h(40).px(12).gap(11).items_center().rounded(13).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.unfold(key, cx))
       .child(svg(I("layers")).size(15).flex_none().text_color(t.muted)).child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(text)).child(this.arrow(t, this.open.has(key)));
     const says = (text) => div().text_size(12).line_height("18px").text_color(t.muted).child(text);
@@ -179,8 +179,11 @@ export class LibraryPage {
     const { v_flex } = this.ui, { host, own } = this, packs = host.library;
     const shared = own?.shared ?? [], unusable = own?.shared_problems ?? [], sharing = Boolean(own?.shared);
     const taken = new Set([...shared.map((one) => one.name), ...unusable.map((one) => one.id)]);
-    // What comes before a pack's skill of the same name: its own, then a shared one.
+    // What a connected app brings that is turned on for this bot: after its own and the shared ones.
+    const brought = own?.plugin ?? [], unread = own?.plugin_problems ?? [];
+    // What comes before a pack's skill of the same name: its own, then a shared one, then an app's.
     const names = new Set([...(own?.skills ?? []).map((one) => one.name), ...(own?.held ?? []), ...(own?.problems ?? []).map((one) => one.id), ...shared.map((one) => one.name), ...unusable.map((one) => one.id)]);
+    const apps = new Set(brought.map((one) => one.name));
     const edit = (name) => host.button(t, `bots-library-edit-${name}`, "Edit", (_e, cx) => host.see(this.id, "memory", cx)).tooltip("Its skills are written beside its memory");
     // One of the bot's own becomes every bot's, unless there is a shared one of that name already.
     const share = (name) => host.button(t, `bots-library-share-${name}`, "Share with all bots", (_e, cx) => this.change(cx, `share:${name}`, "skill", "share", this.id, name), { off: host.doing.has(`share:${name}`) })
@@ -204,6 +207,10 @@ export class LibraryPage {
           : unusable.length ? [] : [plate(this.ui, t).px(13).py(11).text_size(13).line_height("20px").text_color(t.muted).child("None yet. When a bot suggests a skill, accept it for all bots under Memory, or share one of its own from the list above.")]),
         ...unusable.map((one) => this.bad(t, `${one.id} can't be used: ${one.error}`)),
         this.quiet(t, "Yours, for every bot. A bot's own skill of the same name comes first; these come before the app's."))))
-      .when(packs.length > 0, (el) => el.child(this.section(t, "From the app", ...packs.map((pack) => this.pack(t, pack, names)))));
+      .when(brought.length > 0 || unread.length > 0, (el) => el.child(this.section(t, "From its connected apps",
+        ...(brought.length ? [plate(this.ui, t).children(brought.map((one) => this.skill(t, `plugin-${one.plugin}`, one, ["skill", "show", this.id, one.name], [this.use(t, one.name)])))] : []),
+        ...unread.map((one) => this.bad(t, `${one.id} can't be used: ${one.error}`)),
+        this.quiet(t, "What an app brings that is turned on for this bot under Connectors. Its own and the shared ones come first; these come before the app's packs."))))
+      .when(packs.length > 0, (el) => el.child(this.section(t, "From the app", ...packs.map((pack) => this.pack(t, pack, names, apps)))));
   }
 }

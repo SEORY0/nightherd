@@ -1883,13 +1883,12 @@ fn the_slack_connector_and_the_channel_bot_are_connected_and_disconnected_apart(
         1
     );
 
-    // Reading runs; sending is not offered; a reaction and a scheduled message wait for the person.
+    // Reading runs. Sending is not offered, and neither is scheduling, which is sending later. A reaction waits for the person.
     assert_eq!(
         bench.offered("main", &main),
         [
             "slack__slack_search_public",
             "slack__slack_send_message_draft",
-            "slack__slack_schedule_message",
             "slack__slack_add_reaction"
         ]
     );
@@ -1903,34 +1902,55 @@ fn the_slack_connector_and_the_channel_bot_are_connected_and_disconnected_apart(
             )
             .is_ok()
     );
+    for (tool, args) in [
+        (
+            "slack_send_message",
+            json!({"channel_id": "C1", "message": "hi"}),
+        ),
+        (
+            "slack_schedule_message",
+            json!({"channel_id": "C1", "message": "hi", "post_at": 1900000000}),
+        ),
+    ] {
+        let refused = bench
+            .call(&main, "main", &format!("slack__{tool}"), args.clone())
+            .unwrap_err();
+        assert_eq!(refused.0, "not_allowed", "{tool}");
+        assert!(stand.calls(tool).is_empty(), "{tool}");
+        // And the person cannot hand it to a bot: it stays send, or is blocked.
+        for grade in ["read", "draft", "write", "ask", "destroy"] {
+            let (code, error) = bench.refused(
+                "connector.grade",
+                json!({"id": "slack", "tool": tool, "grade": grade}),
+            );
+            assert_eq!(code, "invalid", "{tool} {grade}");
+            assert!(error.contains("stays send"), "{error}");
+        }
+        let graded = bench.ok("connector.tools", json!({"id": "slack"}));
+        let listed = graded["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|one| one["name"] == tool)
+            .unwrap();
+        assert_eq!(listed["grade"], "send", "{tool}");
+        assert_eq!(listed["offered"], false, "{tool}");
+        // A window is told so, and offers no other grade for it.
+        assert_eq!(listed["sends"], true, "{tool}");
+    }
     assert_eq!(
         bench
             .call(
                 &main,
                 "main",
-                "slack__slack_send_message",
-                json!({"channel_id": "C1", "message": "hi"})
+                "slack__slack_add_reaction",
+                json!({"channel_id": "C1"})
             )
             .unwrap_err()
             .0,
-        "not_allowed"
+        "waiting"
     );
-    for tool in ["slack_add_reaction", "slack_schedule_message"] {
-        assert_eq!(
-            bench
-                .call(
-                    &main,
-                    "main",
-                    &format!("slack__{tool}"),
-                    json!({"channel_id": "C1"})
-                )
-                .unwrap_err()
-                .0,
-            "waiting",
-            "{tool}"
-        );
-        assert!(stand.calls(tool).is_empty());
-    }
+    assert!(stand.calls("slack_add_reaction").is_empty());
 
     // A message is a draft that the person sends, into the thread it was meant for.
     let drafted = bench.call(&main, "main", "slack__slack_send_message_draft", json!({"channel_id": "C123", "message": "Standup moved to ten.", "thread_ts": "1700000000.000100"})).unwrap();
@@ -2207,7 +2227,115 @@ fn the_person_signs_in_from_the_command_line_and_no_secret_is_printed() {
         "{listed}"
     );
     assert!(!listed.contains("slack__slack_send_message\t"), "{listed}");
+    // Scheduling a message is sending it: not a bot's either.
+    assert!(tools.contains("slack_schedule_message\tsend"), "{tools}");
+    assert!(!listed.contains("slack__slack_schedule_message"), "{listed}");
     let (out, err, code) = run(&["connector", "disconnect", "slack"], "");
     assert_eq!(code, Some(0), "{out}{err}");
     assert!(out.contains("connector.slack.token"), "{out}");
+
+    // As a window does it, which has no standard input and waits for nothing: the client through a handoff,
+    // and the sign-in in steps.
+    let json_of = |args: &[&str]| -> Value {
+        let (out, err, _) = run(args, "");
+        serde_json::from_str(&out).unwrap_or_else(|e| panic!("{args:?}: {e}: {out}{err}"))
+    };
+    let handoff = json_of(&["--json", "vault", "handoff"]);
+    let path = handoff["path"].as_str().unwrap();
+    std::fs::write(path, format!("{CLIENT_ID}\n")).unwrap();
+    let stored = json_of(&[
+        "--json",
+        "connector",
+        "client",
+        "slack",
+        "--handoff",
+        handoff["id"].as_str().unwrap(),
+    ]);
+    assert_eq!(stored["ok"], true, "{stored}");
+    assert!(!stored.to_string().contains(CLIENT_ID), "{stored}");
+    assert!(
+        !std::path::Path::new(path).exists(),
+        "the handoff was left behind"
+    );
+    // One that was taken is not taken twice.
+    let again = json_of(&[
+        "--json",
+        "connector",
+        "client",
+        "slack",
+        "--handoff",
+        handoff["id"].as_str().unwrap(),
+    ]);
+    assert_eq!(again["ok"], false, "{again}");
+
+    let began = json_of(&[
+        "--json",
+        "connector",
+        "signin",
+        "slack",
+        "--no-browser",
+        "--port",
+        "0",
+    ]);
+    assert_eq!(
+        (&began["ok"], &began["state"], &began["opened"]),
+        (&json!(true), &json!("pending"), &json!(false)),
+        "{began}"
+    );
+    let url = began["url"].as_str().unwrap().to_owned();
+    assert!(url.starts_with(&stand.base), "{url}");
+    let now = json_of(&["--json", "connector", "signin", "slack", "--status"]);
+    assert_eq!(
+        (&now["state"], &now["signin"], now["url"].as_str()),
+        (&json!("pending"), &began["signin"], Some(url.as_str())),
+        "{now}"
+    );
+    let (_, back, _) = visit(&url);
+    let (status, _, _) = visit(&back.unwrap());
+    assert!(status.contains("200"), "{status}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let done = loop {
+        let now = json_of(&[
+            "--json",
+            "connector",
+            "signin",
+            "slack",
+            "--status",
+            "--wait",
+            "2000",
+        ]);
+        if now["state"] != "pending" {
+            break now;
+        }
+        assert!(Instant::now() < deadline, "the sign-in did not end");
+    };
+    assert_eq!(
+        (&done["state"], &done["plugin"]["connected"]),
+        (&json!("done"), &json!(true)),
+        "{done}"
+    );
+    for said in [&began, &now, &done] {
+        let said = said.to_string();
+        assert!(
+            !said.contains(&stand.token()) && !said.contains("verifier"),
+            "{said}"
+        );
+    }
+    // One that is called off is over, and says so.
+    let second = json_of(&[
+        "--json",
+        "connector",
+        "signin",
+        "slack",
+        "--no-browser",
+        "--port",
+        "0",
+    ]);
+    assert_eq!(second["state"], "pending", "{second}");
+    let off = json_of(&["--json", "connector", "signin", "slack", "--cancel"]);
+    assert_eq!(off["cancelled"], true, "{off}");
+    let after = json_of(&["--json", "connector", "signin", "slack", "--status"]);
+    assert_eq!(after["state"], "none", "{after}");
+    let (_, _, code) = run(&["connector", "signin", "slack", "--wait", "soon"], "");
+    assert_ne!(code, Some(0));
 }

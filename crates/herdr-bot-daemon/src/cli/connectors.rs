@@ -69,6 +69,17 @@ Connected apps and MCP servers (yours alone; a bot is refused)
                             two lines on standard input, the ID and the secret
                             (no second line for a Slack app with PKCE, which
                             has none to give)
+      [--handoff <id>]      take the two lines from a handoff instead
+  connector signin <id>     only begin the sign-in in the browser and answer
+                            with its address at once, for a window that shows
+                            it; connector connect does the same and waits
+      [--no-browser]        do not open the address
+      [--port <n>]          as for connector connect
+      [--status]            how far it is instead: none, pending, done or
+                            failed, with the plugin as it is now
+      [--wait <ms>]         with --status: wait so long for news (20 seconds
+                            at most)
+      [--cancel]            call it off instead
   connector disconnect <id> sign out: its tools are offered to nobody, and its
                             secrets leave the vault
       [--keep-secrets]      leave them there
@@ -98,23 +109,27 @@ Connected apps and MCP servers (yours alone; a bot is refused)
 /// Reads the client ID and the client secret of an app of the person's
 /// and puts them into the vault: two lines of standard input, or two
 /// questions at a terminal. No secret for a public client.
-fn store_client(context: &Context, id: &str, name: &str) -> Result<()> {
+fn store_client(context: &Context, id: &str, name: &str, handoff: Option<&str>) -> Result<()> {
     use std::io::IsTerminal;
     context.ask(&by_caller(Request::new("person.may")))?;
-    let (client, secret) = match std::io::stdin().is_terminal() {
-        true => (
+    let lines = |all: String| {
+        let mut lines = all.lines().map(str::trim);
+        let client = lines.next().unwrap_or_default().to_owned();
+        (client, lines.next().unwrap_or_default().to_owned())
+    };
+    let (client, secret) = match (handoff, std::io::stdin().is_terminal()) {
+        (Some(handoff), _) => {
+            let vault = Vault::new(&context.home, Choice::Auto);
+            lines(vault.handoff_take(handoff).map_err(|e| failed("vault", e))?)
+        }
+        (None, true) => (
             safety::secret(&format!("client ID for {name}: "))?,
             safety::secret(&format!("client secret for {name} (empty if it has none): "))?,
         ),
-        false => {
-            let all = safety::secret("")?;
-            let mut lines = all.lines().map(str::trim);
-            let client = lines.next().unwrap_or_default().to_owned();
-            (client, lines.next().unwrap_or_default().to_owned())
-        }
+        (None, false) => lines(safety::secret("")?),
     };
     if client.is_empty() {
-        return Err(failed("invalid", "no client ID on standard input"));
+        return Err(failed("invalid", "no client ID was given"));
     }
     let (id_name, secret_name) = builtin::client_names(id);
     let vault = Vault::new(&context.home, Choice::Auto);
@@ -354,7 +369,7 @@ pub(super) fn run(context: &mut Context, action: &str, args: Vec<String>) -> Res
             Ok(())
         }
         "client" => {
-            let ([id], _) = plain(context, args, ["id"], &[], &[])?;
+            let ([id], args) = plain(context, args, ["id"], &["handoff"], &[])?;
             let shown = context.ask(&by_caller(
                 Request::new("connector.show").with("id", id.as_str()),
             ))?;
@@ -364,7 +379,12 @@ pub(super) fn run(context: &mut Context, action: &str, args: Vec<String>) -> Res
                     format!("{id} does not sign in with a client of your own"),
                 ));
             }
-            store_client(context, &id, &word(&shown["plugin"]["name"]))?;
+            store_client(
+                context,
+                &id,
+                &word(&shown["plugin"]["name"]),
+                args.value("handoff"),
+            )?;
             context.print(json!({ "id": id }), |_| {
                 format!("stored the client for {id} in the vault; sign in with connector connect {id}")
             });
@@ -386,7 +406,7 @@ pub(super) fn run(context: &mut Context, action: &str, args: Vec<String>) -> Res
                 let client = &shown["plugin"]["signin"]["client"];
                 if client["kind"] == "own" && (client["id_stored"] != true || args.switch("client")) {
                     eprintln!("{}", word(&shown["plugin"]["setup"]));
-                    store_client(context, &id, &word(&shown["plugin"]["name"]))?;
+                    store_client(context, &id, &word(&shown["plugin"]["name"]), None)?;
                 }
                 return sign_in(context, &id, &args);
             }
@@ -417,6 +437,64 @@ pub(super) fn run(context: &mut Context, action: &str, args: Vec<String>) -> Res
                 &by_caller(Request::new("connector.connect").with("id", id)),
                 connected_line,
             )
+        }
+        // The parts of a sign-in one by one, for a window: nothing here waits
+        // for the browser.
+        "signin" => {
+            let ([id], args) = plain(
+                context,
+                args,
+                ["id"],
+                &["port", "wait"],
+                &["no-browser", "status", "cancel"],
+            )?;
+            let number = |name: &str| -> Result<Option<u64>> {
+                match args.value(name).map(str::parse::<u64>) {
+                    None => Ok(None),
+                    Some(Ok(number)) => Ok(Some(number)),
+                    Some(Err(_)) => usage(format!("--{name} takes a number")),
+                }
+            };
+            let wait = number("wait")?;
+            if wait.is_some() && !args.switch("status") {
+                return usage("--wait goes with --status");
+            }
+            if args.switch("cancel") {
+                let request = Request::new("connector.signin.cancel").with("id", id);
+                return context.show(&by_caller(request), |body| {
+                    match body["cancelled"] == true {
+                        true => "the sign-in was called off".to_owned(),
+                        false => "no sign-in was under way".to_owned(),
+                    }
+                });
+            }
+            if args.switch("status") {
+                let mut request = Request::new("connector.signin.status").with("id", id);
+                if let Some(wait) = wait {
+                    request = request.with("wait_ms", wait);
+                }
+                return context.show(&by_caller(request), |body| {
+                    match body["problem"].as_str() {
+                        Some(problem) => format!("{}: {problem}", word(&body["state"])),
+                        None => word(&body["state"]),
+                    }
+                });
+            }
+            let mut request = Request::new("connector.signin")
+                .with("id", id)
+                .with("open", !args.switch("no-browser"));
+            if let Some(port) = number("port")? {
+                let Ok(port) = u16::try_from(port) else {
+                    return usage("--port takes a number below 65536");
+                };
+                request = request.with("port", port);
+            }
+            context.show(&by_caller(request), |body| {
+                format!(
+                    "open this address in your browser to sign in:\n{}",
+                    word(&body["url"])
+                )
+            })
         }
         "disconnect" => {
             let ([id], args) = plain(context, args, ["id"], &[], &["keep-secrets"])?;

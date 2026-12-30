@@ -200,7 +200,8 @@ function itemOf(line, entry, bot) {
   }
   // A file the bot put into the chat, with a line below it, and a card: both are the bot's own, as what it says.
   if (kind === "attachment") return { ...base, ...carried(entry), kind: "reply", from: bot, to: "user", text: body.text ?? "", outgoing: true };
-  if (kind === "card") return { ...base, ...carried(entry), kind: "reply", from: bot, to: "user", text: "", outgoing: true, rich: body.card ?? {} };
+  // One that asks the person to connect an app says which, and whether that is done.
+  if (kind === "card") return { ...base, ...carried(entry), kind: "reply", from: bot, to: "user", text: "", outgoing: true, rich: body.card ?? {}, ...(body.connect ? { connect: body.connect } : {}) };
   if (kind !== "text") return null;
   if ("delivery" in body) return told(entry, bot, base);
   if (body.to) return { ...base, kind: body.source ?? "dm", from: bot, to: body.to, text: body.text ?? "", outgoing: true };

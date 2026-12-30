@@ -3,7 +3,8 @@
 // passes on what the person does. A bot's status comes live from its terminal,
 // which carries the label herdr.bot=<id>, or from the daemon for a bot that runs
 // without one (`driver` structured or acp): that one has a session there.
-// Props: { bot }, { room } or { page } ("home", "automations", "safety", "search") opens one;
+// Props: { bot }, { room } or { page } ("home", "automations", "connectors", "safety", "search") opens one,
+// "connectors" with { plugin } at that app;
 // { command } names another nightherd-botd. Narrow (a sidebar), the list and
 // what it opens take turns.
 // { part } draws one part of the default layout instead. That has two views,
@@ -27,6 +28,7 @@ import { Chat } from "./chat.js";
 import { client, places } from "./client.js";
 import { away, mainBot } from "./coding.js";
 import { MOST_FILES, copied, copyOf, fileName, gathered, opener, pictured, wholePath } from "./composer.js";
+import { ConnectorsPage } from "./connectors.js";
 import { Head } from "./head.js";
 import { HomePage, needs } from "./home.js";
 import { LibraryPage, beginWith, chosen, insert, naming, repertoire } from "./library.js";
@@ -34,7 +36,7 @@ import { avatar, brief, card, dropdown, edge, flip, herd, legible, line, lit, pi
 import { MemoryPage } from "./memory.js";
 import { RoutinesPage, notification } from "./routines.js";
 import { SearchPage } from "./search.js";
-import { SafetyPage, handOver, has, heldFor, nameFor, named } from "./safety.js";
+import { SafetyPage, handOver, has, heldFor, nameFor, named, sendSaid } from "./safety.js";
 import { SideFoot, SideList, SideTop } from "./side.js";
 import { everyone, lookout } from "./store.js";
 import { SubagentsPage, taskColor, TASK_WORDS } from "./subagents.js";
@@ -54,7 +56,7 @@ const FACES = { top: SideTop, side: SideList, foot: SideFoot, head: Head, tabs: 
 const START = { kind: "page", id: "home", t: 0 };
 // `autonomy`: null until the person chooses, which is what the daemon gives a new bot by itself.
 const BLANK = { harness: "claude", members: [], host: null, folder: null, autonomy: null, main: false, packs: ["core", "everyday"], shape: null, color: null };
-const PAGES = { home: ["Overview", "mods/bots/home.svg"], automations: ["Automations", "mods/workspace-chrome/clock.svg"], safety: ["Safety", "mods/workspace-chrome/circle-check.svg"], search: ["Search", "mods/workspace-chrome/search.svg"] };
+const PAGES = { home: ["Overview", "mods/bots/home.svg"], automations: ["Automations", "mods/workspace-chrome/clock.svg"], connectors: ["Connectors", "mods/workspace-chrome/server.svg"], safety: ["Safety", "mods/workspace-chrome/circle-check.svg"], search: ["Search", "mods/workspace-chrome/search.svg"] };
 const keyOf = (at) => `${at.kind}:${at.id}`;
 const SLACK = 16; // the padding under the last line, which showing it leaves out
 /** What a bot did before this window began is no news. */
@@ -176,7 +178,7 @@ export default class Bots extends View {
     const Part = FACES[this.part];
     this.face = Part ? new Part(this, UI) : null;
     this.talk = Part ? null : new Chat(this, UI);
-    this.pages = !this.part || this.part === "page" ? { home: new HomePage(this, UI), automations: new AutomationsPage(this, UI), safety: new SafetyPage(this, UI), search: new SearchPage(this, UI) } : null;
+    this.pages = !this.part || this.part === "page" ? { home: new HomePage(this, UI), automations: new AutomationsPage(this, UI), connectors: new ConnectorsPage(this, UI), safety: new SafetyPage(this, UI), search: new SearchPage(this, UI) } : null;
     this.place = null; // the one of them that the person opened
     if (!this.selected) this.page = this.pages?.home ?? null;
     this.leads = Boolean(p.overlay && !p.command && this.node(HOME));
@@ -184,7 +186,7 @@ export default class Bots extends View {
     cx.timer.after(20, (cx) => {
       if (this.leads) return this.lead(p);
       if (this.part) this.arrive(this.at(), cx);
-      else if (p.page) this.go({ kind: "page", id: p.page }, cx);
+      else if (p.page) this.go({ kind: "page", id: p.page, ...(p.plugin ? { plugin: p.plugin } : {}) }, cx);
       this.tick(cx, true);
     });
     if (this.leads) return;
@@ -246,7 +248,7 @@ export default class Bots extends View {
   go(at, cx) {
     const next = { ...at, t: Date.now() };
     if (!this.part) return this.arrive(this.here = next, cx);
-    if (!this.node(HOME)) return openOverlay({ mod: "bots", kind: "dialog", width: 980, height: 0.85, props: { [at.kind]: at.id } });
+    if (!this.node(HOME)) return openOverlay({ mod: "bots", kind: "dialog", width: 980, height: 0.85, props: { [at.kind]: at.id, ...(at.plugin ? { plugin: at.plugin } : {}) } });
     setShared("bots.at", next);
     if (!this.onTop()) run("layout.select", { stack: STACK, child: HOME });
   }
@@ -355,7 +357,7 @@ export default class Bots extends View {
     if (this.onTop()) run("layout.select", { stack: STACK, child: WORK });
   }
 
-  /** `bots.home`, `bots.automations` and `bots.new`, for keys. */
+  /** `bots.home`, `bots.automations`, `bots.connectors` and the other pages, and `bots.new`, for keys. */
   command(name, cx) {
     if (PAGES[name]) this.go({ kind: "page", id: name }, cx);
     if (name === "new") this.go({ kind: "page", id: "new-bot" }, cx);
@@ -386,6 +388,8 @@ export default class Bots extends View {
       else {
         this.select(null);
         this.place = PAGES[at.id] ? at.id : "home";
+        // A card in a chat leads to the app it asks for.
+        if (this.place === "connectors" && at.plugin) this.pages.connectors.show(at.plugin);
         this.turn(this.pages[this.place], cx);
         this.page.focus?.();
       }
@@ -1182,6 +1186,9 @@ export default class Bots extends View {
         await this.botd(["draft", what, draft.id, ...more], { timeout: 60000 });
         this.unsent.delete(draft.id);
       } catch (e) {
+        // What an app did not send, or may have sent, is said in the window's words: the card has what to do about it.
+        const said = what === "send" && draft.via ? sendSaid(e, draft.via) : null;
+        if (said) throw new Error(said);
         if (e.code !== "no_backend") throw e;
         this.unsent.add(draft.id);
       } finally {

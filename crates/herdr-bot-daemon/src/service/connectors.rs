@@ -806,9 +806,12 @@ impl Service {
         }
         let tools: Vec<_> = plugin.status.tools.iter().map(|tool| {
             let (grade, confirmed) = plugin.policy.grade(&tool.name);
+            // What sends in the person's name with a plugin that comes with
+            // Nightherd: it takes no grade but send and blocked.
+            let sends = builtin_of(&plugin).and_then(|id| builtin::default_grade(id, &tool.name)) == Some(Grade::Send);
             json!({
                 "name": tool.name, "call": tool_name(&id, &tool.name), "description": tool.description, "grade": grade,
-                "confirmed": confirmed, "hint": tool.hint, "offered": grade.offered(),
+                "confirmed": confirmed, "hint": tool.hint, "offered": grade.offered(), "sends": sends,
             })
         }).collect();
         Ok(json!({

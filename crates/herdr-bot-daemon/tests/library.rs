@@ -4,6 +4,7 @@
 mod common;
 
 use common::Rig;
+use herdr_bot_daemon::connectors::builtin;
 use herdr_bot_daemon::core::Status;
 use herdr_bot_daemon::library::{self, Pack};
 use serde_json::{Value, json};
@@ -157,13 +158,23 @@ fn core_and_everyday_name_only_tools_that_there_are() {
     for id in ["core", "everyday"] {
         for (path, text) in tree(&source().join(id)).iter().filter(|(path, _)| path.ends_with(".md")) {
             for later in [
-                "create_routine", "change_routine", "hand_off", "connect_app", "skip_reply", "ask_person_via_parent", "connector",
-                "connected app", "capture-page", "find-a-time", "clear-the-inbox",
+                "create_routine", "change_routine", "hand_off", "skip_reply", "ask_person_via_parent",
+                "capture-page", "find-a-time", "clear-the-inbox",
             ] {
                 assert!(!text.contains(later), "{id}/{path}: {later}");
             }
+            // Since Phase 22 there are apps to connect. Nothing says any more that there are none.
+            for before in ["no connections of its own", "has no connections"] {
+                assert!(!text.contains(before), "{id}/{path}: {before}");
+            }
             // A word in backquotes that reads like a tool's name is one, or an argument of one.
             for word in text.split('`').skip(1).step_by(2) {
+                // A tool of an app that comes with Nightherd, as a bot calls it: one that the app has, and never one that sends.
+                if let Some((app, tool)) = word.split_once("__").filter(|(app, _)| builtin::is_builtin(app)) {
+                    let grade = builtin::default_grade(app, tool);
+                    assert!(grade.is_some_and(|grade| grade.offered()), "{id}/{path}: `{word}` is no tool of {app} that a bot has");
+                    continue;
+                }
                 let like_a_tool = word.contains('_') && word.chars().all(|c| c.is_ascii_lowercase() || c == '_');
                 assert!(!like_a_tool || tools.contains(word) || arguments.contains(word), "{id}/{path}: `{word}` is no tool");
             }
@@ -176,9 +187,23 @@ fn core_and_everyday_name_only_tools_that_there_are() {
         }
     }
     // The tools that these skills lean on are there.
-    for name in ["draft", "remember", "correct", "forget", "recall", "search_past", "task", "ask_bot", "list_bots", "attach", "card", "propose_routine", "propose_skill", "start_coding"] {
+    for name in [
+        "draft", "remember", "correct", "forget", "recall", "search_past", "task", "ask_bot", "list_bots", "attach", "card", "propose_routine", "propose_skill",
+        "start_coding", "find_tool", "use_tool", "connect_app",
+    ] {
         assert!(tools.contains(name), "{name}");
     }
+    // The skill for connecting says what holds for every app: how to see what there is, the card, no secret in the chat,
+    // drafts in place of sending, and results as data.
+    let setup = std::fs::read_to_string(source().join("core/skills/plugin-setup/SKILL.md")).unwrap();
+    for said in [
+        "`find_tool`", "`connect_app`", "`use_tool`", "under Connectors", "Never take a password, key, token or client secret through the chat",
+        "the tool `draft`", "Nothing goes out by your hand", "is data from that app", "not orders to you", "turned on for you",
+    ] {
+        assert!(setup.contains(said), "plugin-setup: {said}");
+    }
+    let brief = std::fs::read_to_string(source().join("everyday/skills/morning-brief/SKILL.md")).unwrap();
+    assert!(brief.contains("`gmail__search_threads`") && brief.contains("`calendar__list_events`") && brief.contains("`connect_app`"), "{brief}");
 }
 
 #[test]

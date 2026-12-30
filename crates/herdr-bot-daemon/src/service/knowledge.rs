@@ -132,6 +132,20 @@ impl Service {
                 shown["bot"] = json!(bot);
                 return Ok(shown);
             }
+            // One that a plugin brings which is turned on for the bot.
+            let (brought, _) = context::plugin_skills(&self.home, &config.plugins);
+            if let Some(one) = brought.into_iter().find(|one| one.skill.name == name) {
+                let folder = one.skill.path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+                let (mut path, mut files) = (one.skill.path.clone(), skills::files(&folder));
+                let mut text = skills::read_text(&path)?;
+                if let Some(file) = file {
+                    (path, text) = skills::beside(&folder, &file)?;
+                    files.clear();
+                }
+                return Ok(json!({
+                    "bot": bot, "name": name, "description": one.skill.description, "text": text, "held": false, "plugin": one.plugin, "path": path, "files": files,
+                }));
+            }
             return match library::having(&config.packs, &name) {
                 Some(pack) => {
                     let mut shown = self.packed(pack, Some(&name), file)?;
@@ -295,7 +309,8 @@ impl Service {
         skills::validate_name(name).ok()?;
         let own = self.home.bot(&config.id).ok()?.skills.join(name).join(skills::FILE);
         let shared = self.home.shared_skills_dir().join(name).join(skills::FILE);
-        if !own.is_file() && !shared.is_file() && library::having(&config.packs, name).is_none() {
+        let brought = || context::plugin_skills(&self.home, &config.plugins).0.iter().any(|one| one.skill.name == name);
+        if !own.is_file() && !shared.is_file() && !brought() && library::having(&config.packs, name).is_none() {
             return None;
         }
         let tool = if config.integrated() {

@@ -565,11 +565,14 @@ const SLACK: Definition = Definition {
                 "slack_add_reaction",
                 "slack_complete_file_upload",
                 "slack_create_conversation",
-                "slack_schedule_message",
                 "slack_update_list_comment",
             ],
         ),
-        (Grade::Send, &["slack_send_message"]),
+        // Scheduling a message is sending it, only later: a bot gets neither.
+        (
+            Grade::Send,
+            &["slack_schedule_message", "slack_send_message"],
+        ),
     ],
     sender: Some(Sender {
         kind: "slack",
@@ -895,6 +898,8 @@ mod tests {
             ("gmail", "reply"),
             ("gmail", "forward"),
             ("slack", "slack_send_message"),
+            // Scheduling is sending.
+            ("slack", "slack_schedule_message"),
         ] {
             assert_eq!(default_grade(id, tool), Some(Grade::Send), "{id} {tool}");
         }
@@ -913,10 +918,6 @@ mod tests {
         assert_eq!(default_grade("drive", "share_file"), Some(Grade::Ask));
         assert_eq!(
             default_grade("slack", "slack_add_reaction"),
-            Some(Grade::Ask)
-        );
-        assert_eq!(
-            default_grade("slack", "slack_schedule_message"),
             Some(Grade::Ask)
         );
         assert_eq!(
