@@ -3,7 +3,7 @@
 // passes on what the person does. A bot's status comes live from its terminal,
 // which carries the label herdr.bot=<id>, or from the daemon for a bot that runs
 // without one (`driver` structured or acp): that one has a session there.
-// Props: { bot }, { room } or { page } ("home", "automations", "connectors", "safety", "remote", "search") opens one,
+// Props: { bot }, { room } or { page } ("home", "automations", "connectors", "safety", "remote", "search", "diagnostics") opens one,
 // "connectors" with { plugin } at that app;
 // { command } names another nightherd-botd. Narrow (a sidebar), the list and
 // what it opens take turns.
@@ -31,8 +31,10 @@ import { actArgs, handoverNow, pointAt, shotFile, viewOf } from "./browser.js";
 import { handoverShot } from "./cards.js";
 import { MOST_FILES, copied, copyOf, fileName, gathered, opener, pictured, wholePath } from "./composer.js";
 import { ConnectorsPage } from "./connectors.js";
+import { DiagnosticsPage } from "./diagnostics.js";
 import { Head } from "./head.js";
 import { HomePage, needs } from "./home.js";
+import { bind, learn, sync, tr } from "./i18n.js";
 import { LibraryPage, beginWith, chosen, insert, naming, repertoire } from "./library.js";
 import { avatar, brief, card, dropdown, edge, flip, herd, legible, line, lit, pill, plate, round, toggle, unbreak, under } from "./look.js";
 import { MemoryPage } from "./memory.js";
@@ -59,7 +61,7 @@ const FACES = { top: SideTop, side: SideList, foot: SideFoot, head: Head, tabs: 
 const START = { kind: "page", id: "home", t: 0 };
 // `autonomy`: null until the person chooses, which is what the daemon gives a new bot by itself.
 const BLANK = { harness: "claude", members: [], host: null, folder: null, autonomy: null, main: false, packs: ["core", "everyday"], shape: null, color: null };
-const PAGES = { home: ["Overview", "mods/bots/home.svg"], automations: ["Automations", "mods/workspace-chrome/clock.svg"], connectors: ["Connectors", "mods/workspace-chrome/server.svg"], safety: ["Safety", "mods/workspace-chrome/circle-check.svg"], remote: ["Remote", "mods/workspace-chrome/monitor.svg"], search: ["Search", "mods/workspace-chrome/search.svg"] };
+const PAGES = { home: ["Overview", "mods/bots/home.svg"], automations: ["Automations", "mods/workspace-chrome/clock.svg"], connectors: ["Connectors", "mods/workspace-chrome/server.svg"], safety: ["Safety", "mods/workspace-chrome/circle-check.svg"], remote: ["Remote", "mods/workspace-chrome/monitor.svg"], search: ["Search", "mods/workspace-chrome/search.svg"], diagnostics: ["Diagnostics", "mods/bots/pulse.svg"] };
 const keyOf = (at) => `${at.kind}:${at.id}`;
 const SLACK = 16; // the padding under the last line, which showing it leaves out
 /** What a bot did before this window began is no news. */
@@ -98,6 +100,8 @@ function follow(area, last) {
 export default class Bots extends View {
   init(_props, cx) {
     const p = props() ?? {};
+    // The language first: what is made below has words in it.
+    bind({ get: shared, set: setShared });
     this.app = APP;
     this.part = p.part ?? null;
     this.botd = client(exec, p.command ? [p.command] : places(home()));
@@ -133,7 +137,7 @@ export default class Bots extends View {
     this.heldName.on("change", (_e, cx) => cx.notify());
     this.heldName.on("submit", (_e, cx) => this.stash(cx));
     // What the person types into a browser that a bot handed over: hidden unless they say otherwise, and gone once it went.
-    this.browserText = InputState.new({ placeholder: "Type into the page" });
+    this.browserText = InputState.new({ placeholder: tr("Type into the page") });
     this.browserText.set_masked?.(true);
     this.browserText.on("submit", (_e, cx) => { const bot = this.handedOver(); if (bot) this.browserType(bot, true, cx); });
     this.take();
@@ -175,10 +179,10 @@ export default class Bots extends View {
       if (skill) insert(this, skill, cx);
       else this.send(cx);
     });
-    this.newId = InputState.new({ placeholder: "From its name" });
-    this.newName = InputState.new({ placeholder: "How you call it" });
-    this.newAbout = InputState.new({ placeholder: "Looks after the tests" });
-    this.newModel = InputState.new({ placeholder: "The harness's default" });
+    this.newId = InputState.new({ placeholder: tr("From its name") });
+    this.newName = InputState.new({ placeholder: tr("How you call it") });
+    this.newAbout = InputState.new({ placeholder: tr("Looks after the tests") });
+    this.newModel = InputState.new({ placeholder: tr("The harness's default") });
     for (const input of [this.newId, this.newName, this.newAbout, this.newModel]) {
       input.on("change", (_e, cx) => cx.notify());
       input.on("submit", (_e, cx) => this.create(cx));
@@ -187,7 +191,7 @@ export default class Bots extends View {
     const Part = FACES[this.part];
     this.face = Part ? new Part(this, UI) : null;
     this.talk = Part ? null : new Chat(this, UI);
-    this.pages = !this.part || this.part === "page" ? { home: new HomePage(this, UI), automations: new AutomationsPage(this, UI), connectors: new ConnectorsPage(this, UI), safety: new SafetyPage(this, UI), remote: new RemotePage(this, UI), search: new SearchPage(this, UI) } : null;
+    this.pages = !this.part || this.part === "page" ? { home: new HomePage(this, UI), automations: new AutomationsPage(this, UI), connectors: new ConnectorsPage(this, UI), safety: new SafetyPage(this, UI), remote: new RemotePage(this, UI), search: new SearchPage(this, UI), diagnostics: new DiagnosticsPage(this, UI) } : null;
     this.place = null; // the one of them that the person opened
     if (!this.selected) this.page = this.pages?.home ?? null;
     this.leads = Boolean(p.overlay && !p.command && this.node(HOME));
@@ -199,6 +203,8 @@ export default class Bots extends View {
       this.tick(cx, true);
     });
     if (this.leads) return;
+    // The system's language, which only a started program can tell. Every copy keeps it, so one asks.
+    if (!this.part || this.part === "page") cx.spawn(async (cx) => { await learn(exec, window()?.platform); cx.notify(); });
     let ticks = 0;
     const listens = ["side", "head", "crew"].includes(this.part);
     cx.timer.every(1000, (cx) => {
@@ -327,7 +333,7 @@ export default class Bots extends View {
     const own = address && panes().some((one) => one.terminal === address), bot = this.bots.find((one) => one.id === id);
     // A bot without a terminal has nothing to show there: what it does is in its chat.
     if (!job && structured(bot)) {
-      this.notice = { text: `${bot.name} runs without a terminal: what it does shows in its chat.` };
+      this.notice = { text: tr("{name} runs without a terminal: what it does shows in its chat.", { name: bot.name }) };
       if (this.part && this.node(HOME)) this.go({ kind: "bot", id });
       return;
     }
@@ -335,7 +341,7 @@ export default class Bots extends View {
     this.looked(id);
     if (own || !this.node(CREW)) {
       if (address) run(own ? "agent.focus" : "terminal.peek", { terminal: address });
-      else if (!this.node(CREW)) this.notice = { text: task ? "Its terminal is gone. What came of it is in the chat." : "It is not running. It starts with the next message." };
+      else if (!this.node(CREW)) this.notice = { text: task ? tr("Its terminal is gone. What came of it is in the chat.") : tr("It is not running. It starts with the next message.") };
       return;
     }
     setShared("bots.watch", { bot: id, name: this.bots.find((one) => one.id === id)?.name ?? id, task: job, ...(task ? { title: task.title, harness: task.harness, coding: task.coding, cloud: task.cloud } : {}), t: Date.now() });
@@ -685,7 +691,7 @@ export default class Bots extends View {
     const terminal = this.peeking && at.kind === "bot" && !structured(this.item(at)) ? this.terminal(at.id)?.address : null;
     const read = terminal && await hc(["read", terminal]).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
     if (mine !== this.asked) return;
-    this.screen = !read ? null : read.code === 0 ? squeeze(read.stdout) : `Couldn't read ${terminal}: ${(read.stderr ?? "").trim()}`;
+    this.screen = !read ? null : read.code === 0 ? squeeze(read.stdout) : tr("Couldn't read {terminal}: {error}", { terminal, error: (read.stderr ?? "").trim() });
     if (read) follow(this.screenScroll, this.screen.split("\n").length - 1);
   }
 
@@ -954,7 +960,7 @@ export default class Bots extends View {
           // It can be there all the same, when only the answer did not come.
           if (!(await this.arrived(at, one.id))) {
             this.takeBack(key);
-            throw this.shows(key) ? e : new Error(`Not sent to ${this.item(at)?.name ?? at.id}: ${e.message}`);
+            throw this.shows(key) ? e : new Error(tr("Not sent to {name}: {error}", { name: this.item(at)?.name ?? at.id, error: e.message }));
           }
         }
         one.told = true;
@@ -973,7 +979,7 @@ export default class Bots extends View {
     try {
       return await this.botd(args, options);
     } catch (e) {
-      if (["unknown_op", "usage"].includes(e.code)) throw new Error("The nightherd-botd that runs is from before this. Start it again to update it.");
+      if (["unknown_op", "usage"].includes(e.code)) throw new Error(tr("The nightherd-botd that runs is from before this. Start it again to update it."));
       throw e;
     }
   }
@@ -988,7 +994,7 @@ export default class Bots extends View {
       for (const path of paths) {
         const had = this.attached.get(key) ?? [];
         if (had.length >= MOST_FILES) {
-          problems.push(`A message takes ${MOST_FILES} files: the rest was left out.`);
+          problems.push(tr("A message takes {n} files: the rest was left out.", { n: MOST_FILES }));
           break;
         }
         try {
@@ -1007,7 +1013,7 @@ export default class Bots extends View {
   /** Asks the system for the files to attach. */
   pickAttach(cx) {
     cx.spawn(async (cx) => {
-      const paths = await pickFiles({ prompt: "Attach", multiple: true }).catch(() => null);
+      const paths = await pickFiles({ prompt: tr("Attach"), multiple: true }).catch(() => null);
       if (paths?.length) this.attach(paths, cx);
     });
   }
@@ -1061,6 +1067,8 @@ export default class Bots extends View {
     const view = viewOf(answer), one = this.store.browser(bot);
     if (view.viewport) one.viewport = view.viewport;
     if (view.handover) {
+      // Newer than any look that is still on its way.
+      this.store.moved(bot);
       Object.assign(one, { browser: { ...one.browser, running: true, key: "waiting", url: view.handover.url, title: view.handover.title, domain: view.handover.domain, shot: view.handover.shot, handover: view.handover }, known: true });
       this.store.version++;
       // As the daemon has it now. The event that follows says the same.
@@ -1089,7 +1097,7 @@ export default class Bots extends View {
       const one = this.store.browser(bot);
       if (!one.viewport) await this.browserTook(bot, await this.newer(actArgs(bot, { kind: "refresh" }), { timeout: 60000 }));
       const at = pointAt(local, shown, one.viewport);
-      if (!at) throw new Error("The page's picture is not ready yet. Press Refresh and try again.");
+      if (!at) throw new Error(tr("The page's picture is not ready yet. Press Refresh and try again."));
       await this.browserTook(bot, await this.newer(actArgs(bot, { kind: "click", ...at }), { timeout: 60000 }));
     });
   }
@@ -1141,7 +1149,9 @@ export default class Bots extends View {
   /** What became of a browser: its card says so with the next event, and at once where the chat is read again. */
   async browserOver(bot) {
     this.browserText.set_value("");
-    Object.assign(this.store.browser(bot), { stale: true, viewport: null });
+    // A look that began before the person ended it says what was, not what is.
+    this.store.moved(bot);
+    this.store.browser(bot).viewport = null;
     await this.store.browse(this.botd, bot);
     await this.overview();
     if (this.shows(`bot:${bot}`)) await this.converse();
@@ -1151,6 +1161,7 @@ export default class Bots extends View {
   browserDone(bot, cx) {
     this.follow(cx);
     this.act(cx, `browser:${bot}`, async () => {
+      this.store.moved(bot);
       await this.newer(["browser", "handover-done", bot], { timeout: 60000 });
       await this.browserOver(bot);
     });
@@ -1160,6 +1171,7 @@ export default class Bots extends View {
   browserClose(bot, cx) {
     this.follow(cx);
     this.act(cx, `browser:${bot}`, async () => {
+      this.store.moved(bot);
       await this.newer(["browser", "close", bot], { timeout: 60000 });
       await this.browserOver(bot);
     });
@@ -1183,13 +1195,13 @@ export default class Bots extends View {
       // `--name=`, so that a name that begins with dashes is still a name.
       const { path, open } = await this.newer(["blob", "open", file.id, "--app-home", home, ...(file.name ? [`--name=${file.name}`] : [])]);
       const place = copied(path, file.id);
-      if (!place) throw new Error(`${file.name || "The file"} is not where the daemon puts files to open, and is not opened.`);
+      if (!place) throw new Error(tr("{name} is not where the daemon puts files to open, and is not opened.", { name: file.name || tr("The file") }));
       const [command, args] = opener(platform, wholePath(platform, home, place), open);
       try {
         await exec(command, args, { timeout: 20000 });
       } catch (e) {
         // A viewer that stays open is no failure.
-        if (!/tim(e|ed) ?out/i.test(String(e?.message ?? e))) throw new Error(`Couldn't show ${file.name || "the file"}: ${e?.message ?? e}`);
+        if (!/tim(e|ed) ?out/i.test(String(e?.message ?? e))) throw new Error(tr("Couldn't show {name}: {error}", { name: file.name || tr("the file"), error: e?.message ?? e }));
       }
     });
   }
@@ -1280,7 +1292,7 @@ export default class Bots extends View {
       for (const bot of note.bots) await this.newer(["bot", "start", bot, "--new"], { timeout: 60000 });
       this.forgets.delete(key);
       await this.overview();
-      this.say(`${note.bots.map((id) => this.item({ kind: "bot", id })?.name ?? id).join(", ")} began anew, with what this chat has now.`, cx);
+      this.say(tr("{names} began anew, with what this chat has now.", { names: note.bots.map((id) => this.item({ kind: "bot", id })?.name ?? id).join(", ") }), cx);
     });
   }
 
@@ -1315,17 +1327,17 @@ export default class Bots extends View {
     this.act(cx, "held", async (cx) => {
       // Storing under a name that is taken would replace that secret without a word.
       const { names } = await this.botd(["vault", "list"]);
-      if (has(names, name)) throw new Error(`There is a secret called ${name} in the vault already. Keep this one under another name.`);
+      if (has(names, name)) throw new Error(tr("There is a secret called {name} in the vault already. Keep this one under another name.", { name }));
       let rest;
       try {
         ({ rest = "" } = await handOver(this, name, text, true));
       } catch (e) {
-        throw e.code === "no_secret" ? new Error("Nothing in it can be taken out as one secret. Add it to the vault under Safety, and take it out of the message.") : e;
+        throw e.code === "no_secret" ? new Error(tr("Nothing in it can be taken out as one secret. Add it to the vault under Safety, and take it out of the message.")) : e;
       }
       this.caught.delete(key);
       if (this.shows(key)) this.write(rest, cx);
       else this.drafts.set(key, rest);
-      this.say(`Kept in the vault as ${name}. The message names it now: send it when you are ready.`, cx);
+      this.say(tr("Kept in the vault as {name}. The message names it now: send it when you are ready.", { name }), cx);
     });
   }
 
@@ -1356,9 +1368,9 @@ export default class Bots extends View {
     this.act(cx, `draft:${draft.id}`, async (cx) => {
       const body = draft.part ? (await this.botd(["draft", "show", draft.id])).draft?.body : draft.body;
       // Never a part of it as if it were all.
-      if (typeof body !== "string") throw new Error("Couldn't read all of the draft to copy it.");
+      if (typeof body !== "string") throw new Error(tr("Couldn't read all of the draft to copy it."));
       cx.write_to_clipboard(body);
-      this.say("Copied.", cx);
+      this.say(tr("Copied."), cx);
     });
   }
 
@@ -1402,7 +1414,7 @@ export default class Bots extends View {
       await this.botd(offer.args);
       if (offer.action === "allow") await this.botd(["approval", "allow", id], { timeout: 60000 });
       await this.overview();
-      this.say(`Rule added: ${offer.label}. Your rules are under Safety.`, cx);
+      this.say(tr("Rule added: {label}. Your rules are under Safety.", { label: offer.label }), cx);
     });
   }
 
@@ -1523,10 +1535,10 @@ export default class Bots extends View {
   /** Presses the key that ends an agent's turn, and says what came of it. */
   async interrupt(address) {
     const { code, stdout, stderr } = await hc(["--json", "interrupt", address]);
-    if (code !== 0) throw new Error(`Couldn't stop it: ${(stderr || stdout).trim()}`);
+    if (code !== 0) throw new Error(tr("Couldn't stop it: {error}", { error: (stderr || stdout).trim() }));
     let outcome = null;
     try { ({ outcome } = JSON.parse(stdout)); } catch {}
-    return outcome === "still_working" ? "It was told to stop, and still goes on. Look at its terminal." : "Its turn has ended.";
+    return outcome === "still_working" ? tr("It was told to stop, and still goes on. Look at its terminal.") : tr("Its turn has ended.");
   }
 
   /** Something the person should know for a moment. */
@@ -1549,9 +1561,9 @@ export default class Bots extends View {
         old = true;
       }
       const { cancelled = [], stopped = null } = answer, address = this.terminal(bot)?.address;
-      const said = [`@${bot}: ${cancelled.length} waiting ${cancelled.length === 1 ? "message" : "messages"} taken back.`];
-      if (stopped === "turn") said.push("Its turn has ended.");
-      if (stopped === "killed") said.push("Its turn did not end in time, so its program was ended.");
+      const said = [cancelled.length === 1 ? tr("@{bot}: {n} waiting message taken back.", { bot, n: cancelled.length }) : tr("@{bot}: {n} waiting messages taken back.", { bot, n: cancelled.length })];
+      if (stopped === "turn") said.push(tr("Its turn has ended."));
+      if (stopped === "killed") said.push(tr("Its turn did not end in time, so its program was ended."));
       if (old && address && this.status(bot) === "working") said.push(await this.interrupt(address));
       this.notice = { text: said.join(" ") };
       await this.converse();
@@ -1663,25 +1675,25 @@ export default class Bots extends View {
   /** What keeps bots from working, small, and what gets them going again. */
   strip(t, id) {
     const { state, error } = this.daemon, busy = this.doing.has("daemon");
-    const install = "cargo install --locked --path crates/herdr-bot-daemon";
     const text = {
-      offline: "Bots are asleep: the daemon is not running.", old: "Bots go on, but the daemon has to start again after the update.", error: `nightherd-botd has a problem: ${error}`,
-      missing: `nightherd-botd is not installed. Install it with ${install}.`, outdated: `nightherd-botd is older than Nightherd. Install it again with ${install}.`,
+      offline: tr("Bots are asleep: the daemon is not running."), old: tr("Bots go on, but the daemon has to start again after the update."), error: tr("nightherd-botd has a problem: {error}", { error }),
+      missing: tr("nightherd-botd is not installed. Install Nightherd from its GitHub Releases page (install.sh, or install.ps1 on Windows), or build it with cargo install --locked --path crates/herdr-bot-daemon."),
+      outdated: tr("nightherd-botd is older than Nightherd. Install the same release again (install.sh / install.ps1), or build it with cargo install --locked --path crates/herdr-bot-daemon."),
     }[state];
     if (!text || (state === "offline" && !this.bots.length)) return null;
     return h_flex().id(id).flex_none().p(9).pl(13).gap(8).items_center().rounded(13).bg(card(t))
       .child(div().flex_1().min_w(0).text_size(11.5).text_color(this.notice?.bad ? t.blocked : t.muted).child(this.notice?.bad ? this.notice.text : text))
-      .when(["offline", "old", "error"].includes(state), (el) => el.child(this.chip(t, `${id}-start`, busy ? "Starting…" : "Start", (_e, cx) => this.startDaemon(cx))));
+      .when(["offline", "old", "error"].includes(state), (el) => el.child(this.chip(t, `${id}-start`, busy ? tr("Starting…") : tr("Start"), (_e, cx) => this.startDaemon(cx))));
   }
 
   banner(t) {
     const { state, error } = this.daemon;
     const says = {
-      offline: ["The daemon is offline", "You can read and write; messages wait until it runs."],
-      missing: ["nightherd-botd is not installed", "Install it with cargo install --locked --path crates/herdr-bot-daemon."],
-      old: ["The daemon is from before the last update", "Bots go on, but what they do does not show here until it starts again."],
-      outdated: ["nightherd-botd is older than Nightherd", "Install it again with cargo install --locked --path crates/herdr-bot-daemon."],
-      error: ["nightherd-botd has a problem", error],
+      offline: [tr("The daemon is offline"), tr("You can read and write; messages wait until it runs.")],
+      missing: [tr("nightherd-botd is not installed"), tr("Run install.sh (install.ps1 on Windows) from the Nightherd release on GitHub, or build it with cargo install --locked --path crates/herdr-bot-daemon.")],
+      old: [tr("The daemon is from before the last update"), tr("Bots go on, but what they do does not show here until it starts again.")],
+      outdated: [tr("nightherd-botd is older than Nightherd"), tr("Install the same release again (install.sh / install.ps1), or build it with cargo install --locked --path crates/herdr-bot-daemon.")],
+      error: [tr("nightherd-botd has a problem"), error],
     }[state];
     if (!says) return null;
     const starting = this.doing.has("daemon");
@@ -1689,7 +1701,7 @@ export default class Bots extends View {
       .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(says[0]))
       .child(div().text_size(12).text_color(t.muted).child(says[1]))
       .when(state !== "missing" && state !== "outdated", (el) => el.child(h_flex().child(
-        this.button(t, "bots-daemon", starting ? "Starting…" : state === "old" ? "Start it again" : "Start the daemon", (_e, cx) => this.startDaemon(cx), { off: starting }))));
+        this.button(t, "bots-daemon", starting ? tr("Starting…") : state === "old" ? tr("Start it again") : tr("Start the daemon"), (_e, cx) => this.startDaemon(cx), { off: starting }))));
   }
 
   row(t, at, name, extra, right) {
@@ -1706,7 +1718,7 @@ export default class Bots extends View {
 
   channelRow(t, connection) {
     const { id, links = [] } = connection, waiting = this.channels.waiting.filter((out) => out.connection === id).length;
-    const word = connection.state === "connected" ? (links.length ? links.map((link) => link.name).join(", ") : "no channel linked") : lineWord(connection);
+    const word = connection.state === "connected" ? (links.length ? links.map((link) => link.name).join(", ") : tr("no channel linked")) : lineWord(connection);
     return h_flex().id(`bots-channel-${id}`).flex_none().mx(6).px(8).py(6).gap(9).items_center().rounded(10).cursor_pointer()
       .when(this.selected?.kind === "channels", (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.showChannels(cx))
       .child(this.dot(t, lineColor(connection)))
@@ -1721,11 +1733,11 @@ export default class Bots extends View {
     const waiting = (bot.queue?.queued ?? 0) + (bot.queue?.delivering ?? 0);
     return this.row(t, { kind: "bot", id: bot.id }, bot.name, this.dot(t, word),
       h_flex().gap(5).items_center().overflow_hidden()
-        .child(div().flex_none().text_size(11).text_color(word === "blocked" || word === "error" ? t.blocked : t.dim).child(WORDS[word]))
-        .when(Boolean(bot.primary), (el) => el.child(this.badge(t, "main", t.accent)))
+        .child(div().flex_none().text_size(11).text_color(word === "blocked" || word === "error" ? t.blocked : t.dim).child(tr(WORDS[word])))
+        .when(Boolean(bot.primary), (el) => el.child(this.badge(t, tr("main"), t.accent)))
         .child(this.badge(t, [bot.harness, bot.model].filter(Boolean).join(" · ")))
-        .when(waiting > 0, (el) => el.child(this.badge(t, `${waiting} queued`, t.working)))
-        .when((bot.pending_changes ?? 0) + (bot.proposed_routines ?? 0) > 0, (el) => el.child(this.badge(t, "to review", t.accent))));
+        .when(waiting > 0, (el) => el.child(this.badge(t, tr("{n} queued", { n: waiting }), t.working)))
+        .when((bot.pending_changes ?? 0) + (bot.proposed_routines ?? 0) > 0, (el) => el.child(this.badge(t, tr("to review"), t.accent))));
   }
 
   /** Its subagents under way, below it. */
@@ -1738,12 +1750,12 @@ export default class Bots extends View {
       })
       .child(this.dot(t, color))
       .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(task.title))
-      .child(div().flex_none().text_size(11).text_color(task.state === "blocked" ? t.blocked : t.dim).child(TASK_WORDS[task.state] ?? task.state));
+      .child(div().flex_none().text_size(11).text_color(task.state === "blocked" ? t.blocked : t.dim).child(tr(TASK_WORDS[task.state] ?? task.state)));
   }
 
   roomRow(t, room) {
     return this.row(t, { kind: "room", id: room.id }, room.name, svg(I("layers")).size(14).flex_none().text_color(t.dim),
-      div().truncate().text_size(11).text_color(t.dim).child(room.members.length ? room.members.join(", ") : "nobody yet"));
+      div().truncate().text_size(11).text_color(t.dim).child(room.members.length ? room.members.join(", ") : tr("nobody yet")));
   }
 
   /** In the dialog, whose corners are round: what is drawn into them must be too. */
@@ -1752,7 +1764,7 @@ export default class Bots extends View {
   list(t) {
     const heading = (text, kind) => h_flex().flex_none().pl(14).pr(8).pt(12).pb(4).items_center()
       .child(div().flex_1().text_size(11.5).font_medium().text_color(t.dim).child(text))
-      .child(div().id(`bots-new-${kind}`).p(4).rounded(5).cursor_pointer().role("button").accessibility_label(`New ${kind}`)
+      .child(div().id(`bots-new-${kind}`).p(4).rounded(5).cursor_pointer().role("button").accessibility_label({ bot: tr("New bot"), room: tr("New room"), channel: tr("New channel") }[kind])
         .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.openForm(kind, cx))
         .child(svg(I("plus")).size(13).text_color(t.muted)));
     const empty = (text) => div().px(14).py(4).text_size(12).text_color(t.dim).child(text);
@@ -1760,18 +1772,18 @@ export default class Bots extends View {
     const banner = this.banner(t), waiting = this.needs().length;
     const page = ([id, [name, icon]]) => h_flex().id(`bots-page-${id}`).flex_none().mx(6).px(8).h(34).gap(9).items_center().rounded(10).cursor_pointer()
       .when(!this.narrow() && this.page === this.pages[id], (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.go({ kind: "page", id }, cx))
-      .child(svg(icon).size(14).flex_none().text_color(t.muted)).child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(name))
+      .child(svg(icon).size(14).flex_none().text_color(t.muted)).child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(tr(name)))
       .when(id === "home" && waiting > 0, (el) => el.child(this.count(t, waiting)));
     return v_flex().id("bots-list").size_full().min_h(0).overflow_y_scroll().bg(t.chrome).pb(8)
       .when(this.floating(), (el) => this.narrow() ? el.rounded(8) : el.rounded_l(8))
       .when(Boolean(banner), (el) => el.child(banner))
       .child(v_flex().flex_none().pt(8).gap(1).children(Object.entries(PAGES).map(page)))
-      .child(heading("Bots", "bot"))
-      .children(this.bots.length ? this.bots.flatMap((bot) => [this.botRow(t, bot), ...this.tasks.filter((task) => task.bot === bot.id).map((task) => this.taskRow(t, task))]) : [empty(loading ? "Looking…" : "No bots yet")])
-      .child(heading("Rooms", "room"))
-      .children(this.rooms.length ? this.rooms.map((room) => this.roomRow(t, room)) : [empty(loading ? "Looking…" : "No rooms yet")])
-      .child(heading("Channels", "channel"))
-      .children(this.channels.connections.length ? this.channels.connections.map((one) => this.channelRow(t, one)) : [empty(loading ? "Looking…" : "Not connected to a messenger")])
+      .child(heading(tr("Bots"), "bot"))
+      .children(this.bots.length ? this.bots.flatMap((bot) => [this.botRow(t, bot), ...this.tasks.filter((task) => task.bot === bot.id).map((task) => this.taskRow(t, task))]) : [empty(loading ? tr("Looking…") : tr("No bots yet"))])
+      .child(heading(tr("Rooms"), "room"))
+      .children(this.rooms.length ? this.rooms.map((room) => this.roomRow(t, room)) : [empty(loading ? tr("Looking…") : tr("No rooms yet"))])
+      .child(heading(tr("Channels"), "channel"))
+      .children(this.channels.connections.length ? this.channels.connections.map((one) => this.channelRow(t, one)) : [empty(loading ? tr("Looking…") : tr("Not connected to a messenger"))])
       .children(this.problems.map((p, i) => div().id(`bots-problem-${i}`).px(14).py(4).text_size(11.5).text_color(t.blocked).child(`${p.id}: ${p.error}`)));
   }
 
@@ -1786,7 +1798,7 @@ export default class Bots extends View {
         .child(h_flex().id(`bots-tool-${key}`).h(30).px(10).gap(7).items_center().rounded(11).cursor_pointer().hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => this.toggle(key, cx))
           .child(svg(I("terminal")).size(13).flex_none().text_color(t.muted))
-          .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.muted).child(`Tool: ${part.tool}`))
+          .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.muted).child(tr("Tool: {tool}", { tool: part.tool })))
           .child(svg(I(open ? "chevron-down" : "chevron-right")).size(12).flex_none().text_color(t.dim)))
         .when(open, (el) => el.child(this.lines(t, part.text)));
     });
@@ -1802,7 +1814,7 @@ export default class Bots extends View {
 
   header(t, name, note, buttons) {
     return h_flex().flex_none().h(56).px(14).gap(10).items_center()
-      .when(this.narrow(), (el) => el.child(round(UI, t, "bots-back", I("chevron-left"), "Back to the list", (_e, cx) => { this.select(null); cx.notify(); }, { size: 28 })))
+      .when(this.narrow(), (el) => el.child(round(UI, t, "bots-back", I("chevron-left"), tr("Back to the list"), (_e, cx) => { this.select(null); cx.notify(); }, { size: 28 })))
       .child(v_flex().flex_1().min_w(0)
         .child(div().truncate().text_size(14).font_semibold().text_color(t.foreground).child(name))
         .child(div().truncate().text_size(12).text_color(t.muted).child(note)))
@@ -1813,30 +1825,30 @@ export default class Bots extends View {
     const word = this.status(bot.id), terminal = this.terminal(bot.id);
     const starting = this.doing.has(`start:${bot.id}`);
     const stopping = this.stopping(bot.id);
-    const stops = word === "working" || stopping ? [this.button(t, "bots-stop", stopping ? "Stopping…" : "Stop", (_e, cx) => this.stop(bot, null, cx), { off: stopping })] : [];
+    const stops = word === "working" || stopping ? [this.button(t, "bots-stop", stopping ? tr("Stopping…") : tr("Stop"), (_e, cx) => this.stop(bot, null, cx), { off: stopping })] : [];
     // Without a terminal there is no screen to look at, and nothing to start: its session opens with the next message.
     const buttons = structured(bot) ? stops : terminal ? [
       ...stops,
-      this.button(t, "bots-peek", this.peeking ? "Hide screen" : "Peek", (_e, cx) => {
+      this.button(t, "bots-peek", this.peeking ? tr("Hide screen") : tr("Peek"), (_e, cx) => {
         this.peeking = !this.peeking;
         this.screen = null;
         toEnd(this.screenScroll);
         cx.notify();
         cx.spawn(async (cx) => { await this.converse(); cx.notify(); });
       }),
-      this.button(t, "bots-terminal", "Terminal", () => this.openTerminal(terminal.address)),
-    ] : [this.button(t, "bots-start", starting ? "Starting…" : "Start", (_e, cx) => this.startBot(bot.id, cx), { off: starting })];
+      this.button(t, "bots-terminal", tr("Terminal"), () => this.openTerminal(terminal.address)),
+    ] : [this.button(t, "bots-start", starting ? tr("Starting…") : tr("Start"), (_e, cx) => this.startBot(bot.id, cx), { off: starting })];
     const waiting = (bot.pending_changes ?? 0) + (bot.pending_facts ?? 0), tasks = this.tasks.filter((task) => task.bot === bot.id);
     const tab = (name, label, Page) => this.chip(t, `bots-tab-${name}`, label,
       (_e, cx) => { if (!(this.page instanceof Page)) this.turn(new Page(this, UI, bot.id), cx); }, this.page instanceof Page);
     const tabs = h_flex().flex_none().flex_wrap().px(14).pb(9).gap(6).border_b(1).border_color(t.hover)
-      .child(this.chip(t, "bots-tab-chat", "Chat", (_e, cx) => this.turn(null, cx), !this.page))
-      .child(tab("library", "Library", LibraryPage))
-      .child(tab("memory", waiting ? `Memory · ${waiting} waiting` : "Memory", MemoryPage))
-      .child(tab("routines", bot.proposed_routines ? `Routines · ${bot.proposed_routines} suggested` : "Routines", RoutinesPage))
-      .child(tab("tasks", tasks.length ? `Subagents · ${tasks.length}` : "Subagents", SubagentsPage))
-      .child(tab("setup", "Set up", SetupPage));
-    return v_flex().flex_none().child(this.header(t, bot.name, `@${bot.id} · ${[bot.harness, bot.model].filter(Boolean).join(" · ")} · ${WORDS[word]}`, buttons)).child(tabs);
+      .child(this.chip(t, "bots-tab-chat", tr("Chat"), (_e, cx) => this.turn(null, cx), !this.page))
+      .child(tab("library", tr("Library"), LibraryPage))
+      .child(tab("memory", waiting ? tr("Memory · {n} waiting", { n: waiting }) : tr("Memory"), MemoryPage))
+      .child(tab("routines", bot.proposed_routines ? tr("Routines · {n} suggested", { n: bot.proposed_routines }) : tr("Routines"), RoutinesPage))
+      .child(tab("tasks", tasks.length ? tr("Subagents · {n}", { n: tasks.length }) : tr("Subagents"), SubagentsPage))
+      .child(tab("setup", tr("Set up"), SetupPage));
+    return v_flex().flex_none().child(this.header(t, bot.name, `@${bot.id} · ${[bot.harness, bot.model].filter(Boolean).join(" · ")} · ${tr(WORDS[word])}`, buttons)).child(tabs);
   }
 
   roomHead(t, room) {
@@ -1845,13 +1857,13 @@ export default class Bots extends View {
       const word = this.status(id);
       return h_flex().id(`bots-member-${id}`).flex_none().h(28).pl(10).pr(4).gap(7).items_center().rounded(14).bg(card(t))
         .child(this.dot(t, word))
-        .child(div().text_size(12).text_color(t.foreground).child(`@${id}${room.default_host === id ? " (host)" : ""}`))
-        .child(div().text_size(11.5).text_color(word === "blocked" || word === "error" ? t.blocked : t.muted).child(this.doing.has(`stop:${id}`) ? "stopping…" : WORDS[word]))
-        .child(round(UI, t, `bots-stop-${id}`, "mods/bots/stop.svg", "Take back what this room has queued for it and end its turn", (_e, cx) => this.stopMember(room.id, id, cx), { size: 20, glyph: 9, bare: true }))
-        .child(round(UI, t, `bots-leave-${id}`, I("x"), `Remove ${id} from the room`, (_e, cx) => this.member(room.id, id, false, cx), { size: 20, glyph: 11, bare: true }));
+        .child(div().text_size(12).text_color(t.foreground).child(`@${id}${room.default_host === id ? ` (${tr("host")})` : ""}`))
+        .child(div().text_size(11.5).text_color(word === "blocked" || word === "error" ? t.blocked : t.muted).child(this.doing.has(`stop:${id}`) ? tr("stopping…") : tr(WORDS[word])))
+        .child(round(UI, t, `bots-stop-${id}`, "mods/bots/stop.svg", tr("Take back what this room has queued for it and end its turn"), (_e, cx) => this.stopMember(room.id, id, cx), { size: 20, glyph: 9, bare: true }))
+        .child(round(UI, t, `bots-leave-${id}`, I("x"), tr("Remove {id} from the room", { id }), (_e, cx) => this.member(room.id, id, false, cx), { size: 20, glyph: 11, bare: true }));
     };
     return v_flex().flex_none()
-      .child(this.header(t, room.name, `${room.members.length} ${room.members.length === 1 ? "member" : "members"} · up to ${room.max_hops} hops and ${room.max_replies_per_turn} replies a turn`, []))
+      .child(this.header(t, room.name, room.members.length === 1 ? tr("{n} member · up to {hops} hops and {replies} replies a turn", { n: room.members.length, hops: room.max_hops, replies: room.max_replies_per_turn }) : tr("{n} members · up to {hops} hops and {replies} replies a turn", { n: room.members.length, hops: room.max_hops, replies: room.max_replies_per_turn }), []))
       .child(h_flex().flex_wrap().px(14).pb(9).gap(6).border_b(1).border_color(t.hover)
         .children(room.members.map(member))
         .children(others.map((bot) => this.chip(t, `bots-join-${bot.id}`, `+ @${bot.id}`, (_e, cx) => this.member(room.id, bot.id, true, cx)))));
@@ -1861,7 +1873,7 @@ export default class Bots extends View {
   /** The bot's screen, under its chat or its page. */
   peeked(t) {
     if (!this.peeking) return [];
-    return [this.lines(t, this.screen ?? "Reading its screen…").id("bots-screen").flex_none().max_h(260)
+    return [this.lines(t, this.screen ?? tr("Reading its screen…")).id("bots-screen").flex_none().max_h(260)
       .overflow_y_scroll().track_scroll(this.screenScroll.handle).rounded(16).border_1().border_color(edge(t)).bg(t.canvas)];
   }
 
@@ -1869,7 +1881,7 @@ export default class Bots extends View {
   chat(t) {
     const at = this.selected, item = this.item(at);
     if (at.kind === "channels") {
-      return v_flex().size_full().min_h(0).when(!this.part, (el) => el.child(this.header(t, "Channels", "Bots and rooms in a messenger", []))).child(this.page.view(t)).child(this.noticeView(t));
+      return v_flex().size_full().min_h(0).when(!this.part, (el) => el.child(this.header(t, tr("Channels"), tr("Bots and rooms in a messenger"), []))).child(this.page.view(t)).child(this.noticeView(t));
     }
     if (!item) return this.talk.view(t);
     if (this.page) return v_flex().size_full().min_h(0).child(this.botHead(t, item)).child(this.page.view(t)).children(this.peeked(t).map((el) => el.mx(14).mb(10))).child(this.noticeView(t));
@@ -1906,10 +1918,10 @@ export default class Bots extends View {
     return this.harnesses.filter(here).map((one) => {
       const apart = runsApart(one);
       return {
-        id: one.id, name: one.name || one.id, how: apart ? "Without a terminal" : "In a terminal",
-        says: apart ? "It runs without a terminal: its answers, and what it asks before it uses a tool, come to its chat."
-          : one.structured ? "It runs in a terminal of its own. Without one it was not tried with a real account yet; its settings can switch to that."
-            : "It runs in a terminal of its own.",
+        id: one.id, name: one.name || one.id, how: apart ? tr("Without a terminal") : tr("In a terminal"),
+        says: apart ? tr("It runs without a terminal: its answers, and what it asks before it uses a tool, come to its chat.")
+          : one.structured ? tr("It runs in a terminal of its own. Without one it was not tried with a real account yet; its settings can switch to that.")
+            : tr("It runs in a terminal of its own."),
       };
     });
   }
@@ -1929,43 +1941,43 @@ export default class Bots extends View {
       draft.members = draft.members.includes(one.id) ? draft.members.filter((m) => m !== one.id) : [...draft.members, one.id];
       if (!draft.members.includes(draft.host)) draft.host = null;
     }), draft.members.includes(one.id));
-    const host = (one) => this.chip(t, `bots-host-${one ?? ""}`, one ? this.bots.find((bot) => bot.id === one)?.name ?? `@${one}` : "Nobody", choose(() => { draft.host = one; }), draft.host === one);
+    const host = (one) => this.chip(t, `bots-host-${one ?? ""}`, one ? this.bots.find((bot) => bot.id === one)?.name ?? `@${one}` : tr("Nobody"), choose(() => { draft.host = one; }), draft.host === one);
     const far = draft.autonomy ?? usual(this), alone = needsFolder(far) && !draft.folder, main = mainBot(this);
-    const folder = pill(UI, t, "bots-new-folder", { icon: I("folder"), label: draft.folder ? brief(draft.folder, user) : "A folder of its own", tip: "Choose a folder", onClick: (_e, cx) => cx.spawn(async (cx) => {
-      draft.folder = await pickFolder({ prompt: "Work here" }) ?? draft.folder;
+    const folder = pill(UI, t, "bots-new-folder", { icon: I("folder"), label: draft.folder ? brief(draft.folder, user) : tr("A folder of its own"), tip: tr("Choose a folder"), onClick: (_e, cx) => cx.spawn(async (cx) => {
+      draft.folder = await pickFolder({ prompt: tr("Work here") }) ?? draft.folder;
       cx.notify();
     }) });
     const programs = this.programs(), program = programs.find((one) => one.id === draft.harness) ?? { id: draft.harness, name: draft.harness };
-    const runs = dropdown(UI, t, this.menus, "bots-harness", pill(UI, t, "bots-harness", { label: program.name, more: true, tip: "The program it runs on", onClick: (_e, cx) => flip(this.menus, "bots-harness", cx) }),
+    const runs = dropdown(UI, t, this.menus, "bots-harness", pill(UI, t, "bots-harness", { label: program.name, more: true, tip: tr("The program it runs on"), onClick: (_e, cx) => flip(this.menus, "bots-harness", cx) }),
       programs.map((one) => ({ key: one.id, label: one.name, note: one.how, on: one.id === draft.harness, pick: (cx) => { draft.harness = one.id; cx.notify(); } })), { width: 270 });
-    const who = plate(UI, t).child(row("Name", field(this.newName))).when(bot, (el) => el.child(row("What it does", field(this.newAbout)))).child(row("Id", field(this.newId)))
-      .child(wrong ? says("Use 1 to 64 letters, digits, - or _.", true) : says(`${bot ? "It is" : "The room is"} @${id} where it is mentioned. That stays.`));
+    const who = plate(UI, t).child(row(tr("Name"), field(this.newName))).when(bot, (el) => el.child(row(tr("What it does"), field(this.newAbout)))).child(row(tr("Id"), field(this.newId)))
+      .child(wrong ? says(tr("Use 1 to 64 letters, digits, - or _."), true) : says(bot ? tr("It is @{id} where it is mentioned. That stays.", { id }) : tr("The room is @{id} where it is mentioned. That stays.", { id })));
     const how = plate(UI, t)
-      .child(row("Runs", runs))
+      .child(row(tr("Runs"), runs))
       .when(Boolean(program.says), (el) => el.child(says(program.says)))
-      .child(row("Model", field(this.newModel)))
-      .child(row("Works in", folder))
-      .child(row("Asks", ...ways(this).map(([key, [name]]) => this.chip(t, `bots-new-${key}`, name, choose(() => { draft.autonomy = key; }), far === key))))
-      .child(says(alone ? "Choose where it works first: that is what it may change." : `${AUTONOMY[far][1]}.`, alone))
-      .when(this.library.length > 0, (el) => el.child(row("Skills", ...this.library.map(({ id, title, about }) => this.chip(t, `bots-new-pack-${id}`, title, choose(() => {
+      .child(row(tr("Model"), field(this.newModel)))
+      .child(row(tr("Works in"), folder))
+      .child(row(tr("Asks"), ...ways(this).map(([key, [name]]) => this.chip(t, `bots-new-${key}`, tr(name), choose(() => { draft.autonomy = key; }), far === key))))
+      .child(says(alone ? tr("Choose where it works first: that is what it may change.") : `${tr(AUTONOMY[far][1])}.`, alone))
+      .when(this.library.length > 0, (el) => el.child(row(tr("Skills"), ...this.library.map(({ id, title, about }) => this.chip(t, `bots-new-pack-${id}`, title, choose(() => {
         draft.packs = draft.packs.includes(id) ? draft.packs.filter((one) => one !== id) : [...draft.packs, id];
       }), draft.packs.includes(id)).tooltip(about))))
         .children(this.library.filter((pack) => pack.cost && draft.packs.includes(pack.id)).map((pack) => says(`${pack.title}: ${pack.cost}`))))
-      .child(row("Main bot", v_flex().flex_1().min_w(0).child(div().text_size(12).line_height("17px").text_color(t.muted).child(`The one you talk to first. It knows the others and passes work on.${draft.main && main ? ` Now that is ${main.name}.` : ""}`)),
-        toggle(UI, t, "bots-new-main", draft.main, "Main bot", choose(() => { draft.main = !draft.main; }))));
-    const members = plate(UI, t).child(row("Members", ...(this.bots.length ? this.bots.map(member) : [div().text_size(12.5).text_color(t.muted).child("Make a bot first, or add them later.")])))
-      .when(draft.members.length > 0, (el) => el.child(row("Host", ...[null, ...draft.members].map(host))).child(says("Who gets your messages that mention nobody.")));
+      .child(row(tr("Main bot"), v_flex().flex_1().min_w(0).child(div().text_size(12).line_height("17px").text_color(t.muted).child(`${tr("The one you talk to first. It knows the others and passes work on.")}${draft.main && main ? ` ${tr("Now that is {name}.", { name: main.name })}` : ""}`)),
+        toggle(UI, t, "bots-new-main", draft.main, tr("Main bot"), choose(() => { draft.main = !draft.main; }))));
+    const members = plate(UI, t).child(row(tr("Members"), ...(this.bots.length ? this.bots.map(member) : [div().text_size(12.5).text_color(t.muted).child(tr("Make a bot first, or add them later."))])))
+      .when(draft.members.length > 0, (el) => el.child(row(tr("Host"), ...[null, ...draft.members].map(host))).child(says(tr("Who gets your messages that mention nobody."))));
     return v_flex().size_full().min_h(0)
-      .when(!this.part, (el) => el.child(this.header(t, bot ? "New bot" : "New room", bot ? "An agent with its own queue and transcript, in a terminal or without one" : "Several bots and you in one conversation", [])))
+      .when(!this.part, (el) => el.child(this.header(t, bot ? tr("New bot") : tr("New room"), bot ? tr("An agent with its own queue and transcript, in a terminal or without one") : tr("Several bots and you in one conversation"), [])))
       .child(v_flex().id("bots-form").flex_1().min_h(0).w_full().overflow_y_scroll().items_center().px(20).pt(14).pb(40)
         .child(v_flex().flex_none().w_full().max_w(520).gap(14)
-          .when(Boolean(this.part), (el) => el.child(h_flex().gap(6).justify_center().child(other("bot", "A bot")).child(other("room", "A room of bots")).child(other("channel", "A messenger"))))
+          .when(Boolean(this.part), (el) => el.child(h_flex().gap(6).justify_center().child(other("bot", tr("A bot"))).child(other("room", tr("A room of bots"))).child(other("channel", tr("A messenger")))))
           .child(h_flex().justify_center().pt(8).pb(4).child(bot ? chooser(UI, t, "bots-new-look", { id, shape: draft.shape, color: draft.color }, (change, cx) => { Object.assign(draft, change); cx.notify(); }, t.background) : herd(UI, t, this.bots.filter((one) => draft.members.includes(one.id)), 62, t.background)))
           .child(who).child(bot ? how : members)
           .child(this.noticeView(t))
           .child(h_flex().gap(8).justify_end()
-            .child(this.button(t, "bots-cancel", "Cancel", (_e, cx) => this.go({ kind: "page", id: "home" }, cx)))
-            .child(this.button(t, "bots-create", creating ? "Creating…" : "Create", (_e, cx) => this.create(cx), { primary: true, off: creating || !this.ready() })))));
+            .child(this.button(t, "bots-cancel", tr("Cancel"), (_e, cx) => this.go({ kind: "page", id: "home" }, cx)))
+            .child(this.button(t, "bots-create", creating ? tr("Creating…") : tr("Create"), (_e, cx) => this.create(cx), { primary: true, off: creating || !this.ready() })))));
   }
 
   narrow() {
@@ -2011,14 +2023,30 @@ export default class Bots extends View {
     return frame.children(this.page ? [this.page.view(t)] : []).child(this.noticeView(t));
   }
 
+  /**
+   * The language changed (the system told its own for the first time, or the person chose): a field keeps the hint
+   * it was made with, so what is not in use is made again. The page that is shown stays, with what it has loaded.
+   */
+  speak(locale) {
+    if (this.spoke === locale) return;
+    const first = this.spoke === undefined;
+    this.spoke = locale;
+    if (first) return;
+    const Part = FACES[this.part];
+    if (Part && !this.face?.query?.value?.()) this.face = new Part(this, UI);
+    const makers = { home: HomePage, automations: AutomationsPage, connectors: ConnectorsPage, safety: SafetyPage, remote: RemotePage, search: SearchPage, diagnostics: DiagnosticsPage };
+    for (const [id, Page] of Object.entries(this.pages ? makers : {})) if (this.pages[id] !== this.page) this.pages[id] = new Page(this, UI);
+  }
+
   render(cx) {
+    this.speak(sync()); // the language, which reading it here keeps live in every copy
     this.drawn = !this.page; // not in a tab that isn't shown, nor behind a bot's page
     const t = legible(theme());
     if (this.leads) return div();
     if (this.part) return this.partView(t, cx);
     const narrow = this.narrow(), inside = Boolean(this.selected || this.form || this.place);
     const main = () => this.form ? this.formView(t) : this.selected ? this.chat(t) : v_flex().size_full().min_h(0).bg(t.background).when(this.floating(), (el) => narrow ? el.rounded(8) : el.rounded_r(8))
-      .children(narrow ? [this.header(t, PAGES[this.place]?.[0] ?? "", "", [])] : []).child(this.page.view(t)).child(this.noticeView(t));
+      .children(narrow ? [this.header(t, tr(PAGES[this.place]?.[0] ?? ""), "", [])] : []).child(this.page.view(t)).child(this.noticeView(t));
     return h_flex().id("bots").size_full().min_h(0).items_start().bg(t.surface).text_color(t.foreground)
       .when(this.floating(), (el) => el.rounded(8))
       .on_size_change((size, cx) => { this.size = size; cx.notify(); })

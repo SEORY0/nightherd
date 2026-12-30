@@ -14,6 +14,7 @@ use std::io;
 use std::path::PathBuf;
 
 use crate::blobs::Attachment;
+use crate::compact::{self, Policy, Trimmed};
 use crate::files::{append_line, read_lines, write_atomic};
 use crate::mentions;
 use crate::paths::validate_bot_id;
@@ -241,17 +242,28 @@ struct Line {
     /// For `edited`: the message's text from now on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     text: Option<String>,
+    /// On the last line of a transcript that was compacted (see `compact`):
+    /// how much went. The line is a `routed` of no message, which changes
+    /// nothing, with the `seq` that the next line goes on from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compacted: Option<Value>,
 }
 
 struct Loaded {
     room: Room,
     messages: Vec<RoomMessage>,
     next_seq: u64,
+    /// What the marker of the last compaction says, if there was one.
+    compacted: Option<Value>,
 }
 
 impl Loaded {
     fn apply(&mut self, line: Line) {
         self.next_seq = line.seq + 1;
+        if line.compacted.is_some() {
+            self.compacted = line.compacted;
+            return;
+        }
         if let Some(message) = line.message {
             self.messages.push(message);
         } else if let (Event::Edited | Event::Deleted, Some(id)) = (line.event, &line.message_id) {
@@ -331,6 +343,7 @@ impl Rooms {
             room,
             messages: Vec::new(),
             next_seq: 1,
+            compacted: None,
         };
         // Deleted messages that a line still has words of: a crash came before they were taken out.
         let mut left: Vec<String> = Vec::new();
@@ -415,6 +428,7 @@ impl Rooms {
                     room: room.clone(),
                     messages: Vec::new(),
                     next_seq: 1,
+                    compacted: None,
                 };
                 self.rooms.insert(room.id.clone(), loaded);
             }
@@ -479,7 +493,7 @@ impl Rooms {
 
     /// Who a message goes to, and who the guards keep it from.
     fn plan(&self, id: &str, new: NewRoomMessage, now: u64) -> io::Result<RoomMessage> {
-        let Loaded { room, messages, next_seq } = self.loaded(id)?;
+        let Loaded { room, messages, next_seq, .. } = self.loaded(id)?;
         let by_user = new.from == mentions::USER;
         if !by_user && !room.has(&new.from) {
             return Err(invalid(format!("{:?} is not a member of room {id:?}", new.from)));
@@ -585,11 +599,70 @@ impl Rooms {
             message_id: None,
             target: None,
             text: None,
+            compacted: None,
         };
         fill(&mut line);
         append_line(&path, &serde_json::to_vec(&line)?)?;
         loaded.apply(line);
         Ok(())
+    }
+
+    /// Makes a room's transcript shorter (see `compact`): one line for each
+    /// message that stays, as it is now, and a last line that says how much
+    /// went. A message stays while it is among the newest, is not older than
+    /// the policy keeps, still has somebody to be queued for, or `kept` says
+    /// that a bot's log still has the delivery that was made of it. With
+    /// `force` also a transcript that is not over the policy's limits.
+    pub fn compact(&mut self, id: &str, now: u64, policy: &Policy, force: bool, kept: &dyn Fn(&str, &str) -> bool) -> io::Result<Option<Trimmed>> {
+        let path = self.transcript(id);
+        let Some(loaded) = self.rooms.get_mut(id) else { return Ok(None) };
+        if loaded.messages.is_empty() || !path.exists() || !(force || compact::over(&path, policy)) {
+            return Ok(None);
+        }
+        let (bytes_before, lines_before) = compact::measure(&path)?;
+        let cutoff = now.saturating_sub(policy.keep_ms);
+        let newest = loaded.messages.len().saturating_sub(policy.keep_entries);
+        let stays = |place: usize, message: &RoomMessage| {
+            place >= newest
+                || time::parse(&message.created_at).is_none_or(|at| at >= cutoff)
+                || message.targets.iter().any(|t| t.missing() || t.delivery_id.as_deref().is_some_and(|delivery| kept(&t.bot, delivery)))
+        };
+        let gone: Vec<&RoomMessage> = loaded.messages.iter().enumerate().filter(|(place, m)| !stays(*place, m)).map(|(_, m)| m).collect();
+        let before = loaded.compacted.clone().unwrap_or(Value::Null);
+        let marked = u64::from(loaded.compacted.is_some());
+        // Nothing goes, and there is nothing to fold either.
+        if gone.is_empty() && lines_before <= loaded.messages.len() as u64 + marked {
+            return Ok(None);
+        }
+        let trimmed = gone.len() as u64;
+        let compacted = json!({
+            "at": time::rfc3339(now),
+            "trimmed": trimmed,
+            "trimmed_total": before["trimmed_total"].as_u64().unwrap_or_default() + trimmed,
+            "first_at": before["first_at"].as_str().or(gone.first().map(|m| m.created_at.as_str())),
+            "through_at": gone.last().map(|m| m.created_at.as_str()).or(before["through_at"].as_str()),
+        });
+        let went: std::collections::HashSet<String> = gone.iter().map(|m| m.message_id.clone()).collect();
+        let line = |seq: u64, at: &str, event: Event, message: Option<RoomMessage>, compacted: Option<Value>| Line { seq, at: at.to_owned(), event, message, message_id: None, target: None, text: None, compacted };
+        let mut text = Vec::new();
+        let mut lines_after = 1;
+        for message in loaded.messages.iter().filter(|m| !went.contains(&m.message_id)) {
+            text.extend(serde_json::to_vec(&line(message.seq, &message.created_at, Event::Message, Some(message.clone()), None))?);
+            text.push(b'\n');
+            lines_after += 1;
+        }
+        // Last, so that the next line goes on from its `seq`.
+        text.extend(serde_json::to_vec(&line(loaded.next_seq.saturating_sub(1), &time::rfc3339(now), Event::Routed, None, Some(compacted.clone())))?);
+        text.push(b'\n');
+        write_atomic(&path, &text)?;
+        loaded.messages.retain(|m| !went.contains(&m.message_id));
+        loaded.compacted = Some(compacted);
+        Ok(Some(Trimmed { log: "room", id: id.to_owned(), bytes_before, bytes_after: text.len() as u64, lines_before, lines_after, trimmed }))
+    }
+
+    /// What the marker of the last compaction of a room's transcript says. None if there was none.
+    pub fn compacted(&self, id: &str) -> Option<&Value> {
+        self.rooms.get(id)?.compacted.as_ref()
     }
 
     /// The person changed the text of a message of theirs. Who it went to
@@ -1064,4 +1137,51 @@ mod tests {
         assert!(rooms.post("r", huge, 1).is_err());
         assert_eq!(rooms.messages("r").unwrap().len(), before);
     }
+    #[test]
+    fn a_compacted_transcript_has_each_message_once_as_it_is_now() {
+        let (tmp, mut rooms) = rooms(|r| r.max_replies_per_turn = 100);
+        let day = 24 * 60 * 60 * 1000;
+        let then = 1_700_000_000_000;
+        let policy = Policy { keep_entries: 1, keep_ms: 30 * day, ..Policy::default() };
+        let mut ids = Vec::new();
+        for n in 0..6u64 {
+            let message = rooms.post("r", new("user", &format!("@a old {n}")), then + n).unwrap();
+            // The last of them is never queued for its bot.
+            if n < 5 {
+                rooms.routed("r", &message.message_id, "a", Ok(format!("d{n}")), then + n).unwrap();
+            }
+            ids.push(message.message_id);
+        }
+        rooms.edit_message("r", &ids[4], "@a changed".into(), then + 10).unwrap();
+        let now = then + 60 * day;
+        let recent = rooms.post("r", new("user", "@b new"), now - day).unwrap();
+        rooms.routed("r", &recent.message_id, "b", Ok("d-new".into()), now - day).unwrap();
+        let next_seq = rooms.rooms["r"].next_seq;
+        // The log of `a` still has what was made of the fourth message.
+        let kept = |bot: &str, delivery: &str| (bot, delivery) == ("a", "d3");
+        assert_eq!(rooms.compact("r", now, &policy, false, &kept).unwrap(), None);
+        let trimmed = rooms.compact("r", now, &policy, true, &kept).unwrap().unwrap();
+        assert_eq!((trimmed.log, trimmed.trimmed, trimmed.lines_before, trimmed.lines_after), ("room", 4, 14, 4));
+        let left = |rooms: &Rooms| rooms.messages("r").unwrap().iter().map(|m| m.message_id.clone()).collect::<Vec<_>>();
+        assert_eq!(left(&rooms), [ids[3].clone(), ids[5].clone(), recent.message_id.clone()]);
+        // Read anew: the same messages, with where they went, and the numbers go on.
+        let mut again = Rooms::open(tmp.path().into()).unwrap();
+        assert_eq!(again.messages("r").unwrap(), rooms.messages("r").unwrap());
+        assert_eq!(again.rooms["r"].next_seq, next_seq);
+        assert_eq!(again.compacted("r").unwrap()["trimmed_total"], 4);
+        assert_eq!(again.unrouted(), [("r".to_owned(), ids[5].clone(), "a".to_owned())]);
+        assert_eq!(again.messages("r").unwrap()[2].targets[0].delivery_id.as_deref(), Some("d-new"));
+        let after = again.post("r", new("user", "@a after"), now).unwrap();
+        assert_eq!(after.seq, next_seq);
+        // Once nothing holds them any more, the old ones go as well, and the count adds up.
+        again.routed("r", &ids[5], "a", Ok("d5".into()), now).unwrap();
+        let none = |_: &str, _: &str| false;
+        assert_eq!(again.compact("r", now, &policy, true, &none).unwrap().unwrap().trimmed, 2);
+        let last = Rooms::open(tmp.path().into()).unwrap();
+        assert_eq!(left(&last), [recent.message_id, after.message_id]);
+        assert_eq!(last.compacted("r").unwrap()["trimmed_total"], 6);
+        // Nothing to do a second time.
+        assert_eq!(again.compact("r", now, &policy, true, &none).unwrap(), None);
+    }
+
 }

@@ -2,6 +2,7 @@
 
 // A bot's picture and its colors are drawn in a file of their own; the pages take them from here.
 import { COLOR_NAMES, character as avatar, colorOf, fill, rim } from "./characters.js";
+import { tr } from "./i18n.js";
 export { COLOR_NAMES, avatar, colorOf, fill };
 
 /** No line of a chat is longer, however wide the window is. */
@@ -82,7 +83,7 @@ export const chevron = (ui, t) => ui.svg("mods/workspace-chrome/chevron-right.sv
 
 /** A switch. What it turns on is said in `label`, for those who cannot see it. */
 export function toggle(ui, t, id, on, label, onClick, { color = t.accent, off = false } = {}) {
-  return ui.h_flex().id(id).flex_none().w(32).h(18).p(2).rounded(9).bg(on ? color : t.input).role("switch").accessibility_label(`${label}: ${on ? "on" : "off"}`).tooltip(label)
+  return ui.h_flex().id(id).flex_none().w(32).h(18).p(2).rounded(9).bg(on ? color : t.input).role("switch").accessibility_label(on ? tr("{label}: on", { label }) : tr("{label}: off", { label })).tooltip(label)
     .when(on, (el) => el.justify_end())
     .when(off, (el) => el.opacity(0.5))
     .when(!off, (el) => el.cursor_pointer().on_click(onClick))
@@ -151,7 +152,7 @@ export function desk(ui, t, { id, state, before, left = [], busy = "", off, labe
     // The field's own words are the same for every bot.
     .when(Boolean(words) && !state.value(), (el) => el.child(div().absolute().left(6).right(6).top(9).truncate().text_size(14).line_height("20px").text_color(t.dim).child(words)))
     .child(Textarea.new(state).w_full().px(6).py(9).text_size(14).line_height("20px").text_color(t.foreground));
-  const send = stop && off ? round(ui, t, `${id}-stop`, "mods/bots/stop.svg", "Stop", stop, { size: 28, glyph: 12, solid: true })
+  const send = stop && off ? round(ui, t, `${id}-stop`, "mods/bots/stop.svg", tr("Stop"), stop, { size: 28, glyph: 12, solid: true })
     : round(ui, t, id, "mods/bots/send.svg", label, onSend, { size: 28, glyph: 15, solid: !off, off });
   const frame = v_flex().flex_none().w_full().max_w(WIDE).rounded(20).border_1().border_color(edge(t)).bg(card(t)).shadow_md();
   if (!left.length) {
@@ -166,19 +167,19 @@ export function desk(ui, t, { id, state, before, left = [], busy = "", off, labe
 export function ago(at, now = Date.now()) {
   const s = (now - Date.parse(at ?? "")) / 1000;
   if (!Number.isFinite(s)) return "";
-  if (s < 60) return "now";
-  if (s < 3600) return `${Math.floor(s / 60)}m`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h`;
-  return s < 86400 * 30 ? `${Math.floor(s / 86400)}d` : `${Math.floor(s / 86400 / 30)}mo`;
+  if (s < 60) return tr("now");
+  if (s < 3600) return tr("{n}m", { n: Math.floor(s / 60) });
+  if (s < 86400) return tr("{n}h", { n: Math.floor(s / 3600) });
+  return s < 86400 * 30 ? tr("{n}d", { n: Math.floor(s / 86400) }) : tr("{n}mo", { n: Math.floor(s / 86400 / 30) });
 }
 
 /** When something is due, said from now. */
 export function until(at, now = Date.now()) {
   const s = (Date.parse(at ?? "") - now) / 1000;
   if (!Number.isFinite(s)) return "";
-  if (s < 60) return "now";
-  if (s < 3600) return `in ${Math.round(s / 60)}m`;
-  return s < 86400 ? `in ${Math.round(s / 3600)}h` : `in ${Math.round(s / 86400)}d`;
+  if (s < 60) return tr("now#due");
+  if (s < 3600) return tr("in {n}m", { n: Math.round(s / 60) });
+  return s < 86400 ? tr("in {n}h", { n: Math.round(s / 3600) }) : tr("in {n}d", { n: Math.round(s / 86400) });
 }
 
 const parts = (path) => String(path ?? "").replace(/\\/g, "/").replace(/\/+$/, "").split("/");

@@ -135,6 +135,12 @@ impl Rig {
             clock: Box::new(move || clock.load(Ordering::Relaxed)),
             // The tests' GitHub is a folder.
             cloud_remote: Box::new(|url| std::path::Path::new(url).is_dir()),
+            // A folder whose name says so stands for a public repository, and one for a repository that cannot be looked up.
+            cloud_visibility: Box::new(|url| match url {
+                url if url.contains("public") => herdr_bot_daemon::cloud::Visibility::Public,
+                url if url.contains("unknown") => herdr_bot_daemon::cloud::Visibility::Unknown("GitHub could not be asked".into()),
+                _ => herdr_bot_daemon::cloud::Visibility::Private,
+            }),
             harnesses: in_terminals(),
             scribe: match &self.scribe {
                 Some(scribe) => scribe.clone(),

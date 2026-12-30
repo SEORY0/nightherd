@@ -6,7 +6,7 @@ use std::path::Path;
 
 use super::subagents::{GONE_MS, clip};
 use super::{Params, Reply, Service, ServiceError};
-use crate::cloud::{self, Cloud, MARK};
+use crate::cloud::{self, Cloud, Report};
 use crate::core::TASK_LABEL;
 use crate::settings::Settings;
 use crate::store::Trail;
@@ -42,7 +42,13 @@ impl Service {
                 return no("this began with a message from outside; the person has to hand it to the cloud");
             }
         }
-        Ok(cloud::prepare(dir, &self.options.cloud_remote)?)
+        // A public repository is refused, whoever asks: everybody could read what the session pushes.
+        let named = Settings::load(&self.home)?.coding.cloud_public;
+        let may_go = |url: &str| cloud::may_go(url, &named, &self.options.cloud_visibility);
+        cloud::prepare(dir, &self.options.cloud_remote, &may_go).map_err(|e| match e.kind() {
+            std::io::ErrorKind::PermissionDenied => ServiceError::new("not_allowed", e.to_string()),
+            _ => e.into(),
+        })
     }
 
     /// What the terminal of the job runs, told once: a second run would be a second session.
@@ -109,12 +115,19 @@ impl Service {
         let looked = cloud::look(&task.working_directory, &mut known, &task.id);
         let error = match looked {
             Ok(Some(found)) => {
+                let (report, unverified) = match found.report {
+                    Report::Read(report) => (report, false),
+                    Report::Unreadable(why) => (unread(&found.branch, &why), true),
+                };
                 self.update(&mut self.store(), &task.id, |cloud| {
                     cloud.branch = Some(found.branch);
                     cloud.commit = Some(found.commit);
                     cloud.handed = true;
+                    cloud.unverified = unverified;
+                    // Nothing is opened with it any more.
+                    cloud.key = String::new();
                 })?;
-                self.finish(&task.id, TaskState::Done, Some(clip(found.report, MAX_REPORT_BYTES)), None, true)?;
+                self.finish(&task.id, TaskState::Done, Some(clip(report, MAX_REPORT_BYTES)), None, true)?;
                 self.cloud_looks.lock().unwrap().remove(&task.id);
                 return Ok(());
             }
@@ -147,24 +160,59 @@ impl Service {
     }
 }
 
+/// What is told in place of a report when the mark of a job is there without one that opens.
+fn unread(branch: &str, why: &str) -> String {
+    format!(
+        "The job is marked as done on the branch {branch}, but there is no report that can be read: {why}. Anybody who can push to the \
+         repository could have made that mark, so look at the branch before you rely on it."
+    )
+}
+
 /// What the session reads. It cannot ask back, and its machine is not this one.
 fn brief(task: &Task) -> String {
-    let from = task.cloud.as_ref().map(|cloud| cloud.from_branch.as_str()).unwrap_or_default();
+    let none = Cloud::default();
+    let cloud = task.cloud.as_ref().unwrap_or(&none);
+    let (from, id) = (cloud.from_branch.as_str(), task.id.as_str());
+    let (file, bound) = (cloud::report_path(id), format!("nightherd-report:{id}:{}", cloud.nonce));
+    let mark = cloud::mark_message(id, &cloud.nonce);
+    let vars = format!("NH_KEY={} NH_AAD='{bound}'", cloud.key);
     format!(
         "You do one job in this repository, from the branch {from}, in the cloud. Nobody watches or answers questions: where something \
          is open, choose what is safest and say so in the report. Do not merge anything, and do not push to {from}.\n\n\
          The job:\n\n{}\n\n\
          When you are done, or cannot go on:\n\
          1. Commit your changes to a branch whose name begins with claude/.\n\
-         2. Make one more, empty commit on it (git commit --allow-empty). Its message is your report: a first line that sums it up, then \
-         what you changed, how you tested it and what is left open. Everybody who can read the repository can read it, so put no secrets \
-         in it. The message has this line of its own at the end, exactly:\n{MARK}{}\n\
-         3. Push the branch. Do this also when there was nothing to change: the report reaches nobody otherwise.",
-        task.text, task.id
+         2. Write your report to a file outside the repository, such as /tmp/report.md: a first line that sums it up, then what you \
+         changed, how you tested it and what is left open. The report must never be in the repository in plain words: not in a file, \
+         not in a commit message, not in a branch name. Others can read the repository.\n\
+         3. Encrypt the report into {file} with one of these two commands, whichever runs (AES-256-GCM; the file is base64 of 12 \
+         random bytes, the ciphertext and the tag):\n\n\
+         {vars} node -e '{NODE}' /tmp/report.md {file}\n\n\
+         {vars} python3 -c '{PYTHON}' /tmp/report.md {file}\n\n\
+         The key in these commands is for this job only. Do not write it into any file, commit or message.\n\
+         4. Commit {file} alone, in one last commit, whose message is exactly these lines and nothing else:\n\n{mark}\n\n\
+         5. Push the branch, and delete /tmp/report.md. Do this also when there was nothing to change: the report reaches nobody \
+         otherwise. If neither command runs, make the last commit empty (git commit --allow-empty) with the same message, and push.",
+        task.text
     )
 }
 
+/// What encrypts the report where node is: as [`cloud::open_report`] reads it.
+const NODE: &str = "const c=require(\"crypto\"),f=require(\"fs\"),p=require(\"path\");const iv=c.randomBytes(12);\
+const e=c.createCipheriv(\"aes-256-gcm\",Buffer.from(process.env.NH_KEY,\"hex\"),iv);e.setAAD(Buffer.from(process.env.NH_AAD));\
+const b=Buffer.concat([e.update(f.readFileSync(process.argv[1])),e.final()]);f.mkdirSync(p.dirname(process.argv[2]),{recursive:true});\
+f.writeFileSync(process.argv[2],Buffer.concat([iv,b,e.getAuthTag()]).toString(\"base64\")+\"\\n\")";
+
+/// The same where python has `cryptography`.
+const PYTHON: &str = "import os,sys,base64;from cryptography.hazmat.primitives.ciphers.aead import AESGCM;iv=os.urandom(12);\
+ct=AESGCM(bytes.fromhex(os.environ[\"NH_KEY\"])).encrypt(iv,open(sys.argv[1],\"rb\").read(),os.environ[\"NH_AAD\"].encode());\
+os.makedirs(os.path.dirname(sys.argv[2]),exist_ok=True);open(sys.argv[2],\"w\").write(base64.b64encode(iv+ct).decode()+\"\\n\")";
+
 /// For the bot, with the end of the job: where the work is.
 pub(super) fn place(cloud: &Cloud) -> Value {
-    json!({ "branch": cloud.branch, "commit": cloud.commit, "started_from": cloud.from_branch, "without_uncommitted_changes": cloud.uncommitted })
+    let mut place = json!({ "branch": cloud.branch, "commit": cloud.commit, "started_from": cloud.from_branch, "without_uncommitted_changes": cloud.uncommitted });
+    if cloud.unverified {
+        place["report_unverified"] = json!(true);
+    }
+    place
 }

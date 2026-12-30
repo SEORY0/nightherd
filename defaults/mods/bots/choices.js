@@ -3,6 +3,7 @@
 // is the Bots view, `ui` is what gpui gives.
 
 import { askedBy } from "./coding.js";
+import { tr } from "./i18n.js";
 import { blend, card, edge, fill, link, lit } from "./look.js";
 import { waits } from "./transcript.js";
 
@@ -81,21 +82,21 @@ export class Choices {
       .child(v_flex().px(8).pb(open ? 8 : 11).gap(7).when(!open, (el) => el.opacity(0.6)).children(host.body(t, one.id, question)));
     const other = (id) => host.bots.find((bot) => bot.id === id)?.name ?? `@${id}`;
     // A subagent of this bot asks: the answer is its own, and the bot is not given it.
-    const whose = choice.subagent ? `${askedBy(host, choice.subagent).text} Your answer goes to it.`
-      : choice.asker ? `${choice.asker.name || other(choice.asker.id)} asks, at work on what this bot handed over. Your answer goes to it.`
-      : choice.shownIn?.startsWith("bot:") ? `Also in your chat with ${other(choice.shownIn.slice(4))}, where this work began.` : "";
+    const whose = choice.subagent ? `${askedBy(host, choice.subagent).text} ${tr("Your answer goes to it.")}`
+      : choice.asker ? tr("{name} asks, at work on what this bot handed over. Your answer goes to it.", { name: choice.asker.name || other(choice.asker.id) })
+      : choice.shownIn?.startsWith("bot:") ? tr("Also in your chat with {name}, where this work began.", { name: other(choice.shownIn.slice(4)) }) : "";
     if (whose) frame = frame.child(note(whose).pb(6));
-    if (!open) return picked?.length ? frame.children(picked.map((place) => this.option(t, id, place, options[place] ?? { label: "" }, { on: true }))) : frame.child(note(picked ? "Skipped" : "Answered in your own words").pb(6));
+    if (!open) return picked?.length ? frame.children(picked.map((place) => this.option(t, id, place, options[place] ?? { label: "" }, { on: true }))) : frame.child(note(picked ? tr("Skipped") : tr("Answered in your own words")).pb(6));
     return frame
-      .when(Boolean(choice.outside), (el) => el.child(note("Asked after a message from outside: look twice at what you agree to.").pb(6)))
-      .when(several, (el) => el.child(note("Pick as many as you like.").pb(4)))
+      .when(Boolean(choice.outside), (el) => el.child(note(tr("Asked after a message from outside: look twice at what you agree to.")).pb(6)))
+      .when(several, (el) => el.child(note(tr("Pick as many as you like.")).pb(4)))
       .children(options.map((option, place) => this.option(t, id, place, option, {
-        on: marked.has(place), words: `${letter(place)}: ${option.label}${marked.has(place) ? ", picked" : ""}`,
+        on: marked.has(place), words: marked.has(place) ? tr("{option}, picked", { option: `${letter(place)}: ${option.label}` }) : `${letter(place)}: ${option.label}`,
         onClick: (_e, cx) => (several ? this.mark(id, place, cx) : this.give(id, [place], cx)),
       })))
       .child(h_flex().px(8).pt(6).pb(4).gap(12).items_center()
-        .when(several, (el) => el.child(host.button(t, `bots-choice-send-${id}`, "Send", (_e, cx) => this.give(id, [...marked].sort((a, b) => a - b), cx), { primary: true, off: !marked.size })))
-        .child(link(this.ui, t, `bots-choice-skip-${id}`, "Skip", (_e, cx) => this.give(id, [], cx))));
+        .when(several, (el) => el.child(host.button(t, `bots-choice-send-${id}`, tr("Send"), (_e, cx) => this.give(id, [...marked].sort((a, b) => a - b), cx), { primary: true, off: !marked.size })))
+        .child(link(this.ui, t, `bots-choice-skip-${id}`, tr("Skip"), (_e, cx) => this.give(id, [], cx))));
   }
 
   /** The last question of a bot that still waits and is out of the way: other things were said since. */

@@ -4,7 +4,7 @@
 // a device asked for: /api/, /blob/, /events and /hooks/ always go to the
 // network, untouched.
 
-const CACHE = "nightherd-shell-v1";
+const CACHE = "nightherd-shell-v2";
 const SHELL = ["/", "/app.js", "/app.css", "/icon.svg", "/manifest.webmanifest"];
 const NEVER = ["/api/", "/blob/", "/events", "/hooks/"];
 
@@ -49,7 +49,9 @@ self.addEventListener("push", (event) => {
     told = {};
   }
   const title = typeof told.title === "string" ? told.title : "Nightherd";
-  const body = typeof told.body === "string" ? told.body : "A bot is waiting for you";
+  // Without words from the desktop: a line in the browser's language. The choice made in the app is not known here.
+  const korean = Boolean(self.navigator && typeof self.navigator.language === "string" && self.navigator.language.toLowerCase().startsWith("ko"));
+  const body = typeof told.body === "string" ? told.body : korean ? "봇이 기다리고 있어요" : "A bot is waiting for you";
   const tag = typeof told.kind === "string" ? told.kind : "waiting";
   event.waitUntil(self.registration.showNotification(title, { body, tag, icon: "/icon.svg", badge: "/icon.svg" }));
 });

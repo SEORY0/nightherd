@@ -98,8 +98,9 @@ Files are replaced by writing a temporary file and renaming it.
 One append-only JSONL log per bot, in plain Rust: no SQLite to build on three systems.
 Each line is one event with the message as it stood afterwards, and the queue is what
 replaying the log gives, so transcript and queue cannot disagree. A line is synced
-before it is acknowledged; one cut short by a crash is dropped on open. Logs are not
-compacted, because old idempotency keys must stay known.
+before it is acknowledged; one cut short by a crash is dropped on open. A log that grew
+long is compacted (Phase 28): its first line then carries what the lines that went still
+mean, the old idempotency keys among it.
 
 One process owns the store. The daemon holds the lock while it runs and the CLI goes
 through it. If no daemon listens, the CLI takes the same lock and runs the same code for
@@ -863,13 +864,13 @@ A `command` of the person's own brings its own options and cannot have `edits` o
 
 ### After a reboot
 
-`nightherd-botd autostart on` has the system run `core ensure` when the person logs in and every 5 minutes, which does nothing while the daemon is up.
+`nightherd-botd autostart on` has the system run `core ensure` when the person logs in and, on macOS and Linux, every 5 minutes, which does nothing while the daemon is up.
 
 | System | What it writes |
 | --- | --- |
 | macOS | `~/Library/LaunchAgents/dev.nightherd.botd-<home>.plist`, loaded with `launchctl bootstrap` |
 | Linux | `dev.nightherd.botd-<home>.timer` and `.service` in `~/.config/systemd/user`, turned on with `systemctl --user enable --now` |
-| Windows | not built; put `nightherd-botd core ensure` into the startup folder |
+| Windows | `<home>/.state/autostart/NightherdBotd-<home>.cmd`, and a task of that name that runs it at logon: `schtasks /Create /TN NightherdBotd-<home> /SC ONLOGON /TR <script> /F`. `off` is `schtasks /Delete /TN … /F`, and `status` asks `schtasks /Query /TN …`. Compiled and tested as text on Linux, **not run on Windows yet** |
 
 `--print` shows it without telling the system. The PATH, `HC_SESSION`, `XDG_STATE_HOME` and `HERDR_BOT_HC` of the moment go with it. `autostart off` takes it away and leaves a running daemon alone.
 
@@ -880,7 +881,9 @@ starts the bot's program again, with its persona, memory and skills. A run that 
 
 `nightherd-botd settings set keep-awake working` keeps the machine from falling asleep while a bot or a subagent works, and for 90 seconds
 after that; `always` does so while the daemon runs, for routines at night; `off` is the default. It uses `caffeinate` on macOS and
-`systemd-inhibit` on Linux, and the tool ends with the daemon. A bot that waits for the person keeps nothing awake.
+`systemd-inhibit` on Linux, and the tool ends with the daemon. On Windows it is a hidden `powershell` that calls
+`SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` and waits for the daemon's process to end, which takes the request back
+(not run on Windows yet). A bot that waits for the person keeps nothing awake.
 
 ### At one look
 
@@ -926,7 +929,8 @@ As in Phase 3, the caller is known by its terminal, which stops a bot that means
 - A bot that comes back has a new conversation. `claude` could take up the old one, but asks first when that is long and old, and nobody would be there to answer.
 - What a bot was doing when the machine went down is not taken up again by itself.
 - Closing the lid puts a laptop to sleep whatever is set.
-- On Windows neither starting at login nor staying awake is built.
+- On Windows starting at login and staying awake are built (Phase 28) but were never run there. A task at logon may need rights
+  that the person's account lacks, which `autostart on` then says in `schtasks`' words; and nothing looks every 5 minutes.
 - `codex` has its model name each new conversation and reports that turn like any other. The daemon leaves it out by how its prompt begins (codex 0.179), so a codex that words it differently adds the name to the bot's answers.
 
 ## Phase 9: terminals and bots in one window
@@ -1226,7 +1230,7 @@ In `src/`, for every mod and layout: the gap for a Mac's window buttons is found
 ## Phase 14: coding work in the cloud
 
 A job can go to a cloud session of Claude Code, which goes on while this machine is off. The bot that handed it over gets the report like any
-other; when the machine was off meanwhile, it gets it soon after the daemon is back. Off until the person allows it.
+other; when the machine was off meanwhile, it gets it soon after the daemon is back. Experimental, and off until the person allows it.
 
 ```sh
 nightherd-botd settings set coding-cloud on
@@ -1243,16 +1247,41 @@ Claude's access to it (the Claude GitHub App, or `/web-setup` in `claude`). It u
 2. **There**: the job's terminal runs `nightherd-botd task hand-over <id>`, and that runs `claude --cloud <job>` where the person can see it. `claude` refuses
    to do this without a terminal, and asks there first whether to trust a folder that is new to it; the person is told after 45 seconds. The daemon does not answer
    that. If `claude` fails, so does the job. It is run once: a second time would be a second session.
-3. **Back**: `claude` has no documented way for a program to learn how a session goes. So the session is told to push a branch `claude/…` whose last commit is empty and
-   has the report as its message, with the line `Nightherd-Job: <id>`. Once a minute the daemon asks `git ls-remote` for these branches, fetches those that
-   changed, and looks for that line. This costs no tokens, and touches neither the files nor the branches here, only `refs/remotes/origin/claude/…`.
+3. **Back**: `claude` has no documented way for a program to learn how a session goes. So the session is told to push a branch `claude/…` whose last commit
+   has a message of nothing but a mark, `Nightherd-Job: <id>` and `Nightherd-Nonce: <nonce>`, and adds the report as a file that only this daemon can read
+   (below). Once a minute the daemon asks `git ls-remote` for these branches, fetches those that changed, and looks for the mark of a job it waits for, with that
+   job's nonce. This costs no tokens, and touches neither the files nor the branches here, only `refs/remotes/origin/claude/…`.
 4. The bot's message has the report and the branch. Nothing is merged.
+
+### What the repository gets to see
+
+A commit message is read by everybody who can read the repository, so the report is not in it (design 7.6, decision #13).
+
+- Each job has a nonce (128 random bits) and a key (256), made when it is handed over and given to the session in its job. Neither is in an answer of the
+  daemon's, and the key is forgotten once the report was read.
+- The session writes the report outside the repository, encrypts it, and commits `.nightherd/report-<id>.enc`: base64 of a 12-byte IV, the ciphertext and the
+  16-byte tag of AES-256-GCM, with `nightherd-report:<id>:<nonce>` as the data that is authenticated with it. The job says how, with `node` or `python3`
+  and nothing to install.
+- The daemon takes a commit for a job's end only when its message has the id and the nonce, and for its report only what opens with the job's key. A mark
+  without a report that opens ends the job as well, and the bot is told that the report could not be read and where the branch is (`report_unverified`).
+- A job from before this has no nonce and ends as it did then, with its commit message.
+
+**What this does not keep out.** Whoever can push to the repository and reads the session's job (the session itself, or somebody who can see it at
+claude.ai) knows nonce and key, and can push a report of their own. And whoever can push can keep a report from being found. The mark and the key keep a
+stranger's branch `claude/…` from ending a job with their words, and keep the report from the repository's readers. They do not make a repository that others
+write to a safe place for work, which is why public ones are not taken.
+
+### Which repositories
+
+Work goes to the cloud only for a private repository. Before a job is handed over, GitHub is asked without signing in whether the repository can be seen: one
+that can is public, and one that cannot be asked about is taken for public. Such a job is refused (`not_allowed`), for the person as for a bot. The person can
+allow one by name, `nightherd-botd settings set coding-cloud-public <owner>/<repo>…` (`none` takes that back).
 
 A job without a report is `failed` after a day, but only once GitHub could be asked: neither a machine that was off nor one that is offline loses a report.
 
 ### Who may
 
-The person may send any repository. A bot may only when `coding-cloud` is on, only for one of the person's `projects`, and not in a turn that began with a message from outside,
+The person may send any private repository, or one they allowed by name. A bot may only when `coding-cloud` is on (it is off by default), only for one of the person's `projects`, and not in a turn that began with a message from outside,
 since nobody is asked anything there. `coding-agent` and `coding-autonomy` do not matter: it is always Claude Code, with the permissions and the model that the person's cloud sessions have.
 
 ### IPC and command line
@@ -1261,9 +1290,11 @@ since nobody is asked anything there. `coding-agent` and `coding-autonomy` do no
 | --- | --- | --- |
 | `task start <job> --bot <bot> --cloud --cwd <folder>` | `task.start` | `cloud`; not with `harness` other than `claude`, `model` or `command` |
 | `settings set coding-cloud <on\|off>` | `settings.update` | `coding_cloud`; only the person |
+| `settings set coding-cloud-public <owner>/<repo>… \| none` | `settings.update` | `coding_cloud_public`, a list; only the person |
 | `task hand-over <id>` | `task.hand_over`, `task.handed_over` | `id`, `failed`; for the job's own terminal |
 
-A job has `cloud` with `from_branch`, `from_commit`, `uncommitted`, `begun`, `handed`, and at the end `branch` and `commit`.
+A job has `cloud` with `from_branch`, `from_commit`, `uncommitted`, `begun`, `handed`, and at the end `branch` and `commit`, and `unverified` when its
+report could not be read. Its nonce and key are in its file and in no answer.
 
 ### In the window
 
@@ -4696,6 +4727,195 @@ a page; `src/review.rs` (unit) the decisions.
 - The web app lists a handover in the bot's chat and over it, not under Approvals.
 - On Windows and macOS it is compiled, not run.
 
+## Phase 28: what is kept, and what comes back
+
+### Logs that grew long
+
+Everything a conversation says is appended to a file, and replayed when the daemon starts. A file of more than 4 MiB or 20,000 lines is compacted: written anew
+without what is old, and put in the place of the old file in one step, so a crash leaves either the one or the other.
+
+What stays: the newest 500 entries, everything of the last 30 days, and whatever still waits however old it is (a message that is queued or being delivered, a
+turn that runs, a card that waits for an answer, an approval, a draft that is not sent, a browser that is handed over). What the lines that went still mean
+stays as well, in the file's first line:
+
+| File | What is written | Its first line |
+| --- | --- | --- |
+| `.state/timeline/<conv>.jsonl` | each entry that stays once, as it is now: its updates are folded into it | `compacted`: when, how many entries went now and in all, from when to when, and who spoke last |
+| `.state/messages/<bot>.jsonl` | the lines from the oldest message that stays on; a message's lines are never split | `compacted`: the turn counters and limits, which ids were sent, answered and told, and for each message that went its id and idempotency key, so that the same key still sends nothing twice (the newest 10,000 of them) |
+| `.state/rooms/<id>.jsonl` | one line for each message that stays, as it is now | the last line instead: `compacted`, with how many went |
+
+Sequence numbers go on where they were, and what the person has read (`seen.json`) is not touched. A room's message stays while a bot still has its delivery.
+Drafts, jobs, routines, channels and the audit record are not compacted.
+
+### Files that nothing names
+
+A blob that no text under `.state` names any more (a message that was compacted away, a file that was added and never sent) is removed, with the copies bots
+were given of it (`.state/inbox/<bot>/files/…`). Only when it is older than an hour: one that was just added may be on its way into a message. What a browser
+that runs now shows counts as named. If anything under `.state` cannot be read, nothing is removed.
+
+### When
+
+The daemon looks 5 minutes after it started and every 6 hours, on a thread of its own. The person can at any time:
+
+| Command | Op | Parameters | Answer |
+| --- | --- | --- | --- |
+| `compact [--bot <id>] [--force]` | `maintenance.compact` | `bot`, `force`, `caller`; only the person | `logs` (each with `log`, `id`, `bytes_before`, `bytes_after`, `lines_before`, `lines_after`, `trimmed`), `blobs`, `reclaimed_bytes`, `reclaimed_files`, `forced`, `problems` |
+
+`--bot` takes that bot's log and chat only; without it, all bots and rooms. `--force` compacts logs that are under the limits too, and removes files however new
+they are. Without a daemon the command does it itself.
+
+### After the daemon started again
+
+- A bot on a harness keeps its conversation there (`.state/sessions/<bot>.json` has the harness's own id for it): the next message opens it again where it was,
+  and is told anew only when the harness lost it. A turn that was under way ends as cut off.
+- A bot in a terminal is found in the terminal it had.
+- A message that was being typed into a terminal when the daemon stopped is queued again. One that was on its way to a session is not sent a second time: it
+  may have begun to work. It ends as failed, and says so.
+- A routine's run that was recorded begins no second time, and a job of a subagent that was under way ends as failed.
+- All of this holds for compacted logs: `tests/recovery.rs`.
+
+### Limits
+
+- More than 10,000 messages that went from one bot's log: the oldest idempotency keys are forgotten.
+- A file is named by its id as text. One that only a bot's own notes outside `.state` mention is not known to be named.
+- On Windows a file that is open cannot be replaced; the log is then left as it is and tried the next time (not run on Windows yet).
+
+### Looking at the daemon: `doctor`
+
+`nightherd-botd doctor [--json]` (op `doctor.run`, `caller` only; the person's alone, and not for a paired device) checks what the bots need and
+says what to do about what is wrong. It answers `status` (`ok`, `warn` or `fail`: the worst of the checks), `checked_at`, `version`, `home` and
+`checks`, each `{ id, name, status, summary, detail, fix }` with `detail` and `fix` null where there is nothing to add. `fail` is something the
+person set up that cannot work as it is; `warn` is something that is missing or waits and that they may not need.
+
+| `id` | What is looked at | `warn` | `fail` |
+| --- | --- | --- | --- |
+| `daemon` | whether a daemon serves the home, its version, pid and how long it has run | none runs (`nightherd-botd core ensure`) | |
+| `home` | the bot home is there, a folder, writable, and on Unix `.state` and its `messages`, `timeline`, `rooms`, `vault` are closed to others | it is not there yet; others can read a folder | not a folder, not writable, or it could not be opened |
+| `core` | `hc` answers, and which version | not reachable, and no bot runs in a terminal | not reachable, and bots run in terminals |
+| `harnesses` | which harnesses of the registry are on the daemon's `PATH`, and which bots each runs (a bot's own `command` too) | none is installed; a harness file of the person's own cannot be used | the program of a bot is not found |
+| `browser` | the Chrome that `browser::cdp::find_chrome` finds, and how many browsers are open | none found | |
+| `vault` | where secrets are kept (file, keychain, Secret Service, Credential Manager) and that their names can be listed; nothing is asked of the system's keychain, and a vault that was never used is left undecided | | it cannot be read |
+| `storage` | bytes of logs (`messages`, `timeline`, `rooms`), of `blobs` and of `browser` | a log is over the compaction limits, or 64 MiB or more of files that nothing names (`nightherd-botd compact`) | |
+| `background` | autostart (built for this system, on or off) and keep-awake; on Windows it says that neither was verified on a real machine | the machine could not be kept awake | |
+| `remote` | the gateway: on or off, where it listens, the tailnet address, how many devices are paired | bound to a tailnet address while Tailscale is down | on, but the daemon does not listen |
+| `links` | channels and connectors, and how many are connected | a channel that is refused or keeps failing, a sign-in that ran out, an app that cannot be reached | |
+| `bots` | how many there are | messages given up within the last day, messages queued for more than an hour, what waits for the person for more than a day (by kind) | a `bot.json` that cannot be read, a working folder that is gone |
+
+In words it is a line for each check, `[OK]`, `[WARN]` or `[FAIL]`, with the detail and a `fix:` line under it, and a count at the end. The command
+exits with 0 whatever it finds; a program reads `status`. Without a daemon the command opens the home itself and reports the same, with `daemon` as
+`warn`. A home that is not there yet is not made by looking: the report then has `daemon` and `home` only, as it has when the home cannot be opened
+(another program holds it, say), with why. A report names folders, programs and ids, never what was said in a chat or the name of a secret.
+
+`src/doctor.rs` is what each check concludes and how the report is shown; `src/service/observe.rs` finds what they conclude from. Looking changes
+nothing but a file that is written to the home and removed at once, to see that it can be.
+
+### How much the bots were used: `metrics`
+
+`nightherd-botd metrics [--days <n>] [--json]` (op `metrics.summary`, `days` 1 to 3650 and 7 unless said, `caller`; the person's alone, and not for
+a paired device) counts what happened in the last days and measures what is on the disk now. It is made on this machine from what the daemon keeps
+anyway, and sent nowhere. It answers `days`, `since`, `until`, `bots` and `totals`.
+
+| Field | For each bot (`bots[]`, by id) | Counted from |
+| --- | --- | --- |
+| `turns` | turns that ended | the `turn` entries of its timeline |
+| `messages_sent`, `messages_replied` | what was written to it in its chat (a room's message that was passed on to it too), and what it said there | text entries of its timeline, by author |
+| `tool_calls` | tools it used | tool entries of its timeline |
+| `subagent_runs` | jobs it handed over | `tasks` |
+| `routine_runs`, `routine_failures` | runs of its routines that began, and those that failed | `routines` |
+| `browser_visits`, `browser_screenshots`, `browser_handovers` | pages opened, pictures taken, handovers to the person | `browser/<bot>/history.jsonl`, by action |
+| `log_bytes`, `profile_bytes` | its log and timeline, and its browser's folder, now | the files |
+
+`totals` has the sums of these, `room_messages`, `approvals` (`asked`, `approved`, `denied`, `timed_out`), `drafts` (`sent`, `discarded`, `pending`)
+and `log_bytes`, `blob_bytes`, `browser_bytes` of everything now. `approved` and `denied` are the person's decisions in `audit.jsonl`; `timed_out`
+are approval cards that ended as `expired`; `asked` is the number of cards, or of decisions where that is more (an approval in a terminal has no
+card). Every value is a number but the bots' ids and the two ends of the window: no text of a message, no argument of a tool, no address of a page
+and no name of a secret is read into it (`src/metrics.rs`, with a test that says so).
+
+What a compaction removed is no longer counted, which matters only for more days than compaction keeps (30). The cost and tokens of a turn are not
+recorded by any harness adapter yet, so they are not in the summary.
+
+### One install: the release archives
+
+`scripts/package-nightherd` builds the app (`nightherd`) and the daemon (`nightherd-botd`) in release mode and packs both into
+`dist/nightherd-<version>-<os>-<arch>.tar.gz`, with `LICENSE`, `THIRD-PARTY-NOTICES`, an install script, and the archive's SHA-256 beside it
+(`.sha256`). `--universal` joins an Apple Silicon and an Intel build into one macOS app, `--target <triple>` builds for another target, and
+`--bin-dir <dir>` packs programs that are built already.
+
+| System | In the archive (`nightherd/`) | The install script |
+| --- | --- | --- |
+| Linux | `bin/nightherd`, `bin/nightherd-botd`, `nightherd.svg`, `install.sh` | both to `~/.local/bin`, with a launcher entry and the icon |
+| macOS | `Nightherd.app` with both programs in `Contents/MacOS`, `install.sh` | the app to `~/Applications`, signed ad hoc, and `~/.local/bin/nightherd` and `nightherd-botd` pointing into it |
+| Windows | `nightherd.exe`, `nightherd-botd.exe`, `nightherd.svg`, `install.ps1` | both to `%LOCALAPPDATA%\Programs\Nightherd`, which goes on the user's `PATH`, and a Start menu entry |
+
+These are the places where the window already looks for the daemon (`defaults/mods/bots/client.js`: the `PATH`, then `~/.local/bin`; on Windows a
+program is found beside the one that starts it), so nothing else has to be installed. The installers are `distribution/nightherd/install.sh` and
+`install.ps1`.
+
+`distribution/nightherd/nightherd-release.yml (copy to .github/workflows/nightherd-release.yml to enable)` runs the script on Linux x86_64, macOS (universal) and Windows x86_64 when a tag `v<version>` that
+matches `Cargo.toml` is pushed, checks each archive (both programs print their version, the notices are the repository's), and makes the GitHub
+release of that tag with the three archives and `SHA256SUMS`. A manual run only builds and keeps the archives with the run. It has no branch
+trigger: CI for pushes on Linux and Windows stays deferred. `release.yml` is upstream's own pipeline and is not changed.
+
+Limits: the macOS app is not notarized, so a download from a browser has to be let through once (`install.sh` clears the quarantine mark). The
+Windows archive and `install.ps1` are built, not run on a real Windows machine. The build is not a self-updating one (`HERDR_APP_RELEASE` is not
+set): a new version is installed by running the new archive's script.
+
+### In the window: Diagnostics
+
+The Diagnostics page of the bots mod (`defaults/mods/bots/diagnostics.js`, `{ page: "diagnostics" }`) shows the three commands above without a
+terminal. It asks nothing new of the daemon: it runs `nightherd-botd --json doctor`, `metrics --days 7` and, on a press, `compact`, through the
+same `client.js` as every page, so it also works while no daemon runs (the commands open the home themselves then).
+
+- **Health checks**: a line for each check of `doctor` with a pill (`OK`, `Warn`, `Fail`), its summary, and for what is not fine the detail and
+  the `fix` as the command to run. The count over them says how many passed, and **Re-run checks** asks again.
+- **Last 7 days**: `totals` as six numbers (turns with messages in and out, tool calls with subagent runs, approvals with how they were decided,
+  drafts, routine runs with failures, browser visits with screenshots and handovers) and a table of `bots[]` with each bot's turns, tool calls,
+  routine runs, browser visits, log size and browser profile size.
+- **Storage**: `log_bytes`, `blob_bytes` and `browser_bytes` now, and **Compact logs & clean attachments**, which runs `compact` (without
+  `--force`: files that are too new stay) and says how much was reclaimed, how many logs were compacted and how many files removed, and counts
+  again.
+
+The names of the checks are the page's own, by `id`, so that they follow the language; what the daemon found (`summary`, `detail`, `fix`) is
+shown as the daemon wrote it, in English. The banner for a missing daemon now points to the release's `install.sh` / `install.ps1` before
+`cargo install`.
+
+### English and Korean
+
+The bots mod and the web app are in English and Korean (design decision 14: follow the system's language, and add Korean). The daemon, its
+command line, what it writes into chats and the rest of the window stay in English.
+
+**The mod** (`defaults/mods/bots/i18n.js`). The English text is the key: `t("Send")` is "Send" in English and "보내기" in Korean, and
+`t("{n} failed", { n })` fills in what is in braces. The pages import it as `tr`, since `t` is the theme there. A key may end in `#context`
+where one English word needs two Korean ones; that end is never shown. A Korean text chooses its particle from the sound its value ends in:
+`{name:이/가}`, `{name:을/를}`, `{name:은/는}`, `{name:과/와}`, `{name:으로/로}` (for a Latin name or a number it is a guess from the last
+letters). The Korean texts are in `ko.js`, in one file for each area of the mod (`ko.core.js`, `ko.shell.js`, `ko.chat.js`, `ko.pages.js`,
+`ko.admin.js`). English needs no dictionary; a text without Korean is shown in English. Tables of words that are made before the language is
+known (`PAGES`, `WORDS`, `AUTONOMY` and the like) stay English and are translated where they are drawn.
+
+| | |
+| --- | --- |
+| `detectLocale({ env, pref, system, navigator })` | `"ko"` or `"en"`: `NIGHTHERD_LANG` first, then a saved choice of `ko` or `en`, then the system (`system`, `LC_ALL`, `LC_MESSAGES`, `LANG`, `navigator.language`; `C` and `POSIX` say nothing). Korean when the tag begins with `ko`, English for every other. |
+| `getLocale()`, `setLocale("auto" \| "ko" \| "en")` | the language in use, and the person's choice, which is kept |
+| `bind(store)`, `sync()` | where the choice is kept, and taking it from there before a drawing |
+| `systemLocale(exec, platform)`, `learn(exec, platform)` | asking the system once, and keeping the answer |
+
+A mod sees no environment, so `main.js` asks a program it starts: `sh -c 'printf … "$NIGHTHERD_LANG" "$LC_ALL" "$LC_MESSAGES" "$LANG"'`, on
+macOS followed by `defaults read -g AppleLocale` (an app started from the Finder has no `LANG`), on Windows PowerShell's `(Get-UICulture).Name`.
+The first line that says something is kept in the shared value `bots.lang.system`, and the person's choice in `bots.lang`; both are persisted
+by the app and live, so every copy of the mod in a layout (sidebar, head, page, panel) draws again in the new language when one of them
+changes it. The choice is made under Diagnostics → Language: System (auto), 한국어, English. A window that never asked draws its first
+frame in English and changes once the answer is there; after that the kept answer is used from the start. The hint inside a field that is
+already made keeps its language, so on a change `main.js` makes the sidebar and the pages that are not shown again (`speak`); the fields
+of the page that is shown and of the open chat change when the window is opened again.
+
+**The web app** (`web/app.js`) has a dictionary of its own, since it is one file built into the daemon: it follows `navigator.language`, has a
+language button whose choice is kept in the browser's `localStorage`, and sets the page's `lang`.
+
+Limits: the Windows query was not run on a real Windows machine. What the daemon itself writes (errors, the findings of `doctor`, notices in a
+chat, texts of messengers) is English in both languages. A routine made from a template is saved with the template's name and prompt in
+the language in use (`localized` in `automations.js`), and one that was added in either language counts as added (`added`). Dates and
+numbers are not formatted by locale.
+
 ## Roadmap
 
 | Phase | Goal |
@@ -4727,6 +4947,8 @@ a page; `src/review.rs` (unit) the decisions.
 | **24** | Routines that bots make, with the window's tab, form and chat card: cron in the person's own time zone, `@every`, once at a time, and events from outside through an inbox that keeps each once and gathers them. A routine has an end or none, is quiet and in a session of its own unless said otherwise, reports where it was told to, and is paused after three failures in a row. A bot makes and changes its own routines when the person asks (`create_routine`, `change_routine`), with a card in the chat, and never from a run; a run has no standing permission to send or change anything. |
 | **25** | Remote access: a gateway that is off until the person turns it on and listens only on this machine, a private network or a tailnet; devices paired with a one-time code and a token of their own, revoked one by one; a fixed list of what a device may ask, with secrets and permissions left to the desktop; signed webhooks that begin routines; read cursors; a responsive web app (`web/`) built into the daemon; and the Remote page of the window for all of it. |
 | **26** | Messengers: Telegram by the Bot API beside Slack; files, edits, deletes and reactions from outside; what was missed while the daemon was off, fetched or told; every turn from outside held at `ask` with its cards in the person's own chat, also for owners and for bots at `edits` or `auto`; and routines that report to a channel (`channel:<link>`). |
+| **27** | A browser for each bot, with a handover to the person where only they can go on. |
+| **28** | Finish: logs that are compacted and files that are cleaned up, coming back after a restart, starting at login and staying awake on Windows, cloud work that keeps its report from the repository, `doctor` and `metrics` with a Diagnostics page for them in the window, release archives on GitHub Releases that install the app and the daemon together, and the bots mod and the web app in English and Korean, following the system's language. |
 
-`nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
+`nightherd-botd` is a program of its own that has to be installed: a release archive installs it with the app. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.

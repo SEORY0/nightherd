@@ -751,7 +751,7 @@ fn how_far_a_bot_goes_and_the_look_at_everything_from_the_command_line() {
     text(home, &["settings", "set", "coding-agent", "grok"]);
     text(home, &["settings", "set", "coding-autonomy", "edits"]);
     let shown = text(home, &["settings", "set", "projects", dir, "/nowhere"]);
-    assert!(shown.ends_with(&format!("primary: ada\ncoding-agent: grok\nprojects: {dir}\n          /nowhere\ncoding-autonomy: edits\ncoding-packs: none\ncoding-cloud: off\nsubagents: auto\nembedder: none (search goes by words)\nsummaries: on\n")), "{shown}");
+    assert!(shown.ends_with(&format!("primary: ada\ncoding-agent: grok\nprojects: {dir}\n          /nowhere\ncoding-autonomy: edits\ncoding-packs: none\ncoding-cloud: off\ncoding-cloud-public: none\nsubagents: auto\nembedder: none (search goes by words)\nsummaries: on\n")), "{shown}");
     // How the jobs that bots hand over run (Phase 23).
     assert!(text(home, &["settings", "set", "subagents", "terminal"]).contains("\nsubagents: terminal\n"));
     assert_eq!(json(home, &["settings", "set", "subagents", "sometimes"])["code"], "invalid");
@@ -1453,4 +1453,35 @@ fn the_rules_of_the_safety_review_from_the_command_line() {
     assert_eq!(json(home, &["review", "rules"])["rules"].as_array().unwrap().len(), 1);
     let record = text(home, &["audit"]);
     assert!(record.contains("permission\tcreated\treview rule ") && record.contains("permission\tdeleted\treview rule "), "{record}");
+}
+
+/// `compact` shortens logs and removes the files that nothing names, and
+/// says what came of it.
+#[test]
+fn logs_are_compacted_from_the_command_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    text(home, &["bot", "create", "ada"]);
+    for n in 0..3 {
+        text(home, &["send", "ada", &format!("message {n}")]);
+    }
+    let lost = home.join("lost.txt");
+    std::fs::write(&lost, "never sent").unwrap();
+    let added = json(home, &["blob", "add", lost.to_str().unwrap()]);
+    assert!(added["blob"]["id"].is_string(), "{added}");
+
+    // Nothing is long or old enough by itself.
+    let said = text(home, &["compact"]);
+    assert!(said.contains("no log needed compacting") && said.contains("too new"), "{said}");
+    let unknown = json(home, &["compact", "--bot", "nobody"]);
+    assert_eq!(unknown["ok"], false, "{unknown}");
+
+    let forced = json(home, &["compact", "--bot", "ada", "--force"]);
+    assert_eq!((&forced["forced"], &forced["reclaimed_files"]), (&json!(true), &json!(1)), "{forced}");
+    assert!(forced["logs"].as_array().unwrap().iter().all(|log| log["id"] == "ada"), "{forced}");
+    // What waits for the bot is all there still.
+    let queue = json(home, &["queue", "list", "--bot", "ada"]);
+    assert_eq!(queue["messages"].as_array().unwrap().len(), 3, "{queue}");
+    let said = text(home, &["compact", "--force"]);
+    assert!(said.contains("no files of chats to remove") && said.contains("reclaimed: "), "{said}");
 }

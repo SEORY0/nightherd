@@ -2,7 +2,7 @@
 // copies of this mod that show together: they draw from the same look, so that
 // the daemon is asked once and not by each of them.
 
-import { browserOf, downloadsOf } from "./browser.js";
+import { browserOf, downloadsOf, nextEpoch, sameEpoch } from "./browser.js";
 import { said } from "./timeline.js";
 
 const NOTHING = { bots: [], rooms: [], routines: [], tasks: [], connections: [], waiting: [], outgoing: [], approvals: [], problems: [], settings: null, autostart: null, agents: [], library: null, harnesses: null, marks: null, drafts: null };
@@ -148,15 +148,29 @@ export function lookout() {
 
     /** What is known of a bot's browser: nothing before the first look or event. */
     browser(bot) {
-      if (!this.browsers.has(bot)) this.browsers.set(bot, { browser: browserOf(null), downloads: [], viewport: null, at: 0, known: false });
+      if (!this.browsers.has(bot)) this.browsers.set(bot, { browser: browserOf(null), downloads: [], viewport: null, at: 0, known: false, epoch: 0 });
       return this.browsers.get(bot);
+    },
+
+    /**
+     * Something happened to a bot's browser that an answer asked for earlier cannot know of: an event told of it, or the
+     * person did something there. The count only grows. `browse` drops what `browser status` answers when the count is
+     * no longer the one it began with, and what is known is asked for again.
+     */
+    moved(bot) {
+      const one = this.browser(bot);
+      one.epoch = nextEpoch(one.epoch);
+      one.stale = true;
+      return one.epoch;
     },
 
     /** What an event says of a bot's browser: where it is now, and whether it waits for the person. Others are nothing to it. */
     browsed(event) {
       if (event?.type !== "browser" || typeof event.bot !== "string" || !event.bot) return false;
       const one = this.browser(event.bot);
-      Object.assign(one, { browser: browserOf(event.browser), known: true, stale: true });
+      // A look that is under way began before this, and must not undo it.
+      this.moved(event.bot);
+      Object.assign(one, { browser: browserOf(event.browser), known: true });
       // Another page may be of another size, and one that is closed has none.
       if (!one.browser.handover) one.viewport = null;
       this.version++;
@@ -166,22 +180,28 @@ export function lookout() {
     /** Asks how a bot's browser is and what it downloaded, unless that was just asked. True when it says something else than before. */
     async browse(botd, bot, { now = Date.now(), within = 2500 } = {}) {
       const one = this.browser(bot);
-      // Another copy is asking just now: its answer is this one's too.
-      if (one.asking) return one.asking;
+      // Another copy is asking just now: its answer is this one's too, unless something happened to the browser meanwhile.
+      if (one.asking) {
+        const said = await one.asking;
+        return one.stale ? this.browse(botd, bot, { now, within }) : said;
+      }
       if (!one.stale && now - one.at < within) return false;
       Object.assign(one, { at: now, stale: false });
-      const was = JSON.stringify([one.browser, one.downloads]);
-      one.asking = (async () => {
+      const was = JSON.stringify([one.browser, one.downloads]), began = one.epoch;
+      const asking = (async () => {
         // A daemon from before there were browsers has none to tell of.
         const [status, files] = await Promise.all([botd(["browser", "status", bot]).catch(() => null), botd(["browser", "downloads", bot]).catch(() => null)]);
-        if (status) Object.assign(one, { browser: browserOf(status.browser), known: true });
+        // An event, or what the person did there, came while this was on its way: that is newer than this answer, which
+        // would take a handover that began meanwhile off its card. It is dropped, and the next look asks again.
+        if (status && sameEpoch(began, one.epoch)) Object.assign(one, { browser: browserOf(status.browser), known: true });
         if (files) one.downloads = downloadsOf(files.downloads);
         if (!one.browser.handover) one.viewport = null;
         if (JSON.stringify([one.browser, one.downloads]) === was) return false;
         this.version++;
         return true;
       })();
-      try { return await one.asking; } finally { one.asking = null; }
+      one.asking = asking;
+      try { return await asking; } finally { if (one.asking === asking) one.asking = null; }
     },
 
     /** Whether somebody should look: it has been a while, less so with work under way. */

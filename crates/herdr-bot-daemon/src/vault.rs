@@ -139,6 +139,22 @@ impl Vault {
         Ok(*self.backend.get_or_init(|| backend))
     }
 
+    /// Where the secrets are, if that is decided or said already. Nothing is
+    /// asked of the system and nothing is written: for `doctor`, which only looks.
+    pub fn peek(&self) -> Option<Backend> {
+        if let Some(backend) = self.backend.get() {
+            return Some(*backend);
+        }
+        match self.choice {
+            Choice::Only(backend) => Some(backend),
+            Choice::Auto => {
+                let said = std::env::var(BACKEND_VARIABLE).ok().filter(|said| !said.is_empty());
+                let remembered = || fs::read_to_string(self.dir.join("backend")).ok();
+                said.or_else(remembered).and_then(|word| Backend::parse(&word))
+            }
+        }
+    }
+
     fn choose(&self) -> io::Result<Backend> {
         if let Some(said) = std::env::var(BACKEND_VARIABLE)
             .ok()

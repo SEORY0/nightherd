@@ -6,6 +6,8 @@
 // that begins later, builds the whole view again for each frame: only one at work has loops. The
 // others make a short move now and then, when the view is drawn anyway.
 
+import { tr } from "./i18n.js";
+
 // In hundredths of a character's size: where the middle between its eyes is, and how
 // far they go from there to a side and up or down.
 const SHAPES = {
@@ -205,16 +207,16 @@ const another = (names, now) => { const rest = names.filter((name) => name !== n
 function choices(ui, t, id, bot, choose, under) {
   const { div, h_flex, v_flex } = ui, shape = shapeOf(bot), color = paintOf(bot);
   const press = (el, name, change) => el.flex_none().cursor_pointer().role("button").accessibility_label(name).tooltip(name).on_click((_e, cx) => choose(change(), cx));
-  const shapes = SHAPE_NAMES.map((name) => press(h_flex().id(`${id}-${name}`), name, () => ({ shape: name })).size(42).rounded(11).items_center().justify_center()
+  const shapes = SHAPE_NAMES.map((name) => press(h_flex().id(`${id}-${name}`), tr(name + "#shape"), () => ({ shape: name })).size(42).rounded(11).items_center().justify_center()
     .when(name === shape, (el) => el.bg(t.selected)).when(name !== shape, (el) => el.hover((s) => s.bg(t.hover)))
     .child(character(ui, t, { shape: name, color }, "idle", 28, under, false)));
-  const colors = COLOR_NAMES.map((name) => press(div().id(`${id}-${name}`), name, () => ({ color: name })).size(20).rounded(10).border_2().border_color(name === color ? t.foreground : "#00000000").when(name === color, (el) => el.p(2))
+  const colors = COLOR_NAMES.map((name) => press(div().id(`${id}-${name}`), tr(name + "#color"), () => ({ color: name })).size(20).rounded(10).border_2().border_color(name === color ? t.foreground : "#00000000").when(name === color, (el) => el.p(2))
     .child(div().size_full().rounded(10).bg(bodyOn(COLORS[name][0], under))));
   return v_flex().flex_none().w(252).gap(8)
     .child(h_flex().flex_wrap().children(shapes))
     .child(h_flex().px(2).justify_between().children(colors))
-    .child(press(h_flex().id(`${id}-surprise`), "Surprise me", () => ({ shape: another(SHAPE_NAMES, shape), color: another(COLOR_NAMES, color) }))
-      .h(28).mt(2).rounded(14).items_center().justify_center().bg(t.hover).text_size(12.5).text_color(t.muted).hover((s) => s.bg(t.selected).text_color(t.foreground)).child("Surprise me"));
+    .child(press(h_flex().id(`${id}-surprise`), tr("Surprise me"), () => ({ shape: another(SHAPE_NAMES, shape), color: another(COLOR_NAMES, color) }))
+      .h(28).mt(2).rounded(14).items_center().justify_center().bg(t.hover).text_size(12.5).text_color(t.muted).hover((s) => s.bg(t.selected).text_color(t.foreground)).child(tr("Surprise me")));
 }
 
 /** For a bot that is still to be made: how it will look, and beside it what to choose from. */
@@ -251,7 +253,7 @@ export function picker(host, ui, t, bot, word, size, under) {
     });
   };
   // It lies where a press can move the window.
-  const trigger = div().id(id).flex_none().cursor_pointer().role("button").accessibility_label(`Change how ${bot.name} looks`).tooltip("Change how it looks").on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => {
+  const trigger = div().id(id).flex_none().cursor_pointer().role("button").accessibility_label(tr("Change how {name} looks", { name: bot.name })).tooltip(tr("Change how it looks")).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => {
     // The press that closed it was on the picture.
     if (menus.closed?.id === id && Date.now() - menus.closed.at < 250) return;
     menus.open = menus.open === id ? null : id;

@@ -1225,6 +1225,17 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   (`nightherd-botd settings set primary|coding-agent|projects|coding-autonomy`, or behind that gear).
   Once the person allows it (`settings set coding-cloud on`), bots can also send such work to a cloud session of
   Claude Code, which goes on while the machine is off (`nightherd-botd task start <job> --bot <bot> --cloud --cwd <folder>`).
+  That is experimental, off by default, and only for private repositories unless the person names a public one
+  (`settings set coding-cloud-public <owner>/<repo>`). `nightherd-botd compact [--bot <bot>] [--force]` shortens logs
+  that grew long and removes files of chats that nothing names any more; the daemon also does so by itself.
+  `nightherd-botd doctor` checks everything the bots need (the daemon, the home, herdr-core, the harnesses, the browser,
+  the vault, the disk, autostart, remote access, channels and connectors, the bots) and says what to do about what is
+  wrong, also without a daemon; `nightherd-botd metrics [--days N]` says how much each bot was used, in counts and sizes
+  only. Both are the person's alone, and `--json` gives either to a program.
+  The Diagnostics page of the Bots view shows all three: the checks with what to do about each, the last week in
+  numbers, and a button that compacts. The Bots view is in English and Korean: it follows the system's language,
+  the person chooses one under Diagnostics → Language (the shared value `bots.lang`: `"auto"`, `"ko"` or `"en"`),
+  and `NIGHTHERD_LANG=ko|en` goes before both.
   Skills come with the app in packs (`core`, `everyday`, `grok-build`, `pstack`; `nightherd-botd library list`): the person
   switches them on for a bot in the Library beside its chat (`bot update <bot> --packs`), and for coding work with
   `settings set coding-packs`. Every bot begins with `core` (writing for the person to send, remembering and finding
@@ -1483,7 +1494,7 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   A bot is drawn as a shape in a color whose eyes show what it is at. Clicking the picture beside its chat changes
   both, as does `bot update <bot> --shape star --color red` (the shapes are in the mod's `shapes/`).
   In another layout the palette's Bots and `mod.open {"name": "bots"}` open the
-  same as a dialog, or take a block with props `{bot}`, `{room}` or `{page: "home" | "automations" | "connectors" | "safety" | "remote" | "search"}`
+  same as a dialog, or take a block with props `{bot}`, `{room}` or `{page: "home" | "automations" | "connectors" | "safety" | "remote" | "search" | "diagnostics"}`
   (`{page: "connectors", plugin: "<id>"}` opens that app).
   `{part}` draws one part of the default layout and relies on its node ids, so
   to arrange these otherwise, clone that layout.

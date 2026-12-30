@@ -26,6 +26,7 @@ mod harness;
 mod library;
 mod mcp;
 mod memory;
+mod observe;
 mod remote;
 mod channels;
 mod routines;
@@ -459,7 +460,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
         out(&HELP.replace(
             "%MORE%",
             &format!(
-                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
                 chat::HELP,
                 choices::HELP,
                 approvals::HELP,
@@ -474,7 +475,8 @@ fn run(mut args: Vec<String>) -> Result<()> {
                 channels::HELP,
                 remote::HELP,
                 browser::HELP,
-                background::HELP
+                background::HELP,
+                observe::HELP
             ),
         ));
         return Ok(());
@@ -596,6 +598,9 @@ fn run(mut args: Vec<String>) -> Result<()> {
         ("activity", _) => background::activity(context, args),
         ("settings", _) => background::settings(context, &action, args),
         ("autostart", _) => background::autostart(context, &action, args),
+        ("compact", _) => background::compact(context, args),
+        ("doctor", _) => observe::doctor(context, args),
+        ("metrics", _) => observe::metrics(context, args),
         ("remote", _) => remote::run(context, &action, args),
         ("webhook", _) => remote::webhook(context, &action, args),
         ("browser", _) => browser::run(context, &action, args),

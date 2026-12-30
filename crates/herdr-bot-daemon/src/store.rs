@@ -12,6 +12,10 @@
 //! in `<home>/.state/tasks` (see `tasks`), routines in `<home>/.state/routines`
 //! (see `routines`).
 //!
+//! A log that grew long loses its oldest lines (see `compact`): its first
+//! line is then a marker with what replaying them gave, so that the lines
+//! after it mean what they meant before.
+//!
 //! One process owns the store at a time (`.state/lock`).
 
 use serde::{Deserialize, Serialize};
@@ -24,6 +28,7 @@ use std::sync::Arc;
 
 use crate::blobs::{Attachment, Blobs, MAX_ATTACHMENTS};
 use crate::changes::Changes;
+use crate::compact::{self, MAX_CARRIED_KEYS, Policy, Trimmed};
 use crate::channels::store::{Channels, Reader};
 use crate::drafts::Drafts;
 use crate::files::{FileLock, append_line, read_lines, write_atomic};
@@ -294,6 +299,126 @@ pub struct HistoryEntry {
     pub message: Message,
 }
 
+/// The first line of a log whose oldest lines went (see `compact`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Marker {
+    /// The `seq` of the last line that went: the next line goes on from it.
+    seq: u64,
+    at: String,
+    compacted: Carried,
+}
+
+/// What replaying the lines that went gave, as far as the lines after them
+/// need it, and what is still known of the messages that went with them.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Carried {
+    /// How many lines and messages went, over all compactions.
+    #[serde(default)]
+    lines: u64,
+    #[serde(default)]
+    messages: u64,
+    /// From when to when they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    through_at: Option<String>,
+    /// [`Turns`] as it stood.
+    #[serde(default)]
+    delivered: u32,
+    #[serde(default)]
+    replied: u32,
+    #[serde(default)]
+    reflecting: bool,
+    #[serde(default)]
+    turn_over: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asked: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last: Option<SaidLine>,
+    /// Ids of what this bot wrote to others, as far as those messages are still kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sent: Vec<String>,
+    /// Ids of what this bot answered: the newest [`MAX_CARRIED_KEYS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    replies: Vec<String>,
+    /// Questions of this bot whose answers it was given, as far as the questions are still kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    told: Vec<String>,
+    /// The messages that went, without their words: the newest [`MAX_CARRIED_KEYS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    keys: Vec<Gone>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SaidLine {
+    from: String,
+    kind: Kind,
+    text: String,
+    #[serde(default)]
+    failed: bool,
+    at: String,
+}
+
+/// A message whose lines went with a compaction: enough of it to know one
+/// that is sent again under the same id or key for a repeat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Gone {
+    id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_id: Option<String>,
+    kind: Kind,
+    from: String,
+    state: State,
+    at: String,
+}
+
+impl Gone {
+    /// The message as far as it is still known: without its words.
+    fn message(&self, bot: &str) -> Message {
+        Message {
+            client_id: self.client_id.clone(),
+            state: self.state,
+            created_at: self.at.clone(),
+            updated_at: self.at.clone(),
+            ..Message::new(self.id.clone(), self.kind, self.from.clone(), bot.to_owned(), String::new(), 0)
+        }
+    }
+}
+
+/// One line of a log.
+enum LogLine {
+    Entry(Box<HistoryEntry>),
+    Marker(Box<Marker>),
+}
+
+fn log_line(raw: &[u8]) -> serde_json::Result<LogLine> {
+    match serde_json::from_slice::<HistoryEntry>(raw) {
+        Ok(entry) => Ok(LogLine::Entry(Box::new(entry))),
+        // What is neither is refused as a line of the log.
+        Err(e) => serde_json::from_slice::<Marker>(raw).map(|marker| LogLine::Marker(Box::new(marker))).map_err(|_| e),
+    }
+}
+
+/// What a line of a log is about, for telling which lines belong together:
+/// the message (`m`), what the bot sent (`s`) or what it answered (`r`). An
+/// answer that names the message it answers is about that one too, and the
+/// person's pick is about the question it answers.
+fn line_keys(entry: &HistoryEntry) -> Vec<(char, String)> {
+    let message = &entry.message;
+    let named = message.client_id.as_deref();
+    match entry.event {
+        Event::Sent => vec![('s', message.message_id.clone())],
+        Event::Replied => {
+            let answered = named.and_then(|key| key.split_once(':')).map(|(_, id)| id).filter(|id| !id.is_empty());
+            [('r', message.message_id.clone())].into_iter().chain(answered.map(|id| ('m', id.to_owned()))).collect()
+        }
+        _ => {
+            let asked = named.filter(|_| message.kind == Kind::Choice);
+            [('m', message.message_id.clone())].into_iter().chain(asked.map(|id| ('r', id.to_owned()))).collect()
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct NewMessage {
     pub bot: String,
@@ -362,6 +487,10 @@ struct Log {
     unnamed: bool,
     answers: HashMap<String, Answer>,
     last: Option<Said>,
+    /// Messages whose lines went with a compaction, oldest first.
+    gone: Vec<Gone>,
+    /// What the log's marker says of the part that went, if it was compacted.
+    carried: Option<Carried>,
 }
 
 /// What began a turn, by the mark in what was typed (see [`mark`]).
@@ -524,7 +653,8 @@ impl Store {
             let mut was: HashMap<String, Was> = HashMap::new();
             let mut open: Vec<String> = Vec::new();
             let caught = read_lines(&self.path(bot), |line| {
-                let entry: HistoryEntry = serde_json::from_slice(line)?;
+                // The marker of a compaction is of lines that were mirrored long ago.
+                let LogLine::Entry(entry) = log_line(line)? else { return Ok(()) };
                 let message = &entry.message;
                 if entry.seq > mirrored
                     && let Err(e) = self.timeline.mirror(bot, &entry, was.get(&message.message_id), &open, &Shows::Bubble, None, None)
@@ -602,7 +732,13 @@ impl Store {
         let mut worded: HashSet<String> = HashSet::new();
         let mut left: Vec<String> = Vec::new();
         read_lines(&self.path(bot), |line| {
-            let entry: HistoryEntry = serde_json::from_slice(line)?;
+            let entry = match log_line(line)? {
+                LogLine::Entry(entry) => *entry,
+                LogLine::Marker(marker) => {
+                    log.carry(*marker);
+                    return Ok(());
+                }
+            };
             let message = &entry.message;
             if entry.event == Event::Deleted && worded.contains(&message.message_id) {
                 left.push(message.message_id.clone());
@@ -759,6 +895,16 @@ impl Store {
                 || (new.client_id.is_some()
                     && (&new.client_id, new.kind, &new.from) == (&m.client_id, m.kind, &m.from))
         });
+        // One whose lines went with a compaction is still a repeat. What it said is gone, and it is not noted again.
+        let gone = self.logs.get(&new.bot).filter(|_| known.is_none()).and_then(|log| {
+            log.gone.iter().rfind(|gone| {
+                new.message_id.as_ref() == Some(&gone.id)
+                    || (new.client_id.is_some() && (&new.client_id, new.kind, &new.from) == (&gone.client_id, gone.kind, &gone.from))
+            })
+        });
+        if let Some(gone) = gone {
+            return Ok((gone.message(&new.bot), true));
+        }
         let (message, duplicate) = match known {
             Some(message) => (message.clone(), true),
             None => {
@@ -1305,6 +1451,211 @@ impl Store {
         Ok(entries)
     }
 
+    /// What the marker of a bot's log says of the part that went with
+    /// compactions: how many lines and messages, and from when to when. None
+    /// for a log that never was compacted.
+    pub fn compacted(&self, bot: &str) -> Option<serde_json::Value> {
+        let carried = self.logs.get(bot)?.carried.as_ref()?;
+        Some(serde_json::json!({ "lines": carried.lines, "messages": carried.messages, "first_at": carried.first_at, "through_at": carried.through_at }))
+    }
+
+    /// Makes a bot's log shorter (see `compact`): its oldest lines go, as
+    /// far as they are older than the policy keeps and nothing after them,
+    /// and nothing that still waits, is about the same message. A marker in
+    /// their place carries what replaying them gave. With `force` also a log
+    /// that is not over the policy's limits. None when nothing could go.
+    pub fn compact_log(&mut self, bot: &str, now: u64, policy: &Policy, force: bool) -> io::Result<Option<Trimmed>> {
+        let path = self.path(bot);
+        let Some(log) = self.logs.get(bot) else { return Ok(None) };
+        if !path.exists() || !(force || compact::over(&path, policy)) {
+            return Ok(None);
+        }
+        let (bytes_before, lines_before) = compact::measure(&path)?;
+        let mut lines: Vec<(Vec<u8>, Option<LogLine>)> = Vec::new();
+        read_lines(&path, |raw| {
+            // A line that cannot be read is skipped by every reader: it goes with the lines around it.
+            lines.push((raw.to_vec(), log_line(raw).ok()));
+            Ok(())
+        })?;
+        // From the first to the last line that each message, and each thing the bot sent or answered, has.
+        let mut spans: HashMap<(char, String), (usize, usize)> = HashMap::new();
+        for (place, (_, line)) in lines.iter().enumerate() {
+            let Some(LogLine::Entry(entry)) = line else { continue };
+            for key in line_keys(entry) {
+                spans.entry(key).or_insert((place, place)).1 = place;
+            }
+        }
+        // What still matters however old it is: what waits, what the turn under way is about, and questions
+        // of other bots that were not told their answer yet.
+        let mut needed: HashSet<(char, String)> = HashSet::new();
+        let message = |id: &str| ('m', id.to_owned());
+        needed.extend(log.messages.iter().filter(|m| matches!(m.state, State::Queued | State::Delivering)).map(|m| message(&m.message_id)));
+        needed.extend(log.asked.as_deref().map(message));
+        needed.extend(log.turn.as_ref().and_then(|turn| turn.message_id.as_deref()).map(message));
+        needed.extend(log.open.iter().map(|(asked, _)| ('r', asked.message_id.clone())));
+        needed.extend(log.typed().max_by_key(|m| &m.updated_at).map(|m| message(&m.message_id)));
+        needed.extend(log.typed().filter(|m| m.kind != Kind::Notice).max_by_key(|m| &m.updated_at).map(|m| message(&m.message_id)));
+        let untold = |m: &&Message| m.kind == Kind::Question && !self.logs.get(&m.from).is_some_and(|asker| asker.told.contains(&m.message_id));
+        needed.extend(log.messages.iter().filter(untold).map(|m| message(&m.message_id)));
+
+        // Up to where lines are old enough, and are not among the newest.
+        let cutoff = now.saturating_sub(policy.keep_ms);
+        let recent = |line: &Option<LogLine>| match line {
+            Some(LogLine::Entry(entry)) => time::parse(&entry.at).is_none_or(|at| at >= cutoff),
+            _ => false,
+        };
+        let by_age = lines.iter().position(|(_, line)| recent(line)).unwrap_or(lines.len());
+        let mut newest: HashSet<&(char, String)> = HashSet::new();
+        let mut by_count = 0;
+        for (place, (_, line)) in lines.iter().enumerate().rev() {
+            let Some(LogLine::Entry(entry)) = line else { continue };
+            if let Some((key, _)) = spans.get_key_value(&line_keys(entry)[0]) {
+                newest.insert(key);
+            }
+            if newest.len() >= policy.keep_entries {
+                by_count = place;
+                break;
+            }
+        }
+        let mut cut = by_age.min(by_count);
+        // Nothing is cut in two: a message with a line after the cut stays whole, and so does what is needed.
+        loop {
+            let held = spans.iter().filter(|(key, (first, last))| *first < cut && (*last >= cut || needed.contains(*key)));
+            let Some(first) = held.map(|(_, (first, _))| *first).min() else { break };
+            cut = first;
+        }
+        let going = lines[..cut].iter().filter(|(_, line)| matches!(line, Some(LogLine::Entry(_)))).count();
+        if going == 0 {
+            return Ok(None);
+        }
+
+        // What replaying the part that goes gives: the marker carries it.
+        let mut before = Log::default();
+        let (mut sent, mut replies, mut told): (Vec<String>, Vec<String>, Vec<String>) = Default::default();
+        let (mut first_at, mut through_at, mut seq) = (None, None, 0);
+        for (_, line) in lines.drain(..cut) {
+            match line {
+                Some(LogLine::Marker(marker)) => {
+                    let carried = &marker.compacted;
+                    sent.extend(carried.sent.iter().cloned());
+                    replies.extend(carried.replies.iter().cloned());
+                    told.extend(carried.told.iter().cloned());
+                    first_at = carried.first_at.clone();
+                    seq = seq.max(marker.seq);
+                    before.carry(*marker);
+                }
+                Some(LogLine::Entry(entry)) => {
+                    let id = entry.message.message_id.clone();
+                    match (entry.event, entry.message.kind) {
+                        (Event::Sent, _) => sent.push(id),
+                        (Event::Replied, _) => replies.push(id),
+                        (Event::Queued, Kind::Answer) => told.extend(entry.message.client_id.clone()),
+                        _ => {}
+                    }
+                    first_at = first_at.or_else(|| Some(entry.at.clone()));
+                    through_at = Some(entry.at.clone());
+                    seq = seq.max(entry.seq);
+                    before.apply(bot, *entry);
+                }
+                None => {}
+            }
+        }
+        // Only as long as the message at the other end is kept: then it can come up again.
+        let kept = |kind: Option<Kind>| -> HashSet<&str> {
+            let all = self.logs.values().flat_map(|log| log.messages.iter());
+            all.filter(|m| kind.is_none_or(|kind| m.kind == kind)).map(|m| m.message_id.as_str()).collect()
+        };
+        let (messages, questions) = (kept(None), kept(Some(Kind::Question)));
+        sent.retain(|id| messages.contains(id.as_str()));
+        told.retain(|id| questions.contains(id.as_str()));
+        let was = before.carried.take().unwrap_or_default();
+        let mut keys = std::mem::take(&mut before.gone);
+        let went: HashSet<String> = before.messages.iter().map(|m| m.message_id.clone()).collect();
+        keys.extend(before.messages.iter().map(|m| Gone {
+            id: m.message_id.clone(),
+            client_id: m.client_id.clone(),
+            kind: m.kind,
+            from: m.from.clone(),
+            state: m.state,
+            at: m.created_at.clone(),
+        }));
+        let trimmed = went.len() as u64;
+        let carried = Carried {
+            lines: was.lines + going as u64,
+            messages: was.messages + trimmed,
+            first_at,
+            through_at: through_at.or(was.through_at),
+            delivered: before.turns.delivered,
+            replied: before.turns.replied,
+            reflecting: before.turns.reflecting,
+            turn_over: before.turn_over,
+            asked: before.asked.clone(),
+            last: before.last.as_ref().map(|last| SaidLine { from: last.from.clone(), kind: last.kind, text: last.text.clone(), failed: last.failed, at: last.at.clone() }),
+            sent: compact::newest(sent, MAX_CARRIED_KEYS),
+            replies: compact::newest(replies, MAX_CARRIED_KEYS),
+            told: compact::newest(told, MAX_CARRIED_KEYS),
+            keys: compact::newest(keys, MAX_CARRIED_KEYS),
+        };
+        let marker = Marker { seq, at: time::rfc3339(now), compacted: carried.clone() };
+        let mut text = serde_json::to_vec(&marker)?;
+        text.push(b'\n');
+        for (raw, _) in &lines {
+            text.extend_from_slice(raw);
+        }
+        write_atomic(&path, &text)?;
+        // The log in memory keeps what is not on record (the turn under way), so it is changed, not read again.
+        let log = self.logs.get_mut(bot).expect("looked up above");
+        log.messages.retain(|m| !went.contains(&m.message_id));
+        log.answers.retain(|id, _| !went.contains(id));
+        log.gone = carried.keys.clone();
+        log.carried = Some(carried);
+        Ok(Some(Trimmed {
+            log: "messages",
+            id: bot.to_owned(),
+            bytes_before,
+            bytes_after: text.len() as u64,
+            lines_before,
+            lines_after: lines.len() as u64 + 1,
+            trimmed,
+        }))
+    }
+
+    /// Compacts the logs and timelines of all bots and rooms, or of `only`
+    /// this bot, and returns what each came to, with what could not be done.
+    /// One file that fails does not keep the others from being looked at.
+    pub fn compact(&mut self, only: Option<&str>, now: u64, policy: &Policy, force: bool) -> (Vec<Trimmed>, Vec<String>) {
+        let (mut done, mut failed) = (Vec::new(), Vec::new());
+        let mut note = |what: String, came: io::Result<Option<Trimmed>>| match came {
+            Ok(trimmed) => done.extend(trimmed),
+            Err(e) => failed.push(format!("{what}: {e}")),
+        };
+        let bots: Vec<String> = self.logs.keys().filter(|bot| only.is_none_or(|only| only == *bot)).cloned().collect();
+        for bot in &bots {
+            note(format!("the log of {bot}"), self.compact_log(bot, now, policy, force));
+        }
+        // A bot may have a timeline without a log: one that only ever was told things by the daemon.
+        let chats: HashSet<String> = bots.into_iter().chain(only.map(str::to_owned)).collect();
+        let chats = match only {
+            Some(_) => chats,
+            None => chats.into_iter().chain(registry::list(&self.home).map(|(bots, _)| bots.into_iter().map(|bot| bot.id).collect::<Vec<_>>()).unwrap_or_default()).collect(),
+        };
+        for bot in chats {
+            let conv = bot_conv(&bot);
+            note(format!("the timeline of {bot}"), self.timeline.compact(&conv, now, policy, force));
+        }
+        if only.is_none() {
+            let rooms: Vec<String> = self.rooms.list().map(|room| room.id.clone()).collect();
+            // A room's message stays as long as a bot's log has what was made of it.
+            let logs = &self.logs;
+            let kept = |bot: &str, delivery: &str| logs.get(bot).is_some_and(|log| log.messages.iter().any(|m| m.message_id == delivery));
+            for room in rooms {
+                note(format!("the transcript of the room {room}"), self.rooms.compact(&room, now, policy, force, &kept));
+                note(format!("the timeline of the room {room}"), self.timeline.compact(&room_conv(&room), now, policy, force));
+            }
+        }
+        (done, failed)
+    }
+
     /// Before an id is used again: drops what a deletion that failed halfway left of it.
     pub fn finish_deletion(&mut self, bot: &str, now: u64) -> io::Result<()> {
         // A log beside a live bot is that bot's own, whatever is in the trash.
@@ -1384,6 +1735,21 @@ impl Store {
 }
 
 impl Log {
+    /// Takes up what the marker of a compaction carries of the lines that went.
+    fn carry(&mut self, marker: Marker) {
+        let carried = marker.compacted;
+        self.next_seq = self.next_seq.max(marker.seq + 1);
+        self.turns = Turns { delivered: carried.delivered, replied: carried.replied, reflecting: carried.reflecting };
+        self.turn_over = carried.turn_over;
+        self.asked = carried.asked.clone();
+        self.last = carried.last.as_ref().map(|last| Said { from: last.from.clone(), kind: last.kind, text: last.text.clone(), failed: last.failed, at: last.at.clone() });
+        self.sent.extend(carried.sent.iter().cloned());
+        self.replies.extend(carried.replies.iter().cloned());
+        self.told.extend(carried.told.iter().cloned());
+        self.gone = carried.keys.clone();
+        self.carried = Some(carried);
+    }
+
     /// What the bot has read, and what is being typed in: its turn may begin
     /// before core says that all of it is there.
     fn typed(&self) -> impl Iterator<Item = &Message> {
@@ -1914,4 +2280,132 @@ mod tests {
         assert!(store.enqueue(message("ok", Some("")), 1).is_err());
         assert!(store.messages("a").is_empty());
     }
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+    const THEN: u64 = 1_700_000_000_000;
+
+    fn policy(keep_entries: usize) -> Policy {
+        Policy { keep_entries, keep_ms: 30 * DAY, ..Policy::default() }
+    }
+
+    /// One message of the person that the bot read and answered, at `at`.
+    fn turn(store: &mut Store, text: &str, key: &str, at: u64) -> String {
+        let (m, _) = store.enqueue(message(text, Some(key)), at).unwrap();
+        store.change("a", &m.message_id, Event::Delivering, at + 1, |m| m.state = State::Delivering).unwrap();
+        store.change("a", &m.message_id, Event::Delivered, at + 2, |m| m.state = State::Delivered).unwrap();
+        let reply = NewReply { id: Some(format!("r-{key}")), text: format!("answer to {text}"), ..Default::default() };
+        store.reply("a", reply, at + 3).unwrap();
+        m.message_id
+    }
+
+    #[test]
+    fn a_compacted_log_keeps_what_is_new_and_means_what_it_meant() {
+        let (_tmp, home) = home();
+        let mut store = open(&home);
+        let old: Vec<String> = (0..20).map(|n| turn(&mut store, &format!("old {n}"), &format!("k{n}"), THEN + n * 1000)).collect();
+        let now = THEN + 40 * DAY;
+        let new: Vec<String> = (0..3).map(|n| turn(&mut store, &format!("new {n}"), &format!("n{n}"), now - DAY + n * 1000)).collect();
+        let (turns, count) = (store.turns("a"), store.message_count("a"));
+        let path = store.path("a");
+        let before = fs::metadata(&path).unwrap().len();
+        // Not long enough to be compacted by itself.
+        assert_eq!(store.compact_log("a", now, &policy(2), false).unwrap(), None);
+        let trimmed = store.compact_log("a", now, &policy(2), true).unwrap().unwrap();
+        assert_eq!((trimmed.log, trimmed.id.as_str(), trimmed.trimmed), ("messages", "a", 20));
+        assert_eq!(trimmed.bytes_before, before);
+        assert_eq!(trimmed.bytes_after, fs::metadata(&path).unwrap().len());
+        assert!(trimmed.bytes_after < before / 2, "{trimmed:?}");
+        // The file begins with the marker, and has the lines of the new messages as they were.
+        let text = fs::read_to_string(&path).unwrap();
+        let first: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(first["compacted"]["lines"], 80);
+        assert_eq!(first["compacted"]["messages"], 20);
+        assert_eq!(first["compacted"]["first_at"], time::rfc3339(THEN));
+        assert_eq!(text.lines().count(), 1 + 12);
+        assert!(!text.contains("old 3") && text.contains("new 0"));
+        let check = |store: &Store| {
+            let ids: Vec<_> = store.messages("a").iter().map(|m| m.message_id.clone()).collect();
+            assert_eq!(ids, new);
+            assert_eq!(store.turns("a"), turns);
+            assert_eq!(store.message_count("a"), count - 20);
+            assert_eq!(store.last_said("a").unwrap().text, "answer to new 2");
+            assert!(store.replied("a", "r-k3") && store.replied("a", "r-n1"));
+            assert!(store.get("a", &old[3]).is_none());
+            assert_eq!(store.compacted("a").unwrap()["messages"], 20);
+            assert_eq!(store.history("a", 100, None).unwrap().len(), 12);
+        };
+        check(&store);
+        // The same message again, under its key or its id: a repeat, without its words, and nothing is queued.
+        let again = |store: &mut Store| {
+            let (known, duplicate) = store.enqueue(message("old 3", Some("k3")), now).unwrap();
+            assert_eq!((known.message_id.as_str(), duplicate, known.text.as_str(), known.state), (old[3].as_str(), true, "", State::Delivered));
+            let by_id = NewMessage { message_id: Some(old[5].clone()), ..message("x", None) };
+            assert!(store.enqueue(by_id, now).unwrap().1);
+            assert!(store.head("a").is_none());
+            // An answer under an id from before is known too.
+            let reply = NewReply { id: Some("r-k7".into()), text: "again".into(), ..Default::default() };
+            assert!(!store.reply("a", reply, now).unwrap().1);
+        };
+        again(&mut store);
+        // After a restart it reads the same, and goes on from the same number.
+        drop(store);
+        let mut store = open(&home);
+        check(&store);
+        again(&mut store);
+        let (m, duplicate) = store.enqueue(message("after", None), now).unwrap();
+        assert!(!duplicate);
+        let last = store.history("a", 1, None).unwrap().remove(0);
+        assert_eq!((last.seq, &last.message.message_id), (93, &m.message_id));
+        // Once more, later: what the first marker carried is carried on.
+        let later = now + 40 * DAY;
+        turn(&mut store, "newest", "z", later - DAY);
+        // The message that waits is older than the cut, and stays with everything after it.
+        assert_eq!(store.compact_log("a", later, &policy(1), true).unwrap().unwrap().trimmed, 3);
+        assert!(store.get("a", &m.message_id).is_some_and(|m| m.state == State::Queued));
+        drop(store);
+        let mut store = open(&home);
+        assert_eq!(store.compacted("a").unwrap()["messages"], 23);
+        assert!(store.enqueue(message("old 3", Some("k3")), later).unwrap().1);
+        assert!(store.enqueue(message("new 1", Some("n1")), later).unwrap().1);
+        assert!(store.replied("a", "r-k3") && store.replied("a", "r-n2"));
+        assert_eq!(store.head("a").unwrap().text, "after");
+    }
+
+    #[test]
+    fn what_still_waits_is_never_compacted_away() {
+        let (_tmp, home) = home();
+        let mut store = open(&home);
+        // The oldest message of all was never delivered.
+        let (waiting, _) = store.enqueue(message("still waiting", Some("w")), THEN).unwrap();
+        for n in 0..10 {
+            let (m, _) = store.enqueue(message(&format!("old {n}"), None), THEN + 1000 + n).unwrap();
+            store.change("a", &m.message_id, Event::Cancelled, THEN + 2000 + n, |m| m.state = State::Cancelled).unwrap();
+        }
+        let now = THEN + 90 * DAY;
+        assert_eq!(store.compact_log("a", now, &policy(0), true).unwrap(), None);
+        assert_eq!(store.head("a").unwrap().message_id, waiting.message_id);
+        assert_eq!(store.messages("a").len(), 11);
+        // An open question to the person stays with its line, however old.
+        drop(store);
+        let (_other, home) = self::home();
+        let mut store = {
+            let mut store = open(&home);
+            turn(&mut store, "first", "f", THEN);
+            // The last message the bot read is what its turn is taken to be of: it stays as well.
+            turn(&mut store, "second", "s", THEN + 1000);
+            let choice = Choice { options: vec![Offer { label: "Yes".into(), description: String::new() }], ..Default::default() };
+            let (asked, _) = store.ask_for("a", None, None, "Go on?", choice, THEN + 5000).unwrap();
+            assert_eq!(store.compact_log("a", now, &policy(0), true).unwrap().unwrap().trimmed, 1);
+            assert_eq!(store.open("a").map(|m| m.message_id.clone()).collect::<Vec<_>>(), std::slice::from_ref(&asked));
+            drop(store);
+            let store = open(&home);
+            assert_eq!(store.open("a").map(|m| m.message_id.clone()).collect::<Vec<_>>(), [asked]);
+            store
+        };
+        // Everything new enough stays, whatever the count says. The old turn before it is no longer the last one.
+        turn(&mut store, "recent", "r", now - DAY);
+        assert_eq!(store.compact_log("a", now, &policy(0), true).unwrap().unwrap().trimmed, 1);
+        assert_eq!(store.messages("a").iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["recent"]);
+        assert_eq!(store.compact_log("a", now, &policy(0), true).unwrap(), None);
+    }
+
 }

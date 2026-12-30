@@ -1,5 +1,5 @@
-//! `overview`, `activity`, `settings` and `autostart`: what goes on while
-//! nobody looks, and that it goes on.
+//! `overview`, `activity`, `settings`, `compact` and `autostart`: what goes on
+//! while nobody looks, and that it goes on.
 
 use super::*;
 
@@ -35,7 +35,12 @@ Background
   settings set coding-cloud <on|off>
                             whether bots may send work in those folders to a cloud
                             session of Claude Code, which goes on while this
-                            machine is off
+                            machine is off. Experimental, and off by default
+  settings set coding-cloud-public <owner>/<repo>... | none
+                            public repositories on GitHub that work may go to
+                            the cloud for all the same. Any other public one is
+                            refused, as is one whose visibility cannot be found
+                            out: everybody could read what a session pushes
   settings set embedder none | ollama <model> [<url>] | command <program> [<argument>...]
                             the model for searching by meaning, on this machine:
                             an Ollama (default http://127.0.0.1:11434) or a
@@ -51,6 +56,14 @@ Background
   settings set summaries <on|off>
                             whether summaries of conversations are written in the
                             background (default on)
+  compact [--bot <id>] [--force]
+                            make the logs of conversations shorter and remove the
+                            files of chats that nothing names any more. The daemon
+                            does this by itself for logs that grew long: the newest
+                            500 entries, everything of the last 30 days and whatever
+                            still waits for you stay. --bot: only that bot's log and
+                            chat. --force: also logs that are not long yet, and
+                            files that were added within the last hour
   autostart on              start the daemon when you log in, and again if it ends
       [--print]             only print what the system would be told
   autostart off             (a running daemon goes on)
@@ -108,6 +121,7 @@ pub(super) fn settings(context: &mut Context, action: &str, args: Vec<String>) -
             ("coding-autonomy", word(&coding["autonomy"])),
             ("coding-packs", or_else(items(&coding["packs"]).map(word).collect(), "none").replace('\n', ", ")),
             ("coding-cloud", if coding["cloud"] == true { "on" } else { "off" }.into()),
+            ("coding-cloud-public", or_else(items(&coding["cloud_public"]).map(word).collect(), "none").replace('\n', ", ")),
             ("subagents", or(&settings["subagents"], "auto")),
             ("embedder", embedder_line(&settings["embedder"])),
             ("summaries", if settings["summaries_off"] == true { "off" } else { "on" }.into()),
@@ -121,19 +135,26 @@ pub(super) fn settings(context: &mut Context, action: &str, args: Vec<String>) -
         }
         "set" => {
             // These two take as many as there are.
-            if let Some(name) = args.first().filter(|name| ["projects", "coding-packs"].contains(&name.as_str())).cloned() {
+            if let Some(name) = args.first().filter(|name| ["projects", "coding-packs", "coding-cloud-public"].contains(&name.as_str())).cloned() {
                 let args = Args::parse(args, &[], &[])?;
                 context.json |= args.switch("json");
                 if args.positional.len() < 2 {
-                    return usage(format!("settings set {name} needs {}, or none", if name == "projects" { "folders" } else { "packs" }));
+                    let what = match name.as_str() {
+                        "projects" => "folders",
+                        "coding-packs" => "packs",
+                        _ => "repositories as <owner>/<repo>",
+                    };
+                    return usage(format!("settings set {name} needs {what}, or none"));
                 }
                 let given = args.positional[1..].iter().filter(|given| *given != "none");
                 let request = Request::new("settings.update");
                 let request = if name == "projects" {
                     let folders = given.map(std::path::absolute).collect::<std::io::Result<Vec<_>>>();
                     request.with("projects", json!(folders.map_err(|e| failed("invalid", e))?))
-                } else {
+                } else if name == "coding-packs" {
                     request.with("coding_packs", json!(given.collect::<Vec<_>>()))
+                } else {
+                    request.with("coding_cloud_public", json!(given.collect::<Vec<_>>()))
                 };
                 return context.show(&by_caller(request), shown);
             }
@@ -178,7 +199,7 @@ pub(super) fn settings(context: &mut Context, action: &str, args: Vec<String>) -
                 "coding-agent" => ("coding_agent", Some(value).filter(|value| value != "none")),
                 "coding-autonomy" => ("coding_autonomy", Some(value)),
                 "subagents" => ("subagents", Some(value)),
-                _ => return usage(format!("unknown setting {name:?}; there are keep-awake, primary, coding-agent, projects, coding-autonomy, coding-packs, coding-cloud, subagents, embedder and summaries")),
+                _ => return usage(format!("unknown setting {name:?}; there are keep-awake, primary, coding-agent, projects, coding-autonomy, coding-packs, coding-cloud, coding-cloud-public, subagents, embedder and summaries")),
             };
             context.show(&by_caller(Request::new("settings.update").with(param, value)), shown)
         }
@@ -210,6 +231,39 @@ pub(super) fn settings(context: &mut Context, action: &str, args: Vec<String>) -
         "" => usage("settings needs a subcommand"),
         _ => usage(format!("unknown command \"settings {action}\"")),
     }
+}
+
+/// `compact`: the logs of conversations made shorter, and the files of chats that nothing names removed.
+pub(super) fn compact(context: &mut Context, args: Vec<String>) -> Result<()> {
+    let (_, args) = plain(context, args, [], &["bot"], &["force"])?;
+    let mut request = Request::new("maintenance.compact").with("bot", args.value("bot"));
+    if args.switch("force") {
+        request = request.with("force", true);
+    }
+    context.show(&by_caller(request), |body| {
+        let size = herdr_bot_daemon::blobs::size;
+        let mut lines: Vec<String> = items(&body["logs"])
+            .map(|log| {
+                let (before, after) = (log["bytes_before"].as_u64().unwrap_or_default(), log["bytes_after"].as_u64().unwrap_or_default());
+                format!("{} {}: {} -> {}, {} older entries removed", word(&log["log"]), word(&log["id"]), size(before), size(after), log["trimmed"])
+            })
+            .collect();
+        if lines.is_empty() {
+            lines.push("no log needed compacting".into());
+        }
+        let blobs = &body["blobs"];
+        let files = body["reclaimed_files"].as_u64().unwrap_or_default();
+        lines.push(match files {
+            0 => "no files of chats to remove".to_owned(),
+            _ => format!("{files} files of chats removed that nothing names any more"),
+        });
+        if let Some(waiting) = blobs["waiting"].as_u64().filter(|waiting| *waiting > 0) {
+            lines.push(format!("{waiting} more are too new to be removed yet (--force removes them now)"));
+        }
+        lines.push(format!("reclaimed: {}", size(body["reclaimed_bytes"].as_u64().unwrap_or_default())));
+        lines.extend(items(&body["problems"]).map(|problem| format!("problem: {}", word(problem))));
+        lines.join("\n")
+    })
 }
 
 pub(super) fn autostart(context: &mut Context, action: &str, args: Vec<String>) -> Result<()> {

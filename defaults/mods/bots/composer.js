@@ -3,6 +3,7 @@
 // keeps the bytes; a chat has only what the daemon says of them.
 // `host` is the Bots view, `ui` is what gpui gives.
 
+import { tr } from "./i18n.js";
 import { card, edge, lit, round } from "./look.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -91,24 +92,24 @@ export function gathered(list, more) {
 export function fileChip(host, ui, t, id, file, { drop = null, width = 260 } = {}) {
   const { div, h_flex, v_flex, svg } = ui, busy = host.doing.has(`open:${file.id}`);
   return h_flex().id(id).flex_none().max_w(width).h(44).pl(10).pr(drop ? 6 : 12).gap(9).items_center().rounded(12).bg(t.background).border_1().border_color(edge(t))
-    .when(!drop, (el) => el.cursor_pointer().hover((s) => s.bg(lit(t))).tooltip("Open, or show in its folder").on_click((_e, cx) => host.openFile(file, cx)))
+    .when(!drop, (el) => el.cursor_pointer().hover((s) => s.bg(lit(t))).tooltip(tr("Open, or show in its folder")).on_click((_e, cx) => host.openFile(file, cx)))
     .when(busy, (el) => el.opacity(0.6))
     .child(svg(I("file-text")).size(16).flex_none().text_color(t.muted))
     .child(v_flex().min_w(0)
-      .child(div().truncate().text_size(12.5).text_color(t.foreground).child(file.name || "file"))
-      .child(div().truncate().text_size(11).text_color(t.dim).child([sized(file.bytes), file.gone ? "not kept any more" : ""].filter(Boolean).join(" · ") || file.mime || "")))
-    .children(drop ? [round(ui, t, `${id}-drop`, I("x"), `Remove ${file.name}`, drop, { size: 22, glyph: 11, bare: true })] : []);
+      .child(div().truncate().text_size(12.5).text_color(t.foreground).child(file.name || tr("file")))
+      .child(div().truncate().text_size(11).text_color(t.dim).child([sized(file.bytes), file.gone ? tr("not kept any more") : ""].filter(Boolean).join(" · ") || file.mime || "")))
+    .children(drop ? [round(ui, t, `${id}-drop`, I("x"), tr("Remove {name}", { name: file.name }), drop, { size: 22, glyph: 11, bare: true })] : []);
 }
 
 /** An image as the chat shows it: the copy the daemon made for the window, in the room its width and height ask for. Until that is there, the room is kept. */
 export function picture(host, ui, t, id, file, { wide, tall = 320, drop = null, radius = 12 }) {
   const { div, image } = ui, { width, height } = fit(file, wide, tall), path = host.pictures.get(file.id);
   const frame = div().id(id).relative().flex_none().w(width).h(height).rounded(radius).overflow_hidden().bg(lit(t))
-    .when(!drop, (el) => el.cursor_pointer().tooltip(file.name || "Image").on_click((_e, cx) => host.openFile(file, cx)))
+    .when(!drop, (el) => el.cursor_pointer().tooltip(file.name || tr("Image")).on_click((_e, cx) => host.openFile(file, cx)))
     .children(path ? [image(path).w(width).h(height).rounded(radius)] : []);
   if (!drop) return frame;
   return div().relative().flex_none().child(frame)
-    .child(div().absolute().top(2).right(2).child(round(ui, t, `${id}-drop`, I("x"), `Remove ${file.name}`, drop, { size: 20, glyph: 10, solid: true })));
+    .child(div().absolute().top(2).right(2).child(round(ui, t, `${id}-drop`, I("x"), tr("Remove {name}", { name: file.name }), drop, { size: 20, glyph: 10, solid: true })));
 }
 
 /** The files of a message, in a bubble at most `wide`: images as they are, the rest as lines. An image that the window has no copy of is a line as well. */
@@ -130,5 +131,5 @@ export function pending(host, ui, t, key) {
       const at = `bots-attached-${i}`;
       return pictured(file) && host.pictures.get(file.id) ? picture(host, ui, t, at, file, { wide: 120, tall: 44, drop: drop(file), radius: 9 }) : fileChip(host, ui, t, at, file, { drop: drop(file), width: 220 });
     }))
-    .when(adding, (el) => el.child(div().px(6).text_size(12).text_color(t.muted).child("Adding…")))];
+    .when(adding, (el) => el.child(div().px(6).text_size(12).text_color(t.muted).child(tr("Adding…"))))];
 }

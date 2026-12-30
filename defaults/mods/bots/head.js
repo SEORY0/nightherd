@@ -2,10 +2,11 @@
 // window's title bar there, so it leaves room for the window's own buttons.
 // `host` is the Bots view, `ui` is what gpui gives.
 
+import { tr } from "./i18n.js";
 import { avatar, card, edge, herd, lit, round } from "./look.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
-const PAGES = { home: "Overview", automations: "Automations", channels: "Channels", connectors: "Connectors", safety: "Safety", remote: "Remote", search: "Search" };
+const PAGES = { home: "Overview", automations: "Automations", channels: "Channels", connectors: "Connectors", safety: "Safety", remote: "Remote", search: "Search", diagnostics: "Diagnostics" };
 const TITLES = { "new-bot": "New bot", "new-room": "New room" };
 /** From here on there is room for a panel beside a chat, unless the person said otherwise. */
 const ROOMY = 800;
@@ -22,8 +23,8 @@ export function captions(host, ui, t) {
   const one = (id, name, label, command) => h_flex().id(id).size(size).flex_none().items_center().justify_center().rounded(size / 2)
     .when(!flat, (el) => el.bg(card(t))).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).accessibility_label(label).tooltip(label)
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(() => app.run(command)).child(svg(`mods/tabs/win-${name}.svg`).size(14));
-  return [h_flex().flex_none().ml(4).gap(8).child(one("bots-minimize", "min", "Minimize", "window.minimize"))
-    .child(one("bots-maximize", w.maximized ? "restore" : "max", w.maximized ? "Restore" : "Maximize", "window.maximize")).child(one("bots-close", "close", "Close window", "window.close"))];
+  return [h_flex().flex_none().ml(4).gap(8).child(one("bots-minimize", "min", tr("Minimize"), "window.minimize"))
+    .child(one("bots-maximize", w.maximized ? "restore" : "max", w.maximized ? tr("Restore") : tr("Maximize"), "window.maximize")).child(one("bots-close", "close", tr("Close window"), "window.close"))];
 }
 
 export class Head {
@@ -78,12 +79,12 @@ export class Head {
       .on_size_change(({ width }, cx) => { if (width !== this.width) { this.width = width; cx.notify(); } })
       // With the sidebar gone, what it leads to has to be here.
       .child(side.when(hidden, (el) => el
-        .child(round(this.ui, t, "bots-sidebar", I("sidebar"), "Show sidebar", () => app.run("layout.show", { id: "bots-sidebar" })))
-        .child(round(this.ui, t, "bots-switch", I("terminal"), "Go to herdr", (_e, cx) => host.across(cx)))))
+        .child(round(this.ui, t, "bots-sidebar", I("sidebar"), tr("Show sidebar"), () => app.run("layout.show", { id: "bots-sidebar" })))
+        .child(round(this.ui, t, "bots-switch", I("terminal"), tr("Go to herdr"), (_e, cx) => host.across(cx)))))
       .child(bot || room ? this.whose(t, bot ? { kind: "bot", one: bot } : { kind: "room", one: room }, panel)
-        : PAGES[at.id] ? this.pages(t, at.id) : div().flex_none().text_size(14).font_semibold().text_color(t.foreground).child(TITLES[at.id] ?? at.id ?? ""))
+        : PAGES[at.id] ? this.pages(t, at.id) : div().flex_none().text_size(14).font_semibold().text_color(t.foreground).child(TITLES[at.id] ? tr(TITLES[at.id]) : at.id ?? ""))
       .child(h_flex().flex_1().min_w(0).gap(8).items_center().justify_end()
-        .when(Boolean(bot || room) && !panel, (el) => el.child(round(this.ui, t, "bots-panel", I("panel-right"), "Show details", () => app.setShared("bots.panel", true))))
+        .when(Boolean(bot || room) && !panel, (el) => el.child(round(this.ui, t, "bots-panel", I("panel-right"), tr("Show details"), () => app.setShared("bots.panel", true))))
         .children(panel ? [] : captions(host, this.ui, t)));
   }
 
@@ -92,7 +93,7 @@ export class Head {
     const { div, h_flex } = this.ui, { host } = this, word = kind === "bot" ? host.mood(one.id) : "idle";
     const face = kind === "bot" ? avatar(this.ui, t, one, word, 24, card(t)) : herd(this.ui, t, host.bots.filter((bot) => one.members.includes(bot.id)), 24, card(t));
     return h_flex().id("bots-whose").flex_initial().min_w(0).max_w(340).h(36).pl(7).pr(15).gap(9).items_center().rounded(18).bg(card(t)).border_1().border_color(edge(t)).shadow_sm()
-      .cursor_pointer().hover((s) => s.bg(lit(t))).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).tooltip(panel ? "Hide details" : "Show details")
+      .cursor_pointer().hover((s) => s.bg(lit(t))).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).tooltip(panel ? tr("Hide details") : tr("Show details"))
       .on_click(() => host.app.setShared("bots.panel", !panel))
       .child(face).child(div().min_w(0).truncate().text_size(14).font_medium().text_color(t.foreground).child(one.name));
   }
@@ -103,6 +104,6 @@ export class Head {
     return h_flex().flex_none().gap(2).items_center().role("tab_list").children(Object.entries(PAGES).map(([id, name]) => h_flex().id(`bots-page-${id}`).flex_none().h(30).px(13).gap(7).items_center().rounded(15).role("tab")
       .text_size(13).text_color(id === shown ? t.foreground : t.muted).when(id === shown, (el) => el.bg(lit(t)).font_medium()).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => host.go({ kind: "page", id }, cx))
-      .child(name).when(id === "home" && waiting > 0, (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(String(waiting))))));
+      .child(tr(name)).when(id === "home" && waiting > 0, (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(String(waiting))))));
   }
 }

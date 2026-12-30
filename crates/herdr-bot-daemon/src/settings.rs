@@ -192,8 +192,14 @@ pub struct Coding {
     #[serde(default)]
     pub packs: Vec<String>,
     /// Whether bots may send work on `projects` to the cloud of Claude Code.
+    /// Experimental, and off unless the person says otherwise.
     #[serde(default)]
     pub cloud: bool,
+    /// Public repositories on GitHub (`owner/repo`, in lower case) that work
+    /// may go to the cloud for all the same: everybody can read what a
+    /// session pushes there, so every other public one is refused (see `cloud`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cloud_public: Vec<String>,
 }
 
 fn asks() -> Autonomy {
@@ -202,7 +208,7 @@ fn asks() -> Autonomy {
 
 impl Default for Coding {
     fn default() -> Self {
-        Self { agent: None, autonomy: Autonomy::Ask, projects: Vec::new(), packs: Vec::new(), cloud: false }
+        Self { agent: None, autonomy: Autonomy::Ask, projects: Vec::new(), packs: Vec::new(), cloud: false, cloud_public: Vec::new() }
     }
 }
 

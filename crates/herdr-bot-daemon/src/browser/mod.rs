@@ -292,7 +292,7 @@ fn selector(selector: &str) -> io::Result<&str> {
 }
 
 /// Standard base64, as the protocol sends a screenshot.
-fn base64_decode(text: &str) -> io::Result<Vec<u8>> {
+pub(crate) fn base64_decode(text: &str) -> io::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() / 4 * 3);
     let (mut held, mut bits) = (0u32, 0u8);
     for byte in text.bytes() {

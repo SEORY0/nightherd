@@ -424,6 +424,20 @@ textarea {
   white-space: nowrap;
 }
 
+/* The language: System, 한국어 or English. */
+.lang-pick {
+  width: auto;
+  max-width: 8rem;
+  min-height: 34px;
+  padding: 0.3rem 0.5rem;
+  font-size: 0.875rem;
+}
+
+.pair-lang {
+  display: flex;
+  justify-content: center;
+}
+
 .desk-note {
   flex-basis: 100%;
   color: var(--muted);
@@ -1241,6 +1255,7 @@ progress {
 
   .top .device,
   .top .pill.quiet,
+  .top .lang-pick,
   .top .btn {
     order: 4;
   }

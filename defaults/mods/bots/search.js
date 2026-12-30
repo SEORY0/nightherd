@@ -10,6 +10,7 @@
 import { WIDE, avatar, card, dropdown, flip, label, lit, pill, plate, toggle } from "./look.js";
 import { CATEGORIES, FROM_BEFORE, categoryName, factNote, placeOf } from "./memory.js";
 import { oneLine } from "./routines.js";
+import { tr } from "./i18n.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
 const DAY = 86400000;
@@ -33,7 +34,7 @@ export function filterArgs({ scope = "all", bot = null, span = "any", since = ""
 
 /** What a scope is called. */
 export function scopeName(scope) {
-  return { all: "Everything", memory: "Memory", chats: "Conversations" }[scope] ?? categoryName(scope);
+  return { all: tr("Everything"), memory: tr("Memory"), chats: tr("Conversations") }[scope] ?? categoryName(scope);
 }
 
 /** Hands a query to the search page, from wherever it was typed, and shows that page. */
@@ -44,8 +45,8 @@ export function seek(host, query, cx) {
 
 /** The model that search by meaning runs on, in words. */
 export function modelSaid(embedder) {
-  if (embedder?.kind === "ollama") return `${embedder.model} in Ollama on this machine`;
-  if (embedder?.kind === "command") return `your program ${embedder.model ?? embedder.command?.[0] ?? ""}`.trim();
+  if (embedder?.kind === "ollama") return tr("{model} in Ollama on this machine", { model: embedder.model });
+  if (embedder?.kind === "command") return tr("your program {name}", { name: embedder.model ?? embedder.command?.[0] ?? "" }).trim();
   return "";
 }
 
@@ -53,10 +54,10 @@ export function modelSaid(embedder) {
 export function meaningSaid(status) {
   if (!status) return ["", false];
   const { on, ready, embedder, suggested, texts = 0, vectors = 0 } = status;
-  if (!on) return [suggested ? `Off: search goes by words. ${suggested.model} is here to turn it on with.` : "Off: search goes by words, which also finds Korean that is worded differently.", false];
-  if (ready === false) return [status.problem ?? "On, but its model does not answer: search goes by words for now.", true];
-  const made = texts > 0 && vectors < texts ? ` · ${vectors} of ${texts} texts ready, the rest in the background` : "";
-  return [`On · ${modelSaid(embedder)}${made}`, false];
+  if (!on) return [suggested ? tr("Off: search goes by words. {model} is here to turn it on with.", { model: suggested.model }) : tr("Off: search goes by words, which also finds Korean that is worded differently."), false];
+  if (ready === false) return [status.problem ?? tr("On, but its model does not answer: search goes by words for now."), true];
+  const made = texts > 0 && vectors < texts ? ` · ${tr("{vectors} of {texts} texts ready, the rest in the background", { vectors, texts })}` : "";
+  return [`${tr("On")} · ${modelSaid(embedder)}${made}`, false];
 }
 
 /**
@@ -66,9 +67,9 @@ export function meaningSaid(status) {
 export function meaningShort(status) {
   if (!status) return ["", false];
   const { on, ready, texts = 0, vectors = 0 } = status;
-  if (!on) return ["off", false];
-  if (ready === false) return ["not ready", true];
-  return [texts > 0 && vectors < texts ? `on · ${vectors} of ${texts}` : "on", false];
+  if (!on) return [tr("off"), false];
+  if (ready === false) return [tr("not ready"), true];
+  return [texts > 0 && vectors < texts ? tr("on · {vectors} of {texts}", { vectors, texts }) : tr("on"), false];
 }
 
 /**
@@ -124,15 +125,15 @@ export class Meaning {
     if (!status) return null;
     const { on, suggested } = status, busy = host.doing.has("meaning"), can = on || Boolean(suggested);
     const [state, bad] = meaningShort(status), [said] = meaningSaid(status), id = `bots-meaning-${where}-chip`;
-    const tip = can ? `Search by meaning. ${said}` : `Search by meaning is off, and no model for it was found on this machine: see "How it searches" below.`;
+    const tip = can ? tr("Search by meaning. {said}", { said }) : tr("Search by meaning is off, and no model for it was found on this machine: see \"{label}\" below.", { label: tr("How it searches") });
     const press = (_e, cx) => {
       if (busy) return;
       if (can) return this.set(cx, on ? null : suggested.model);
-      host.notice = { text: status.needs ?? "No model for search by meaning was found on this machine.", bad: false };
+      host.notice = { text: status.needs ?? tr("No model for search by meaning was found on this machine."), bad: false };
       cx.notify();
     };
     const dot = div().size(7).flex_none().rounded(4).bg(bad ? t.blocked : on ? t.accent : t.dim);
-    return pill(ui, t, id, { mark: dot, label: `By meaning: ${busy ? "…" : state}`, tip, on: Boolean(on), onClick: press });
+    return pill(ui, t, id, { mark: dot, label: tr("By meaning: {state}", { state: busy ? "…" : state }), tip, on: Boolean(on), onClick: press });
   }
 
   /**
@@ -148,24 +149,24 @@ export class Meaning {
     const flipIt = (_e, cx) => this.set(cx, on ? null : suggested.model);
     // The models for many languages that are here, where there is one to choose.
     const here = ollama.multilingual ?? [], models = here.length > 1 || (now && here.length === 1 && here[0] !== now) ? here : [];
-    const copy = (_e, cx) => { cx.write_to_clipboard(get); host.notice = { text: `Copied: ${get}`, bad: false }; cx.notify(); };
+    const copy = (_e, cx) => { cx.write_to_clipboard(get); host.notice = { text: tr("Copied: {what}", { what: get }), bad: false }; cx.notify(); };
     return plate(ui, t).id(id)
       .child(h_flex().flex_none().min_h(48).px(12).py(8).gap(11).items_center()
         .child(svg(I("search")).size(15).flex_none().text_color(t.muted))
         .child(v_flex().flex_1().min_w(0).gap(1)
-          .child(div().text_size(13).text_color(t.foreground).child("Search by meaning"))
+          .child(div().text_size(13).text_color(t.foreground).child(tr("Search by meaning")))
           .child(div().id(`${id}-state`).text_size(12).line_height("17px").text_color(bad ? t.blocked : t.muted).child(text)))
-        .child(toggle(ui, t, `${id}-switch`, Boolean(on), "Search by meaning", flipIt, { off: busy || !can })))
+        .child(toggle(ui, t, `${id}-switch`, Boolean(on), tr("Search by meaning"), flipIt, { off: busy || !can })))
       .when(models.length > 0, (el) => el.child(h_flex().flex_none().flex_wrap().px(12).pb(10).gap(6).items_center()
-        .child(div().text_size(12).text_color(t.dim).child("Model"))
+        .child(div().text_size(12).text_color(t.dim).child(tr("Model")))
         .children(models.map((model) => host.chip(t, `${id}-model-${model}`, model, (_e, cx) => { if (!busy && model !== now) this.set(cx, model); }, model === now)))))
       .when(!on && Boolean(needs), (el) => el.child(v_flex().id(`${id}-needs`).flex_none().px(12).pb(11).gap(8)
         .child(div().text_size(12).line_height("18px").text_color(t.muted).child(needs))
         .child(h_flex().flex_wrap().gap(6)
-          .child(host.button(t, `${id}-copy`, `Copy "${get}"`, copy))
-          .child(host.button(t, `${id}-again`, looking ? "Looking…" : "Look again", (_e, cx) => this.again(cx), { off: looking })))))
+          .child(host.button(t, `${id}-copy`, tr("Copy \"{what}\"", { what: get }), copy))
+          .child(host.button(t, `${id}-again`, looking ? tr("Looking…") : tr("Look again"), (_e, cx) => this.again(cx), { off: looking })))))
       .when(!needs || on, (el) => el.child(div().flex_none().px(12).pb(10).text_size(12).line_height("17px").text_color(t.dim)
-        .child("A model for many languages on this machine finds what is worded differently. Nothing of your chats leaves this machine for it.")));
+        .child(tr("A model for many languages on this machine finds what is worded differently. Nothing of your chats leaves this machine for it."))));
   }
 }
 
@@ -173,7 +174,7 @@ export class SearchPage {
   constructor(host, ui) {
     this.host = host;
     this.ui = ui;
-    this.query = ui.InputState.new({ placeholder: "Search memory and earlier conversations" });
+    this.query = ui.InputState.new({ placeholder: tr("Search memory and earlier conversations") });
     this.query.on("change", (_e, cx) => cx.notify());
     this.query.on("submit", (_e, cx) => this.run(cx));
     this.since = ui.InputState.new({ placeholder: "2026-12-01" });
@@ -273,11 +274,11 @@ export class SearchPage {
   result(t, result, i) {
     const { div, h_flex, v_flex, svg } = this.ui, { host } = this, fact = result.kind === "fact" ? result.fact : null;
     const place = fact ? null : placeOf(result.conv, result.entry), room = place?.kind === "room" ? host.rooms.find((one) => one.id === place.id) : null;
-    const author = fact ? null : result.author === "user" ? "You" : this.name(String(result.author ?? "").replace(/^bot:/, ""));
-    const where = fact ? `Memory · ${categoryName(fact.category, fact.category === "bot" ? { name: this.name(String(fact.scope).slice(4)) } : null)}`
-      : place?.kind === "room" ? `${room?.name ?? place.id} · ${author}` : `Chat with ${this.name(place?.id)} · ${author}`;
-    const note = fact ? factNote(fact, (id) => this.name(id)) : `${String(result.at ?? "").slice(0, 10)}${result.outside ? " · from outside" : ""}`;
-    const how = result.exact ? "word for word" : (result.by ?? []).join() === "meaning" ? "by meaning" : "";
+    const author = fact ? null : result.author === "user" ? tr("You") : this.name(String(result.author ?? "").replace(/^bot:/, ""));
+    const where = fact ? `${tr("Memory")} · ${categoryName(fact.category, fact.category === "bot" ? { name: this.name(String(fact.scope).slice(4)) } : null)}`
+      : place?.kind === "room" ? `${room?.name ?? place.id} · ${author}` : `${tr("Chat with {name}", { name: this.name(place?.id) })} · ${author}`;
+    const note = fact ? factNote(fact, (id) => this.name(id)) : `${String(result.at ?? "").slice(0, 10)}${result.outside ? ` · ${tr("from outside")}` : ""}`;
+    const how = result.exact ? tr("word for word") : (result.by ?? []).join() === "meaning" ? tr("by meaning") : "";
     const can = fact ? Boolean(this.keeper(fact)) : Boolean(place && host.item(place));
     const bot = fact ? null : host.bots.find((one) => `bot:${one.id}` === result.author);
     const mark = bot ? avatar(this.ui, t, bot, "idle", 26, card(t))
@@ -298,19 +299,19 @@ export class SearchPage {
     const menu = (id, text, tip, choices, width = 250) => dropdown(this.ui, t, host.menus, id, pill(this.ui, t, id, { label: text, tip, more: true, on: false, onClick: (_e, cx) => flip(host.menus, id, cx) }), choices, { width });
     const scopes = [
       ...["all", "memory", "chats"].map((key) => ({ key, label: scopeName(key), on: scope === key, pick: (cx) => this.narrow({ scope: key }, cx) })),
-      { heading: "One category of memory" },
-      ...CATEGORIES.map(([key, , hint]) => ({ key, label: scopeName(key), note: hint, on: scope === key, pick: (cx) => this.narrow({ scope: key }, cx) })),
+      { heading: tr("One category of memory") },
+      ...CATEGORIES.map(([key, , hint]) => ({ key, label: scopeName(key), note: tr(hint), on: scope === key, pick: (cx) => this.narrow({ scope: key }, cx) })),
     ];
-    const bots = [{ key: "any", label: "Any bot", on: !bot, pick: (cx) => this.narrow({ bot: null }, cx) },
-      ...host.bots.map((one) => ({ key: one.id, label: one.name, note: "What it saved, said or was told", mark: avatar(this.ui, t, one, "idle", 18), on: bot === one.id, pick: (cx) => this.narrow({ bot: one.id }, cx) }))];
-    const spans = SPANS.map(([key, name]) => ({ key, label: name, on: span === key, pick: (cx) => this.narrow({ span: key }, cx) }));
+    const bots = [{ key: "any", label: tr("Any bot"), on: !bot, pick: (cx) => this.narrow({ bot: null }, cx) },
+      ...host.bots.map((one) => ({ key: one.id, label: one.name, note: tr("What it saved, said or was told"), mark: avatar(this.ui, t, one, "idle", 18), on: bot === one.id, pick: (cx) => this.narrow({ bot: one.id }, cx) }))];
+    const spans = SPANS.map(([key, name]) => ({ key, label: tr(name), on: span === key, pick: (cx) => this.narrow({ span: key }, cx) }));
     const day = (state) => Input.new(state).w(112).h(26).px(8).rounded(13).border_1().border_color(A_DAY.test(state.value().trim()) || !state.value().trim() ? t.border : t.blocked).text_size(12).text_color(t.foreground);
     return h_flex().id("bots-find-filters").flex_none().flex_wrap().gap(6).items_center()
-      .child(menu("bots-find-scope", scopeName(scope), "Where to look: memory, conversations, or one category", scopes, 300))
-      .child(menu("bots-find-bot", bot ? this.name(bot) : "Any bot", "Only what one bot saved, said or was told", bots))
-      .child(menu("bots-find-when", SPANS.find(([key]) => key === span)?.[1] ?? "Any time", "When it was said or saved", spans, 220))
-      .when(span === "between", (el) => el.child(day(this.since)).child(this.ui.div().text_size(12).text_color(t.dim).child("to")).child(day(this.until)))
-      .child(pill(this.ui, t, "bots-find-literal", { label: "Word for word", tip: "Only what has these words exactly as typed", on: literal, onClick: (_e, cx) => this.narrow({ literal: !literal }, cx) }))
+      .child(menu("bots-find-scope", scopeName(scope), tr("Where to look: memory, conversations, or one category"), scopes, 300))
+      .child(menu("bots-find-bot", bot ? this.name(bot) : tr("Any bot"), tr("Only what one bot saved, said or was told"), bots))
+      .child(menu("bots-find-when", tr(SPANS.find(([key]) => key === span)?.[1] ?? "Any time"), tr("When it was said or saved"), spans, 220))
+      .when(span === "between", (el) => el.child(day(this.since)).child(this.ui.div().text_size(12).text_color(t.dim).child(tr("to#range"))).child(day(this.until)))
+      .child(pill(this.ui, t, "bots-find-literal", { label: tr("Word for word"), tip: tr("Only what has these words exactly as typed"), on: literal, onClick: (_e, cx) => this.narrow({ literal: !literal }, cx) }))
       // Not a filter, but how it searches: at the end of the row, in sight above the results.
       .children([this.meaning.chip(this.ui, t, "search")].filter(Boolean));
   }
@@ -321,24 +322,26 @@ export class SearchPage {
     const field = h_flex().id("bots-find-field").flex_none().h(40).pl(13).pr(6).gap(9).items_center().rounded(20).bg(card(t)).border_1().border_color(t.border)
       .child(svg(I("search")).size(15).flex_none().text_color(t.muted))
       .child(Input.new(this.query).flex_1().min_w(0).h(30).text_size(13.5).text_color(t.foreground))
-      .child(host.button(t, "bots-find-go", this.searching ? "Searching…" : "Search", (_e, cx) => this.run(cx), { primary: true, off: !text || Boolean(this.searching) }));
+      .child(host.button(t, "bots-find-go", this.searching ? tr("Searching…") : tr("Search"), (_e, cx) => this.run(cx), { primary: true, off: !text || Boolean(this.searching) }));
     const meaning = this.meaning.view(this.ui, t, "search");
     const frame = v_flex().id("bots-find").flex_1().min_h(0).overflow_y_scroll().items_center().px(24).pt(18).pb(40).gap(18);
     const inner = v_flex().flex_none().w_full().max_w(WIDE).gap(12);
     if (this.old) {
       return frame.child(inner.child(plate(this.ui, t).id("bots-find-old").px(13).py(11).text_size(13).line_height("19px").text_color(t.muted)
-        .child("The nightherd-botd that runs is from before there was a search. Update it and start it again to search memory and earlier conversations.")));
+        .child(tr("The nightherd-botd that runs is from before there was a search. Update it and start it again to search memory and earlier conversations."))));
     }
     const results = found?.results ?? [];
-    const head = found ? `${results.length ? `${results.length}${found.more ? ` of ${results.length + found.more}` : ""} found` : "Nothing found"} for “${found.query}” · ${found.semantic ? "by words and by meaning" : "by words"}` : "";
+    const counted = !found ? "" : !results.length ? tr("Nothing found for “{query}”", { query: found.query })
+      : found.more ? tr("{n} of {total} found for “{query}”", { n: results.length, total: results.length + found.more, query: found.query }) : tr("{n} found for “{query}”", { n: results.length, query: found.query });
+    const head = found ? `${counted} · ${found.semantic ? tr("by words and by meaning") : tr("by words")}` : "";
     return frame.child(inner
       .child(field)
       .child(this.filtersView(t))
-      .when(Boolean(this.error), (el) => el.child(quiet(`Couldn't search: ${this.error}`, true)))
+      .when(Boolean(this.error), (el) => el.child(quiet(tr("Couldn't search: {error}", { error: this.error }), true)))
       .when(Boolean(found), (el) => el.child(v_flex().flex_none().gap(8).child(label(this.ui, t, head))
-        .children(results.length ? [plate(this.ui, t).id("bots-find-results").children(results.map((one, i) => this.result(t, one, i)))] : [quiet("Try other words, fewer filters, or an id or a name as it was written. What was forgotten or deleted is not found.")])
-        .when(found?.more > 0, (el) => el.child(quiet(`${found.more} more: narrow it down with the filters.`)))))
-      .when(!found, (el) => el.child(quiet("Finds what you told your bots to remember and what was said in their chats and rooms, also when you word it differently. An id, a name or a phrase in \"quotes\" is found as written and comes first.")))
-      .when(Boolean(meaning), (el) => el.child(v_flex().flex_none().gap(8).pt(8).child(label(this.ui, t, "How it searches")).child(meaning))));
+        .children(results.length ? [plate(this.ui, t).id("bots-find-results").children(results.map((one, i) => this.result(t, one, i)))] : [quiet(tr("Try other words, fewer filters, or an id or a name as it was written. What was forgotten or deleted is not found."))])
+        .when(found?.more > 0, (el) => el.child(quiet(tr("{n} more: narrow it down with the filters.", { n: found.more }))))))
+      .when(!found, (el) => el.child(quiet(tr("Finds what you told your bots to remember and what was said in their chats and rooms, also when you word it differently. An id, a name or a phrase in \"quotes\" is found as written and comes first."))))
+      .when(Boolean(meaning), (el) => el.child(v_flex().flex_none().gap(8).pt(8).child(label(this.ui, t, tr("How it searches"))).child(meaning))));
   }
 }
