@@ -7,7 +7,6 @@
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
-use crate::config::CODING_AGENTS;
 use crate::ipc::Request;
 use crate::replies::{self, CODING, SHOWN};
 use crate::store::new_message_id;
@@ -103,13 +102,19 @@ pub fn all() -> Vec<Tool> {
     vec![
         tool(
             "task",
-            "Start a subagent: another agent in a terminal of its own that does one job in the background. It knows nothing of this \
-             conversation, so put everything it needs in the prompt. Returns at once; its report comes as a message.",
+            "Start a subagent: another agent of its own that does one job in the background. It knows nothing of this \
+             conversation, so put everything it needs in the prompt. Returns at once; its report comes as a message. The person \
+             follows it in their chat with you, and what it must ask them is asked there.",
             json!({
                 "prompt": text("The whole job"),
                 "description": text("What it is about, in a few words"),
                 "model": text("Another model than yours"),
                 "working_directory": text("An absolute folder, if not yours"),
+                "apps": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Connected apps of yours that the job needs, by id. It has no others, and none without this",
+                },
                 "outlive_parent": { "type": "boolean", "description": "Let it go on if your own terminal ends" },
             }),
             &["prompt", "description"],
@@ -117,14 +122,14 @@ pub fn all() -> Vec<Tool> {
         tool(
             CODING,
             "Hand coding work to the person's coding agent: writing, changing, testing or reviewing code. It works in the folder of the \
-             project, in a terminal of its own where the person can follow it. It knows nothing of this conversation, so put everything it \
+             project, on its own, where the person can follow it. It knows nothing of this conversation, so put everything it \
              needs in the job: what should be different in the end, what to leave alone, and how to check it. Returns at once; its report \
              comes as a message.",
             json!({
                 "job": text("The whole job"),
                 "description": text("What it is about, in a few words"),
                 "folder": text("The absolute folder of the project. Ask the person if you do not know it"),
-                "agent": { "type": "string", "enum": CODING_AGENTS, "description": "Only when the person asked for this one" },
+                "agent": text("Only when the person asked for this one: claude, codex, grok, or another agent that is installed"),
                 "cloud": {
                     "type": "boolean",
                     "description": "In a cloud session of Claude Code, which goes on while the person's machine is off. Only if the person \
@@ -164,6 +169,21 @@ pub fn all() -> Vec<Tool> {
              so say all it needs. Returns at once; its answer comes as a message.",
             json!({ "bot": text("Its id, as list_bots has it"), "question": text("The whole question or job") }),
             &["bot", "question"],
+        ),
+        tool(
+            "hand_off",
+            "Hand a whole job over to another of the person's bots, when it is that bot's to do and you need not see the result yourself. \
+             It does the job in its own chat with the person, and what comes of it is shown to the person in this conversation by \
+             itself. It knows nothing of this conversation, so say all it needs. Returns at once; you get no answer, so tell the \
+             person who has it. To get an answer back for your own work, use ask_bot.",
+            json!({ "bot": text("Its id, as list_bots has it"), "job": text("The whole job: what should be there in the end, and how to tell") }),
+            &["bot", "job"],
+        ),
+        tool(
+            "skip_reply",
+            "In a room, when you have nothing to add: say so with this, and end your turn. Nothing of yours is posted to the room then.",
+            json!({}),
+            &[],
         ),
         tool(
             "ask_person",
@@ -433,6 +453,14 @@ pub fn listed(coding: bool, reply: bool) -> Value {
     shown.map(|tool| tool.listed(coding)).collect()
 }
 
+/// The list for a subagent that runs through an adapter: only what it may
+/// ask of the daemon (`replies::JOB_TOOLS`). The tools of the apps its job was
+/// given are added by who lists them.
+pub fn listed_for_job() -> Value {
+    let shown = all().into_iter().filter(|tool| crate::replies::JOB_TOOLS.contains(&tool.name));
+    shown.map(|tool| tool.listed(false)).collect()
+}
+
 /// The request to the daemon that a call of `tool` is, for `bot`. None for a
 /// tool nobody knows. A wrong type goes through, for the daemon to name.
 pub fn request(tool: &str, given: &Value, bot: &str) -> Option<Request> {
@@ -451,6 +479,7 @@ pub fn request(tool: &str, given: &Value, bot: &str) -> Option<Request> {
                 ("description", "title"),
                 ("model", "model"),
                 ("working_directory", "working_directory"),
+                ("apps", "plugins"),
                 ("outlive_parent", "outlive_parent"),
             ];
             pass(Request::new("task.start").with("bot", bot), &names)
@@ -497,6 +526,14 @@ pub fn request(tool: &str, given: &Value, bot: &str) -> Option<Request> {
                 .with("message_id", new_message_id(time::now_ms()));
             pass(asked, &[("bot", "to"), ("question", "text")])
         }
+        "hand_off" => {
+            let handed = Request::new("dm")
+                .with("from", bot)
+                .with("hand_off", true)
+                .with("message_id", new_message_id(time::now_ms()));
+            pass(handed, &[("bot", "to"), ("job", "text")])
+        }
+        "skip_reply" => Request::new("room.skip").with("bot", bot),
         "ask_person" => {
             let asked = ["question", "options", "several"].into_iter();
             let asked = asked.filter(|key| !given[*key].is_null());
@@ -706,6 +743,16 @@ pub fn said(tool: &str, body: &Value, bot: &str) -> String {
                 _ => format!("Your work is stopped, except {left} that could not be confirmed; the person is told which. Do nothing more, and end your turn."),
             }
         }
+        "hand_off" => format!(
+            "Handed to {}. It does the job in its own chat, and the person is shown the result in this conversation. Tell the person \
+             who has it, and end your turn; do not wait for it.",
+            word(&body["message"]["bot"])
+        ),
+        "skip_reply" => "Nothing of yours is posted to the room for this turn. End your turn now, without more words.".into(),
+        "ask_person" if body["shown_in"].is_string() => format!(
+            "{SHOWN} They also see it where this work began ({}); only they can answer it.",
+            word(&body["shown_in"])
+        ),
         "ask_person" => SHOWN.into(),
         "list_bots" => {
             let others = items(&body["bots"])

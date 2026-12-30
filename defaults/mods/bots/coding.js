@@ -16,6 +16,16 @@ export const agentOf = (host, key) => host.agents.find((one) => one.key === key)
 /** Whose work a job is, for a line about it. */
 export const worker = (host, task) => (task.cloud ? "Claude in the cloud" : task.coding ? agentOf(host, task.harness).name : "Subagent");
 
+/**
+ * Who asks, where a card in a bot's chat is a subagent's (`{ id, title }`): the job by its name, and whether it is coding work
+ * as far as its card in the chat or the list of jobs says.
+ */
+export function askedBy(host, subagent) {
+  const body = host.line?.ids.get(`job-${subagent.id}`)?.body, task = host.tasks?.find((one) => one.id === subagent.id);
+  const who = body?.cloud || task?.cloud ? "Claude in the cloud" : body?.coding || task?.coding ? "The coding agent" : "A subagent";
+  return { who, job: subagent.title || subagent.id, text: `${who} asks, at work on ${subagent.title ? `"${subagent.title}"` : "a job of this bot"}.` };
+}
+
 /** The same where there is little room for it. */
 export const briefly = (host, task) => (task.cloud ? "In the cloud" : worker(host, task));
 

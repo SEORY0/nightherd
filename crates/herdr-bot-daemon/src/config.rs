@@ -332,6 +332,11 @@ impl BotConfig {
         self.validate_rest(&harnesses::built_in())
     }
 
+    /// The same among these harnesses: the person's own can do a job, too.
+    pub fn validate_job_among(&self, known: &[Harness]) -> io::Result<()> {
+        self.validate_rest(known)
+    }
+
     fn validate_rest(&self, known: &[Harness]) -> io::Result<()> {
         own_id(&self.id)?;
         if self.name.trim().is_empty() || self.name.chars().any(char::is_control) {

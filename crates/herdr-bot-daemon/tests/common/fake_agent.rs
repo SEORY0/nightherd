@@ -422,6 +422,8 @@ impl Fake {
                 self.ask("ask");
             }
             "question" | "odd" | "own" => self.ask(text),
+            // Told that a call it gave up on was allowed, it goes on with that.
+            _ if text.contains("The person allowed") => self.write(&["Hel"], false),
             // `use Bash {"command": "ls"} ;; Write {...}`: asks for each in
             // turn, as claude does, and answers with what it was told.
             _ if text.starts_with("use ") => {

@@ -62,7 +62,7 @@ export function fromTask(message) {
   try {
     const end = JSON.parse(text.slice(text.indexOf("```json\n") + 8, text.lastIndexOf("\n```")));
     const how = end.state === "done" ? "" : `**${end.state === "stopped" ? "Stopped" : "Failed"}**${end.error ? `: ${end.error}` : ""}`;
-    return { title: end.title ?? "", text: [how, end.report, workedOn(end.cloud)].filter(Boolean).join("\n\n") || text, coding: /^\[(?:nightherd|herdr subagent)\] The coding agent/.test(text), cloud: end.cloud };
+    return { title: end.title ?? "", task: end.id ?? null, text: [how, end.report, workedOn(end.cloud)].filter(Boolean).join("\n\n") || text, coding: /^\[(?:nightherd|herdr subagent)\] The coding agent/.test(text), cloud: end.cloud };
   } catch {
     return { title: "", text };
   }

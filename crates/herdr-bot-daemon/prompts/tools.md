@@ -10,6 +10,8 @@
 - stop_all: halt all of your work when the person wants everything stopped.
 - start_coding: hand coding work in a project to the person's coding agent.
 - ask_bot / list_bots: work with the person's other assistants.
+- hand_off: give another assistant a whole job; the person gets its result here without you.
+- skip_reply: in a room, when you have nothing to add.
 - remember / correct / forget / recall / search_past: keep, fix, remove and look up what is known about the person and the world around them, and search earlier conversations.
 - propose_routine / list_routines: suggest and look at recurring or timed work.
 - list_channels / post_to_channel: the messengers you are linked to, and a message nobody there asked for.

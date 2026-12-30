@@ -6,11 +6,18 @@ pub(super) const HELP: &str = "\
 Subagents
   task start <text> [options] [-- <program> <args>...]
                             hand a job to a program of its own; its report comes
-                            back as a message
+                            back as a message. Where its harness can, it runs
+                            without a terminal, and shows in the bot's chat
       --bot <bot>           for whom (default: the bot whose terminal asks)
       --title <title>       how the lists call it (default: the start of the text)
       --harness <name>, --model <model>, --cwd <dir>
                             instead of the bot's own
+      --driver <structured|acp|terminal>
+                            how it runs, instead of what the settings say:
+                            through the adapter of its harness, as an ACP
+                            agent, or in a terminal. Only you can say this
+      --apps <app>,<app>    connected apps of the bot that the job may use; it
+                            has no others. Not in a terminal
       --coding              coding work, for the coding agent in the settings
       --cloud               the same in a cloud session of Claude Code, which goes on
                             while this machine is off. It has what is on GitHub, and
@@ -29,6 +36,8 @@ Subagents
   task hand-over <id>       what the terminal of a job for the cloud runs
   mcp <bot>                 the same as tools for the bot's harness, over MCP on
                             standard input and output
+  mcp <task> --job          the few tools of a subagent that runs without a
+                            terminal; the daemon starts this itself
 ";
 
 pub(super) fn run(context: &mut Context, action: &str, args: Vec<String>) -> Result<()> {
@@ -68,12 +77,12 @@ pub(super) fn run(context: &mut Context, action: &str, args: Vec<String>) -> Res
 }
 
 fn start(context: &mut Context, args: Vec<String>) -> Result<()> {
-    let values = ["bot", "title", "harness", "model", "cwd", "client-id"];
+    let values = ["bot", "title", "harness", "model", "cwd", "client-id", "driver", "apps"];
     let args = Args::parse(args, &values, &["coding", "cloud", "outlive-parent", "keep-open"])?;
     context.json |= args.switch("json");
     let [text] = args.exactly(["text"])?;
     let mut request = Request::new("task.start").with("text", or_stdin(text)?);
-    for (option, param) in [("bot", "bot"), ("title", "title"), ("harness", "harness"), ("model", "model"), ("client-id", "client_id")] {
+    for (option, param) in [("bot", "bot"), ("title", "title"), ("harness", "harness"), ("model", "model"), ("client-id", "client_id"), ("driver", "driver")] {
         if let Some(value) = args.value(option) {
             request = request.with(param, value);
         }
@@ -84,6 +93,10 @@ fn start(context: &mut Context, args: Vec<String>) -> Result<()> {
     }
     if let Some(cwd) = args.value("cwd") {
         request = request.with("working_directory", json!(std::path::absolute(cwd).map_err(|e| failed("invalid", e))?));
+    }
+    if let Some(apps) = args.value("apps") {
+        let apps: Vec<_> = apps.split(',').map(str::trim).filter(|app| !app.is_empty()).collect();
+        request = request.with("plugins", json!(apps));
     }
     if let Some(command) = &args.rest {
         request = request.with("command", json!(command));

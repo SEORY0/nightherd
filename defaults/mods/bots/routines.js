@@ -41,6 +41,8 @@ export function notification(notice) {
   const short = oneLine(text).slice(0, 240);
   if (kind === "outgoing") return { title: `A message to ${name} ${notice.state === "waiting" ? "waits for you" : "was not sent"}`, body: short, level: notice.state === "waiting" ? "info" : "error" };
   if (kind === "asks") return { title: `${name} ${notice.choice ? "asks" : "needs you"} (@${bot})`, body: short, level: "info" };
+  // A bot wrote @user: in a room, or where the person does not look by themselves.
+  if (kind === "mention") return { title: `${name} addresses you${notice.room ? ` in ${notice.room_name ?? notice.room}` : ""} (@${bot})`, body: short, level: "info" };
   if (kind === "draft") return { title: `@${bot} prepared a draft for you to send`, body: [name, short].filter(Boolean).join(": "), level: "info" };
   if (kind === "proposed") return { title: `@${bot} suggests a routine`, body: `${name} (${short})`, level: "info" };
   return { title: `${name} ${kind === "failed" ? "failed" : "is done"} (@${bot})`, body: short, level: kind === "failed" ? "error" : "success" };

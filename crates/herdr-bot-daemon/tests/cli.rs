@@ -713,7 +713,11 @@ fn how_far_a_bot_goes_and_the_look_at_everything_from_the_command_line() {
     text(home, &["settings", "set", "coding-agent", "grok"]);
     text(home, &["settings", "set", "coding-autonomy", "edits"]);
     let shown = text(home, &["settings", "set", "projects", dir, "/nowhere"]);
-    assert!(shown.ends_with(&format!("primary: ada\ncoding-agent: grok\nprojects: {dir}\n          /nowhere\ncoding-autonomy: edits\ncoding-packs: none\ncoding-cloud: off\nembedder: none (search goes by words)\nsummaries: on\n")), "{shown}");
+    assert!(shown.ends_with(&format!("primary: ada\ncoding-agent: grok\nprojects: {dir}\n          /nowhere\ncoding-autonomy: edits\ncoding-packs: none\ncoding-cloud: off\nsubagents: auto\nembedder: none (search goes by words)\nsummaries: on\n")), "{shown}");
+    // How the jobs that bots hand over run (Phase 23).
+    assert!(text(home, &["settings", "set", "subagents", "terminal"]).contains("\nsubagents: terminal\n"));
+    assert_eq!(json(home, &["settings", "set", "subagents", "sometimes"])["code"], "invalid");
+    assert!(text(home, &["settings", "set", "subagents", "auto"]).contains("\nsubagents: auto\n"));
     assert!(text(home, &["settings", "set", "coding-cloud", "on"]).contains("\ncoding-cloud: on\n"));
     assert_eq!(json(home, &["settings", "set", "coding-cloud", "perhaps"])["code"], "usage");
     assert!(text(home, &["bot", "list"]).contains("the main bot"));

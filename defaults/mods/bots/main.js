@@ -254,7 +254,7 @@ export default class Bots extends View {
   }
 
   /** A bot with something open beside its chat: what is known of it, its memory, its skills or its jobs. */
-  see(id, tab, cx) {
+  see(id, tab, cx, open = null) {
     if (this.part) {
       setShared("bots.tab", tab);
       setShared("bots.panel", true);
@@ -263,7 +263,11 @@ export default class Bots extends View {
     this.go({ kind: "bot", id }, cx);
     // The dialog has them in place of the chat.
     const Page = { memory: MemoryPage, library: LibraryPage, jobs: SubagentsPage, setup: SetupPage }[tab];
-    if (!this.part && Page) this.turn(new Page(this, UI, id), cx);
+    if (this.part || !Page) return;
+    const page = new Page(this, UI, id);
+    // A job that was asked for by its card shows what it was given and all of its report.
+    if (open && tab === "jobs") page.open.set(open, null);
+    this.turn(page, cx);
   }
 
   /** A slash before what is written, in place of the skill that is there: the skills to choose from show. */
@@ -340,7 +344,7 @@ export default class Bots extends View {
     if (!bot) return null;
     // What is in the cloud is not there.
     // Nor is what a bot does without a terminal: that shows in its chat.
-    const job = this.jobs(bot.id).find((one) => !away(one)), word = structured(bot) ? "" : this.status(bot.id);
+    const job = this.jobs(bot.id).find((one) => !away(one) && !structured(one)), word = structured(bot) ? "" : this.status(bot.id);
     if (word === "blocked") return { bot, word };
     // What it handed over is where the work goes on, also while it says so.
     if (job) return { bot, job, word: job.state === "blocked" ? "blocked" : "working" };
@@ -451,8 +455,8 @@ export default class Bots extends View {
     await this.store.look(this.botd, knownAgents);
     this.take();
     await this.moveSeen();
-    // The daemon tells the first window that asks, and the system when none does.
-    if (this.daemon.state === "online") for (const notice of (await this.botd(["routine", "notices"]).catch(() => ({}))).notices ?? []) if (!notice.choice || !this.faces(notice.bot)) notify(notification(notice));
+    // The daemon tells the first window that asks, and the system when none does. What a bot asks or says to the person in its own chat needs no word while they look at it.
+    if (this.daemon.state === "online") for (const notice of (await this.botd(["routine", "notices"]).catch(() => ({}))).notices ?? []) if (!(notice.choice || (notice.kind === "mention" && !notice.room)) || !this.faces(notice.bot)) notify(notification(notice));
   }
 
   /** Whether the person has the chat of that bot before them. */

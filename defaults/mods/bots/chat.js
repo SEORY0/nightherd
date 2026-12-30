@@ -8,14 +8,14 @@ import { outgoing } from "./channels.js";
 import { cardSaid, richCard } from "./cards.js";
 import { connectCard, connectOf } from "./connectors.js";
 import { Choices } from "./choices.js";
-import { agentOf, away, logo, worker } from "./coding.js";
+import { agentOf, askedBy, away, logo, worker } from "./coding.js";
 import { filesOf, pending } from "./composer.js";
 import { slash } from "./library.js";
 import { WIDE, avatar, card, chevron, desk, dropdown, edge, flip, lit, round, tilde } from "./look.js";
 import { oneLine } from "./routines.js";
 import { actionOf, draftCard, draftOf, draftWaits, heldCard, reviewSaid, ruleMenu } from "./safety.js";
 import { TASK_WORDS, taskColor } from "./subagents.js";
-import { endSaid, gist, head, pretty, progressSaid, reactors, steeredSaid, toolSays, toolsSay } from "./timeline.js";
+import { endSaid, gist, head, jobSaid, pretty, progressSaid, reactors, steeredSaid, toolSays, toolsSay } from "./timeline.js";
 import { clock, hints, moment, noticeOf, notices, runs, structured, typing } from "./transcript.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -60,7 +60,7 @@ export class Chat {
   ofBot(m) {
     if (m.choice) return this.choices.of(m);
     // What only a timeline has: the tools it used, what it asked to be allowed, and how a turn ended.
-    if (m.tools || m.approval || m.ended || m.draft) return m;
+    if (m.tools || m.approval || m.ended || m.draft || m.job) return m;
     // Of what the bot wrote only an answer has a state of its own: that its turn failed.
     const { host } = this, one = {
       id: m.id, at: m.at, text: m.text ?? "", steps: m.steps, state: m.outgoing && !(m.kind === "reply" && m.state === "failed") ? null : m.state, error: m.error,
@@ -86,9 +86,17 @@ export class Chat {
     if (m.kind === "tool") return { ...one, text: m.text.replace(/^\[nightherd\]\s*/, ""), card: { icon: I("terminal"), title: "What its tools returned", note: "Nightherd" } };
     const from = host.bots.find((bot) => bot.id === m.from), to = host.bots.find((bot) => bot.id === m.to);
     if (m.room) return { ...one, card: { icon: I("layers"), title: `${m.from === "user" ? "You" : this.name(m.from)} in ${host.rooms.find((room) => room.id === m.room)?.name ?? m.room}`, note: "A room" } };
+    // The job's own card has what came of it: here it is only said that the bot knows.
+    if (m.kind === "task" && m.carded) {
+      const what = m.title ? `"${m.title}"` : "its job", told = !m.state || m.state === "delivered";
+      return { ...one, quiet: told ? `${this.name(m.to)} was told how ${what} ended` : `Telling ${this.name(m.to)} how ${what} ended · ${(STATES[m.state] ?? m.state).toLowerCase()}${m.error ? `: ${m.error}` : ""}` };
+    }
     if (m.kind === "task") return { ...one, card: { icon: I("terminal"), title: m.title || "A job", note: m.cloud ? "Claude in the cloud" : m.coding ? "Coding agent" : "Subagent" } };
     if (m.kind === "routine") return { ...one, card: { icon: I("clock"), title: m.title || "A routine", note: "Routine" } };
     if (m.kind === "channel") return { ...one, whole: true, card: { icon: "mods/bots/chat.svg", title: `${m.from} from outside`, note: `in ${m.title}` } };
+    if (m.kind === "handoff") return { ...one, card: { bot: from, title: `${this.name(m.from)} ${m.handed?.failed ? "could not finish a job" : "finished a job"}`, note: [m.handed?.by ? `Handed over by ${this.name(m.handed.by)}` : "Handed over", m.handed?.job].filter(Boolean).join(": "), bad: Boolean(m.handed?.failed) } };
+    if (m.kind === "answer" && m.handOff) return { ...one, card: { bot: from, title: `${this.name(m.from)} ${m.failed ? "could not finish the job" : "is done with the job"}`, note: "Handed over", bad: Boolean(m.failed) } };
+    if (m.handOff) return { ...one, card: { bot: m.outgoing ? to : from, title: m.outgoing ? `Handed a job to ${this.name(m.to)}` : `${this.name(m.from)} hands over a job`, note: "" } };
     if (m.kind === "answer") return { ...one, card: { bot: from, title: `${this.name(m.from)} answered`, note: m.title } };
     if (m.outgoing && m.to !== "user") return { ...one, card: { bot: to, title: `${m.kind === "question" ? "Asked" : "Told"} ${this.name(m.to)}`, note: "" } };
     if (!m.outgoing && m.from !== "user") return { ...one, card: { bot: from, title: m.kind === "question" ? `${this.name(m.from)} asks` : `${this.name(m.from)}`, note: "" } };
@@ -104,7 +112,7 @@ export class Chat {
       id: m.message_id, at: m.created_at, text: m.text ?? "", who: m.via ? `${m.via.messenger}:${m.via.from}` : m.from, mine: m.from === "user" && !m.via,
       // With the room's timeline: who reacted, and what a bot showed there in its turn. Only the person's own are changed and taken back.
       entry: m.entry ?? null, files: m.deleted ? [] : m.attachments ?? [], reactions: m.reactions ?? [], reacts: Boolean(m.entry) && !m.deleted, own: Boolean(m.entry) && m.from === "user" && !m.via && !m.deleted, rich: m.card,
-      notes: m.edited && !m.deleted ? ["Edited"] : [], quiet: m.deleted ? `${m.from === "user" && !m.via ? "You" : this.name(m.from)} deleted a message` : null,
+      notes: [m.edited && !m.deleted ? "Edited" : "", m.mentions_user && !m.deleted ? "Addressed to you" : ""].filter(Boolean), quiet: m.deleted ? `${m.from === "user" && !m.via ? "You" : this.name(m.from)} deleted a message` : null,
       // Somebody outside wrote it, and not the person whose room it is.
       label: m.via ? `${m.via.from} from outside, in ${m.via.link} on ${m.via.messenger}` : null,
       late: late.map(says), bad: late.some((x) => x.state === "failed" || x.state === "lost"), warns: notices(m, room), about: about.filter(Boolean),
@@ -229,7 +237,7 @@ export class Chat {
    * All of its arguments show when asked for. Where a rule would change what happens to it the next time, the card offers to add one.
    */
   allowing(t, one, most) {
-    const { div, h_flex, v_flex, svg } = this.ui, { host } = this, { id, tool, args, reason, review, state, because, cut } = one.approval;
+    const { div, h_flex, v_flex, svg } = this.ui, { host } = this, { id, tool, args, reason, review, state, because, cut, subagent } = one.approval;
     const key = `details-${id}`, open = host.open.has(key), waits = state === "pending", busy = host.doing.has(`need:${id}`), bot = host.item(host.selected);
     const came = { allowed: "Allowed", denied: because ? `Denied: ${because}` : "Denied", expired: "Expired: nobody waits for it any more" }[state] ?? state;
     const about = reason.length > LONG && !open ? `${reason.slice(0, LONG).trimEnd()}…` : reason, { text, left } = head(pretty(args), 60);
@@ -240,6 +248,8 @@ export class Chat {
         .child(waits && bot ? avatar(this.ui, t, bot, "blocked", 22, card(t)) : svg(I(state === "allowed" ? "check" : "x")).size(15).flex_none().text_color(state === "allowed" ? t.muted : t.blocked))
         .child(div().flex_1().min_w(0).truncate().text_size(13).font_medium().text_color(t.foreground).child(waits ? `Wants to use ${tool}` : tool))
         .when(!waits, (el) => el.child(div().flex_none().max_w(300).truncate().text_size(12).text_color(state === "allowed" ? t.muted : t.blocked).child(came))))
+      // One of a subagent's says whose it is: the bot itself asked for nothing.
+      .when(Boolean(subagent), (el) => el.child(div().id(`bots-approval-whose-${id}`).px(13).pt(5).text_size(12.5).line_height("18px").text_color(t.muted).child(askedBy(host, subagent).text)))
       .when(Boolean(about), (el) => el.child(div().px(13).pt(5).text_size(12.5).line_height("18px").text_color(t.muted).child(about)))
       .when(!open && Boolean(action.text), (el) => el.child(v_flex().id(`bots-approval-action-${id}`).mx(9).mt(8).rounded(9).bg(t.hover).child(host.lines(t, action.text).border_t(0))
         .when(action.left > 0, (el) => el.child(div().px(10).pb(6).text_size(11).text_color(t.dim).child(`${action.left} more ${action.left === 1 ? "line" : "lines"} in Details`)))))
@@ -252,6 +262,38 @@ export class Chat {
         .child(div().flex_1())
         .when(waits, (el) => el.child(host.button(t, `bots-approval-deny-${id}`, "Deny", (_e, cx) => host.decide(id, false, cx), { off: busy }))
           .child(host.button(t, `bots-approval-allow-${id}`, "Allow", (_e, cx) => host.decide(id, true, cx), { primary: true, off: busy }))));
+  }
+
+  /**
+   * A job that the bot handed over, from its start to its report: what it is, whose work it is and how that runs, where it stands,
+   * and what came of it. One in a terminal is watched there; of the others the page of jobs has all there is.
+   */
+  job(t, one, most) {
+    const { div, h_flex, v_flex, svg } = this.ui, { host } = this, { job } = one, bot = host.selected.id, agent = agentOf(host, job.harness), said = jobSaid(job, agent.name);
+    const key = `card-${one.id}`, long = job.report.length > LONG, open = !long || host.open.has(key), stopping = host.doing.has(`stop:${job.id}`);
+    const terminal = host.taskTerminal(job.id), color = said.bad || said.waits ? t.blocked : t.muted;
+    const line = (id, text, tone = t.muted) => div().id(`bots-jobcard-${id}-${job.id}`).px(13).pt(5).text_size(12.5).line_height("18px").text_color(tone).child(text);
+    const look = terminal ? host.button(t, `bots-jobcard-open-${job.id}`, said.waits ? "Respond" : "Watch", () => host.watch(bot, job.id), { primary: said.waits })
+      : host.chip(t, `bots-jobcard-open-${job.id}`, "Details", (_e, cx) => host.see(bot, "jobs", cx, job.id));
+    return v_flex().id(`bots-jobcard-${job.id}`).w(most).rounded(16).bg(card(t)).border_1().border_color(said.waits ? t.input : edge(t))
+      .child(h_flex().px(13).pt(11).gap(10).items_center()
+        .child(agent.icon && !job.cloud ? logo(this.ui, agent, 15).text_color(t.muted) : svg(job.cloud ? "mods/bots/cloud.svg" : I("terminal")).size(15).flex_none().text_color(t.muted))
+        .child(div().flex_1().min_w(0).truncate().text_size(13).font_medium().text_color(t.foreground).child(job.title || "A job"))
+        .child(h_flex().flex_none().gap(6).items_center().child(host.dot(t, taskColor(job.state)).size(6)).child(div().text_size(12).text_color(color).child(said.state))))
+      .child(line("who", [said.who, said.how].filter(Boolean).join(" · ")))
+      .when(Boolean(said.line), (el) => el.child(line("progress", said.line, t.dim).truncate()))
+      // What it asks is a card of its own here, below this one.
+      .when(said.waits && !terminal, (el) => el.child(line("waits", "It waits for you: what it asks is in this chat.", t.blocked)))
+      .when(Boolean(job.error), (el) => el.child(line("error", job.error, said.bad ? t.blocked : t.muted)))
+      .when(Boolean(job.report), (el) => el.child(v_flex().id(`bots-jobcard-report-${job.id}`).mx(9).mt(8).px(10).py(8).gap(7).rounded(9).bg(t.hover)
+        .when(long, (el) => el.cursor_pointer().on_click((_e, cx) => host.toggle(key, cx)))
+        .children(open ? host.body(t, one.id, job.report) : [div().text_size(12.5).line_height("18px").text_color(t.muted).child(`${oneLine(job.report).slice(0, 190).trimEnd()}…`)])
+        .when(job.cut && open, (el) => el.child(div().text_size(11).text_color(t.dim).child("The rest was cut: Details has all of it")))))
+      .child(h_flex().px(9).pt(8).pb(9).gap(6).items_center()
+        .child(look)
+        .children(long ? [host.chip(t, `bots-jobcard-fold-${job.id}`, open ? "Fold the report" : "The whole report", (_e, cx) => host.toggle(key, cx), open)] : [])
+        .child(div().flex_1())
+        .children(said.open ? [host.button(t, `bots-jobcard-stop-${job.id}`, stopping ? "Stopping…" : "Stop", (_e, cx) => host.stop({ id: bot }, { id: job.id }, cx), { off: stopping })] : []));
   }
 
   /** How a turn ended that did not end as it should, and the way on from one that failed or was cut off. Not from one that the person stopped. */
@@ -284,9 +326,9 @@ export class Chat {
     const editing = Boolean(one.entry) && host.editing?.entry === one.entry && host.editing.key === `${host.selected.kind}:${host.selected.id}`;
     const said = v_flex().flex_initial().min_w(0).when(mine, (el) => el.items_end()).when(!mine, (el) => el.items_start())
       .when(Boolean(faces && !mine && !up), (el) => el.child(div().px(12).pb(3).max_w(most).truncate().text_size(11.5).text_color(t.muted).child(one.label ?? bot?.name ?? `@${one.who}`)))
-      .child(editing ? this.editor(t, one, most) : one.connect ? connectCard(host, this.ui, t, one.id, one.connect, one.rich, most) : one.rich ? richCard(host, this.ui, t, one.id, one.rich, most, bot ?? host.item(host.selected)) : one.tools ? this.tools(t, one, most) : one.approval ? this.allowing(t, one, most) : one.draft ? draftCard(host, this.ui, t, draftOf(one.draft, host.selected.id), { width: most }) : one.choice ? this.choices.card(t, one, most) : one.card ? this.aside(t, one, most) : this.bubble(t, one, { up, down, most })).children(this.reactions(t, one)).children(this.foot(t, one));
+      .child(editing ? this.editor(t, one, most) : one.connect ? connectCard(host, this.ui, t, one.id, one.connect, one.rich, most) : one.rich ? richCard(host, this.ui, t, one.id, one.rich, most, bot ?? host.item(host.selected)) : one.tools ? this.tools(t, one, most) : one.job ? this.job(t, one, most) : one.approval ? this.allowing(t, one, most) : one.draft ? draftCard(host, this.ui, t, draftOf(one.draft, host.selected.id), { width: most }) : one.choice ? this.choices.card(t, one, most) : one.card ? this.aside(t, one, most) : this.bubble(t, one, { up, down, most })).children(this.reactions(t, one)).children(this.foot(t, one));
     // Nothing to copy from what is no text.
-    const beside = !one.tools && !one.approval && !one.draft && !editing && (this.over === one.id || host.open.has(`steps-${one.id}`) || host.menus.open === `bots-react-${one.id}` || (Boolean(one.entry) && host.deleting === one.entry)) ? [this.actions(t, one)] : [];
+    const beside = !one.tools && !one.approval && !one.draft && !one.job && !editing && (this.over === one.id || host.open.has(`steps-${one.id}`) || host.menus.open === `bots-react-${one.id}` || (Boolean(one.entry) && host.deleting === one.entry)) ? [this.actions(t, one)] : [];
     const face = faces && !mine ? [div().flex_none().w(28).child(down ? div() : bot ? avatar(this.ui, t, bot, "idle", 28, t.background) : h_flex().size(28).rounded(14).bg(card(t)).items_center().justify_center().child(this.ui.svg("mods/bots/chat.svg").size(14).text_color(t.muted)))] : [];
     return h_flex().id(`bots-msg-${one.id}`).w(width).gap(8).when(mine, (el) => el.justify_end())
       // What a search led here for stands out.
@@ -342,8 +384,9 @@ export class Chat {
       const busy = host.doing.has(`need:${one.id}`), button = (key, label, onClick, primary = false) => host.button(t, `bots-approval-${key}-${one.id}`, label, onClick, { primary, off: busy });
       const about = one.text.length > LONG ? `${one.text.slice(0, LONG).trimEnd()}…` : one.text;
       return this.asks(t, `bots-approval-${one.id}`, {
-        mark: avatar(this.ui, t, item, "blocked", 30, card(t)), title: one.terminal ? `${item.name} needs you` : `${item.name} wants to use ${one.title || "a tool"}`,
-        text: about || (one.terminal ? "It asks for permission in its terminal." : "It waits until you say yes or no."),
+        // One of a subagent's says whose it is.
+        mark: avatar(this.ui, t, item, "blocked", 30, card(t)), title: one.terminal ? `${item.name} needs you` : `${one.subagent ? `${askedBy(host, one.subagent).who} of ${item.name}` : item.name} wants to use ${one.title || "a tool"}`,
+        text: [one.subagent?.title ? `For "${one.subagent.title}"` : "", about].filter(Boolean).join(": ") || (one.terminal ? "It asks for permission in its terminal." : "It waits until you say yes or no."),
         buttons: [...(one.terminal ? [button("open", shows ? "Go there" : "Look", () => host.watch(item.id))] : []),
           button("deny", "Deny", (_e, cx) => host.decide(one.id, false, cx)), button("allow", "Allow", (_e, cx) => host.decide(one.id, true, cx), true)],
       });
@@ -367,12 +410,13 @@ export class Chat {
     const { div, h_flex, v_flex, svg } = this.ui, { host } = this, jobs = host.jobs(bot.id);
     if (!jobs.length) return [];
     const row = (task) => {
-      const agent = agentOf(host, task.harness), waits = task.state === "blocked", go = () => host.watch(bot.id, task.id);
+      // One without a terminal has no place to be watched: what it asks is in this chat, and the page of jobs has the rest.
+      const agent = agentOf(host, task.harness), waits = task.state === "blocked", apart = structured(task), go = (_e, cx) => (apart ? host.see(bot.id, "jobs", cx, task.id) : host.watch(bot.id, task.id));
       return h_flex().id(`bots-job-${task.id}`).flex_none().h(46).pl(15).pr(9).gap(12).items_center().cursor_pointer().on_click(go)
         .child(agent.icon ? logo(this.ui, agent, 15).text_color(t.muted) : svg(I("terminal")).size(15).flex_none().text_color(t.muted))
         .child(v_flex().flex_1().min_w(0).child(div().truncate().text_size(13).text_color(t.foreground).child(task.title))
           .child(h_flex().gap(6).items_center().child(host.dot(t, taskColor(task.state)).size(6)).child(div().min_w(0).truncate().text_size(12).text_color(waits ? t.blocked : t.muted).child(`${worker(host, task)} · ${TASK_WORDS[task.state] ?? task.state}`))))
-        .child(host.button(t, `bots-job-open-${task.id}`, waits ? "Respond" : away(task) ? "Details" : "Watch", (_e, cx) => { cx.stop_propagation(); go(); }, { primary: waits }));
+        .child(host.button(t, `bots-job-open-${task.id}`, apart ? "Details" : waits ? "Respond" : away(task) ? "Details" : "Watch", (e, cx) => { cx.stop_propagation(); go(e, cx); }, { primary: waits && !apart }));
     };
     return [v_flex().id("bots-jobs").flex_none().w_full().max_h(JOBS * 46 + 2).overflow_y_scroll().rounded(20).bg(card(t)).border_1().border_color(edge(t)).shadow_md().children(jobs.map(row))];
   }

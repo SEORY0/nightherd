@@ -21,12 +21,16 @@ pub enum Report<'a> {
     Last,
     /// With a command, `command task report <id>`.
     Command { command: &'a str, id: &'a str },
+    /// With the last message of a session without a terminal, which also
+    /// brings its questions to the person and their answers.
+    Session,
 }
 
 impl Report<'_> {
     pub fn told(&self) -> String {
         match self {
             Report::Last => part("job", "last").to_owned(),
+            Report::Session => part("job", "session").to_owned(),
             Report::Command { command, id } => {
                 fill(part("job", "command"), &[("command", command), ("id", id)])
             }
@@ -117,7 +121,8 @@ pub struct Room<'a> {
     pub context: &'a str,
     /// The messenger that the turn is also posted to, if it is.
     pub seen_through: Option<&'a str>,
-    /// The command that answers.
+    /// The command that answers. Without one, what the bot says last in its
+    /// turn is posted to the room by itself.
     pub reply: &'a str,
     /// No further bot is reached from here.
     pub last_hop: bool,
@@ -137,13 +142,20 @@ pub fn room(room: &Room) -> String {
     } else {
         ""
     };
+    let seen = seen.as_deref().unwrap_or_default();
+    let answer = match room.reply.is_empty() {
+        true => fill(part("room", "auto"), &[("seen", seen)]),
+        false => fill(
+            part("room", "command"),
+            &[("seen", seen), ("reply", room.reply)],
+        ),
+    };
     let values = [
         ("name", room.name),
         ("bot", room.bot),
         ("sender", sender.as_str()),
         ("context", room.context),
-        ("seen", seen.as_deref().unwrap_or_default()),
-        ("reply", room.reply),
+        ("answer", answer.as_str()),
         ("last", last),
     ];
     fill(part("room", ""), &values)
@@ -186,6 +198,23 @@ pub fn request(from: &str, request: &str, back: &Back) -> String {
     };
     fill(
         part("request", ""),
+        &[("from", from), ("request", request), ("back", &back)],
+    )
+}
+
+/// What a bot reads when another one hands it a whole job: `request` is the
+/// job as a JSON string. What it says last is the result, which is shown
+/// where the work began.
+pub fn handoff(from: &str, request: &str, back: &Back) -> String {
+    let back = match back {
+        Back::Last => fill(part("handoff", "last"), &[("from", from)]),
+        Back::Command { command, bot, id } => fill(
+            part("handoff", "command"),
+            &[("from", from), ("command", command), ("bot", bot), ("id", id)],
+        ),
+    };
+    fill(
+        part("handoff", ""),
         &[("from", from), ("request", request), ("back", &back)],
     )
 }

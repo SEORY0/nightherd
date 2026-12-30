@@ -18,9 +18,15 @@ Background
   settings set primary <bot|none>
                             the bot you talk to first: it knows the others and
                             passes work on to them
-  settings set coding-agent <claude|codex|grok|none>
-                            who does the coding work that bots hand over
+  settings set coding-agent <harness|none>
+                            who does the coding work that bots hand over:
+                            claude, codex, grok or another of `harness list`
                             (none: the bot's own program)
+  settings set subagents <auto|adapter|terminal>
+                            how the jobs that bots hand over run: without a
+                            terminal wherever the harness has an adapter, always
+                            in a terminal, or (auto) without one only where that
+                            was tried with a real account
   settings set projects <folder>... | none
   settings set coding-autonomy <ask|edits|auto>
                             what it may do in those folders without asking you
@@ -102,6 +108,7 @@ pub(super) fn settings(context: &mut Context, action: &str, args: Vec<String>) -
             ("coding-autonomy", word(&coding["autonomy"])),
             ("coding-packs", or_else(items(&coding["packs"]).map(word).collect(), "none").replace('\n', ", ")),
             ("coding-cloud", if coding["cloud"] == true { "on" } else { "off" }.into()),
+            ("subagents", or(&settings["subagents"], "auto")),
             ("embedder", embedder_line(&settings["embedder"])),
             ("summaries", if settings["summaries_off"] == true { "off" } else { "on" }.into()),
         ];
@@ -170,7 +177,8 @@ pub(super) fn settings(context: &mut Context, action: &str, args: Vec<String>) -
                 "primary" => ("primary", Some(value).filter(|value| value != "none")),
                 "coding-agent" => ("coding_agent", Some(value).filter(|value| value != "none")),
                 "coding-autonomy" => ("coding_autonomy", Some(value)),
-                _ => return usage(format!("unknown setting {name:?}; there are keep-awake, primary, coding-agent, projects, coding-autonomy, coding-packs, coding-cloud, embedder and summaries")),
+                "subagents" => ("subagents", Some(value)),
+                _ => return usage(format!("unknown setting {name:?}; there are keep-awake, primary, coding-agent, projects, coding-autonomy, coding-packs, coding-cloud, subagents, embedder and summaries")),
             };
             context.show(&by_caller(Request::new("settings.update").with(param, value)), shown)
         }

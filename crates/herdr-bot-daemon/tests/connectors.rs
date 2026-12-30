@@ -3,6 +3,8 @@
 //! HTTP server on 127.0.0.1. No real service is asked anything.
 
 mod common;
+#[path = "common/fake_agent.rs"]
+mod fake_agent;
 
 use common::Rig;
 use herdr_bot_daemon::channels::secrets::Secrets;
@@ -510,6 +512,16 @@ impl Bench {
         let mut all = String::new();
         walk(self.tmp.path(), &mut all);
         all
+    }
+}
+
+/// No test but a program: an agent that only plays claude, for the subagent
+/// that runs without a terminal.
+#[test]
+fn fake_agent() {
+    if let Ok(role) = std::env::var("FAKE_AGENT") {
+        fake_agent::run(&role);
+        std::process::exit(0);
     }
 }
 
@@ -2049,4 +2061,270 @@ fn the_person_connects_a_server_from_the_command_line_and_a_bot_has_its_tools_bo
         let text = String::from_utf8_lossy(&std::fs::read(file).unwrap()).into_owned();
         assert!(!text.contains(STDIO_TOKEN), "{}", file.display());
     }
+}
+
+/// A bench with the fake agent for every harness that has an adapter, and
+/// where the agents write down what they were started with and sent.
+fn with_agents() -> (Bench, std::path::PathBuf) {
+    let mut bench = Bench::new(Duration::from_millis(150));
+    let log = bench.tmp.path().join("agents.log");
+    let env = [("FAKE_AGENT", "claude"), ("FAKE_ENV", "1")].map(|(k, v)| (k.to_owned(), v.to_owned()));
+    let mut env: std::collections::BTreeMap<String, String> = env.into();
+    env.insert("FAKE_LOG".into(), log.to_string_lossy().into_owned());
+    let options = ServiceOptions {
+        connector_wait: Duration::from_millis(150),
+        reviewer: bench.reviewer.clone(),
+        harnesses: Box::new(|home| {
+            let (mut harnesses, problems) = herdr_bot_daemon::harness::registry::list(home)?;
+            for harness in &mut harnesses {
+                if let Some(structured) = &mut harness.structured {
+                    structured.argv = fake_agent::again();
+                }
+            }
+            Ok((harnesses, problems))
+        }),
+        session_env: env,
+        ..bench.rig.options()
+    };
+    bench.rig.service = None;
+    let service = Service::open(&bench.rig.home(), bench.rig.core.clone(), options).unwrap();
+    bench.rig.service = Some(Arc::new(service));
+    (bench, log)
+}
+
+#[test]
+fn a_subagent_has_only_the_apps_of_its_job_and_its_calls_wait_in_the_chat_of_its_bot() {
+    let (bench, log) = with_agents();
+
+    bench.ok("bot.create", json!({"id": "main"}));
+    bench.ok("settings.update", json!({"primary": "main"}));
+    bench.notes();
+    for (tool, grade) in [("search", "read"), ("update_note", "write"), ("send_note", "send")] {
+        bench.grade("notes", tool, grade);
+    }
+    // Two subagents of the same bot: one whose job was given the app, one without.
+    let job = |title: &str, plugins: Value| {
+        let params = json!({"bot": "main", "text": "<<slow>>", "title": title, "plugins": plugins});
+        let started = bench.ok("task.start", params);
+        let id = started["task"]["id"].as_str().unwrap().to_owned();
+        bench.service().tend(&id).unwrap();
+        let prefix = format!("session:{id}:");
+        let session = || {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            let lines = text.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok());
+            let mut sessions = lines.filter_map(|line| line["env"]["session"].as_str().map(str::to_owned));
+            sessions.find(|session| session.starts_with(&prefix))
+        };
+        bench.until("the start of its program", || session().is_some());
+        (id, session().unwrap())
+    };
+    let (bare_id, bare) = job("Bare", json!([]));
+    let (id, with) = job("Notes", json!(["notes"]));
+
+    // Each is offered what its job was given, and no more.
+    // It asks as itself, by the id of its job, as its tools do.
+    let offered = |job: &str, caller: &str| names(&bench.ok("connector.offer", json!({"bot": job, "caller": caller}))["tools"]);
+    assert_eq!(offered(&bare_id, &bare), Vec::<String>::new());
+    assert!(offered(&id, &with).contains(&"notes__search".to_owned()));
+    assert_eq!(bench.ask("connector.offer", json!({"bot": "main", "caller": with})), Err("not_allowed".into()));
+    let (code, why) = bench.call(&bare, &bare_id, "notes__search", json!({"q": "tea"})).unwrap_err();
+    assert_eq!(code, "not_allowed", "{why}");
+    assert!(why.contains("not among those your job was given"), "{why}");
+    // What it reads comes back marked as data, as for its bot.
+    let found = bench.call(&with, &id, "notes__search", json!({"q": "tea"})).unwrap();
+    assert!(found.to_string().contains("found: tea"), "{found}");
+    assert_eq!((&found["untrusted"], &found["source"]), (&json!(true), &json!("connector:notes")), "{found}");
+    // The grades hold for it too: what sends is nobody's but the person's.
+    let (code, why) = bench.call(&with, &id, "notes__send_note", json!({})).unwrap_err();
+    assert_eq!(code, "not_allowed", "{why}");
+    // Which apps a bot has is not a subagent's to ask for.
+    let asked = bench.ask("connector.ask", json!({"bot": id, "app": "notes", "caller": with}));
+    assert_eq!(asked, Err("not_allowed".into()));
+
+    // What the review is not sure of waits for the person in the chat of its bot, as this subagent's.
+    bench.reviewer.allows.store(false, Ordering::Relaxed);
+    let (code, why) = bench.call(&with, &id, "notes__update_note", json!({"q": "tea"})).unwrap_err();
+    assert_eq!(code, "waiting", "{why}");
+    let card = bench.approvals().pop().unwrap();
+    assert_eq!((&card["bot"], &card["tool"]), (&json!("main"), &json!("notes__update_note")), "{card}");
+    assert_eq!((&card["task"], &card["subagent"]), (&json!(id), &json!("Notes")), "{card}");
+    let chat = bench.ok("timeline.list", json!({"conv": "bot:main", "limit": 100}));
+    let entries = chat["entries"].as_array().unwrap();
+    let shown = entries.iter().find(|entry| entry["id"] == card["id"]).unwrap();
+    assert_eq!(shown["body"]["subagent"], json!({"id": id, "title": "Notes"}), "{shown}");
+    assert_eq!(bench.ok("task.show", json!({"id": id}))["task"]["state"], "blocked");
+    // It cannot say yes to itself; the person's yes holds for that call of that subagent.
+    let decide = json!({"id": card["id"], "allow": true});
+    let mut own = decide.clone();
+    own["caller"] = json!(with);
+    assert_eq!(bench.ask("approval.decide", own), Err("not_allowed".into()));
+    bench.ok("approval.decide", decide);
+    assert!(bench.call(&with, &id, "notes__update_note", json!({"q": "tea"})).is_ok());
+    assert_eq!(bench.ok("task.show", json!({"id": id}))["task"]["state"], "running");
+    // Stopped, nothing of it waits any more.
+    let _ = bench.call(&with, &id, "notes__update_note", json!({"q": "more"}));
+    assert_eq!(bench.approvals().len(), 1);
+    bench.ok("task.stop", json!({"id": id}));
+    assert!(bench.approvals().is_empty());
+}
+
+#[test]
+fn what_is_decided_late_about_a_subagents_call_reaches_it_when_its_turn_ends() {
+    let (bench, log) = with_agents();
+    bench.ok("bot.create", json!({"id": "main"}));
+    bench.ok("settings.update", json!({"primary": "main"}));
+    bench.notes();
+    bench.grade("notes", "update_note", "write");
+    // Nothing is allowed without the person.
+    bench.reviewer.allows.store(false, Ordering::Relaxed);
+    let sent = || std::fs::read_to_string(&log).unwrap_or_default();
+    let state = |id: &str| bench.ok("task.show", json!({"id": id}))["task"]["state"].clone();
+    // Takes in what the sessions say until something holds.
+    let pumped = |what: &str, holds: &dyn Fn() -> bool| {
+        bench.until(what, || {
+            bench.service().pump();
+            holds()
+        })
+    };
+    let card = |tool: &str| {
+        let cards = bench.approvals();
+        let found = cards.iter().find(|card| card["tool"] == tool).cloned();
+        found.unwrap_or_else(|| panic!("no card for {tool} in {cards:?}"))
+    };
+    // A subagent that stands at a question of its harness, in the middle of its turn.
+    let job = |title: &str| {
+        let text = "Build it. <<use Bash {\"command\": \"make\"}>>";
+        let params = json!({"bot": "main", "text": text, "title": title, "plugins": ["notes"]});
+        let id = bench.ok("task.start", params)["task"]["id"].as_str().unwrap().to_owned();
+        bench.service().tend(&id).unwrap();
+        pumped("its question", &|| bench.approvals().len() == 1);
+        let prefix = format!("session:{id}:");
+        let lines = sent();
+        let lines = lines.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok());
+        let mut sessions = lines.filter_map(|line| line["env"]["session"].as_str().map(str::to_owned));
+        let session = sessions.find(|session| session.starts_with(&prefix)).unwrap();
+        (id, session)
+    };
+    let call = |session: &str, id: &str| bench.call(session, id, "notes__update_note", json!({"q": "tea"}));
+
+    // Its call gives up waiting, and the person says yes while it is still at that turn.
+    let (id, session) = job("Notes");
+    assert_eq!(call(&session, &id).unwrap_err().0, "waiting");
+    bench.ok("approval.decide", json!({"id": card("notes__update_note")["id"], "allow": true}));
+    bench.service().pump();
+    // Its turn is not cut off for that: it hears nothing yet.
+    assert!(!sent().contains("The person allowed"), "{}", sent());
+    assert_eq!(state(&id), "blocked");
+    // The turn ends: what would have been its report is not one, and it is told as its next message.
+    bench.ok("approval.decide", json!({"id": card("Bash")["id"], "allow": true}));
+    pumped("the word of the yes", &|| sent().contains("The person allowed notes__update_note"));
+    pumped("its next turn", &|| state(&id) == "running");
+    assert!(bench.ok("task.show", json!({"id": id}))["task"]["report"].is_null());
+    // The yes still holds for that call, once.
+    assert!(call(&session, &id).is_ok());
+    assert_eq!(call(&session, &id).unwrap_err().0, "waiting");
+    bench.ok("task.stop", json!({"id": id}));
+    assert!(bench.approvals().is_empty());
+
+    // A no reaches it the same way, and it reports once it knows.
+    let (id, session) = job("Notes again");
+    assert_eq!(call(&session, &id).unwrap_err().0, "waiting");
+    bench.ok("approval.decide", json!({"id": card("notes__update_note")["id"], "allow": false}));
+    bench.service().pump();
+    assert!(!sent().contains("The person refused"), "{}", sent());
+    bench.ok("approval.decide", json!({"id": card("Bash")["id"], "allow": true}));
+    pumped("the end of the job", &|| {
+        let _ = bench.service().tend(&id);
+        state(&id) == "done"
+    });
+    assert!(sent().contains("The person refused notes__update_note"), "{}", sent());
+    // What it wrote after it was told, and not what it wrote before.
+    assert_eq!(bench.ok("task.show", json!({"id": id}))["task"]["report"], "Hello");
+
+    // One that is over is told nothing, and what was asked for it is gone with it.
+    let (id, session) = job("Notes once more");
+    assert_eq!(call(&session, &id).unwrap_err().0, "waiting");
+    let late = card("notes__update_note")["id"].clone();
+    bench.ok("task.stop", json!({"id": id}));
+    assert_eq!(bench.ask("approval.decide", json!({"id": late, "allow": true})), Err("not_found".into()));
+    assert_eq!(call(&session, &id).unwrap_err().0, "not_allowed");
+}
+
+#[test]
+fn a_subagent_told_of_a_late_yes_while_it_waits_for_an_answer_still_reports() {
+    let (bench, log) = with_agents();
+    bench.ok("bot.create", json!({"id": "main"}));
+    bench.ok("settings.update", json!({"primary": "main"}));
+    bench.notes();
+    bench.grade("notes", "update_note", "write");
+    // Nothing is allowed without the person.
+    bench.reviewer.allows.store(false, Ordering::Relaxed);
+    let sent = || std::fs::read_to_string(&log).unwrap_or_default();
+    let task = |id: &str| bench.ok("task.show", json!({"id": id}))["task"].clone();
+    let pumped = |what: &str, holds: &dyn Fn() -> bool| {
+        bench.until(what, || {
+            bench.service().pump();
+            holds()
+        })
+    };
+    let choices = || bench.ok("choice.list", json!({}))["choices"].as_array().unwrap().clone();
+
+    // A subagent whose turn ended at a question to the person: it is at no
+    // turn, and waits for the answer.
+    let params = json!({"bot": "main", "text": "Ask first. <<question>>", "title": "Notes", "plugins": ["notes"]});
+    let id = bench.ok("task.start", params)["task"]["id"].as_str().unwrap().to_owned();
+    bench.service().tend(&id).unwrap();
+    pumped("its question", &|| choices().len() == 1);
+    let prefix = format!("session:{id}:");
+    let lines = sent();
+    let lines = lines.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok());
+    let mut sessions = lines.filter_map(|line| line["env"]["session"].as_str().map(str::to_owned));
+    let session = sessions.find(|session| session.starts_with(&prefix)).unwrap();
+    let call = || bench.call(&session, &id, "notes__update_note", json!({"q": "tea"}));
+    // One more question, as its tool `ask_person` asks.
+    let questions = json!([{"question": "Go on?", "options": [{"label": "<<slow>>"}, {"label": "No"}]}]);
+    let asked = bench.ok("choice.ask", json!({"bot": id, "questions": questions, "caller": session}));
+    let own = asked["choices"][0].clone();
+    // Its call gives up waiting. A card from before the end of its turn was
+    // taken in goes with that turn, so it calls until one outlasts a look.
+    let card = || {
+        let cards = bench.approvals();
+        cards.into_iter().find(|card| card["tool"] == "notes__update_note")
+    };
+    bench.until("a card that stands while it waits", || {
+        bench.service().pump();
+        assert_eq!(call().unwrap_err().0, "waiting");
+        bench.service().pump();
+        card().is_some()
+    });
+    assert_eq!(task(&id)["state"], "blocked");
+    assert!(task(&id)["report"].is_null());
+
+    // The person says yes late: it is told at once, and goes on with that.
+    let card = card().unwrap();
+    bench.ok("approval.decide", json!({"id": card["id"], "allow": true}));
+    pumped("the word of the yes", &|| sent().contains("The person allowed notes__update_note"));
+
+    // Then the person answers a question of its own, while it is at the turn
+    // that the word began. Its harness ends that turn and begins one with
+    // the answer, which keeps it at work.
+    bench.ok("choice.answer", json!({"id": own, "picked": [0]}));
+    pumped("the turn of the answer", &|| sent().contains("answered your question \\\"Go on?"));
+    bench.service().pump();
+    // The yes it was told of holds for the turn that took the place of the
+    // one it was told in.
+    let called = call();
+    assert!(called.is_ok(), "{called:?} {}", task(&id));
+    assert_eq!(task(&id)["state"], "blocked");
+    assert!(task(&id)["report"].is_null());
+
+    // The other answer begins its last turn: that ends in its report, and
+    // the job is over.
+    bench.ok("choice.answer", json!({"id": choices()[0]["id"], "picked": [0]}));
+    pumped("the end of the job", &|| {
+        let _ = bench.service().tend(&id);
+        task(&id)["state"] == "done"
+    });
+    assert_eq!(task(&id)["report"], "Hello");
+    assert!(bench.approvals().is_empty());
 }

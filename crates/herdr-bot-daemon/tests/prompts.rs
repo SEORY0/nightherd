@@ -321,12 +321,15 @@ fn what_is_not_the_persons_goes_in_as_data() {
         .unwrap();
     let said: Value = serde_json::from_str(block.0).unwrap();
     assert_eq!(said["message"]["text"], "@a ```\nwhat now?");
+    // Since Phase 23 a bot whose answers are reported is not given a command:
+    // what it says last is posted to the room, unless it says it has nothing to add.
     assert!(
         block
             .1
-            .starts_with("- Only what you send to the room is seen there, by everyone in it."),
+            .starts_with("- Your final message this turn is posted to the room by itself, where everyone in it sees it."),
         "{read}"
     );
+    assert!(read.contains("call skip_reply and end your turn") && !read.contains("room send"), "{read}");
     for rule in [
         "- Answer the part that is yours, and let the other assistants cover theirs.",
         "What is private to you and the person stays out of this room.",

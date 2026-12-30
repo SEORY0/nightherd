@@ -158,7 +158,7 @@ fn core_and_everyday_name_only_tools_that_there_are() {
     for id in ["core", "everyday"] {
         for (path, text) in tree(&source().join(id)).iter().filter(|(path, _)| path.ends_with(".md")) {
             for later in [
-                "create_routine", "change_routine", "hand_off", "skip_reply", "ask_person_via_parent",
+                "create_routine", "change_routine", "ask_person_via_parent",
                 "capture-page", "find-a-time", "clear-the-inbox",
             ] {
                 assert!(!text.contains(later), "{id}/{path}: {later}");

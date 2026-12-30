@@ -238,9 +238,11 @@ fn bots_do_not_keep_each_other_busy_forever() {
         rig.turn("a", &a, "Hm");
     }
     assert_eq!(rig.asks("a", "b", "And?"), Err("refused".into()));
-    // Nor can it have another one do it, or a job. A plain dm still goes through.
+    // Nor can it have another one do it, or a job. Since Phase 23 a plain dm
+    // is one more in the row too, and so is a whole job handed over.
     assert_eq!(rig.ask("task.start", json!({"bot": "a", "text": "x"})), Err("refused".into()));
-    rig.ok("dm", json!({"from": "a", "to": "b", "text": "And?"}));
+    assert_eq!(rig.ask("dm", json!({"from": "a", "to": "b", "text": "And?"})), Err("refused".into()));
+    assert_eq!(rig.ask("dm", json!({"from": "a", "to": "b", "text": "And?", "hand_off": true})), Err("refused".into()));
     assert_eq!(rig.ask("dm", json!({"from": "a", "to": "a", "text": "And?", "ask": true})), Err("invalid".into()));
     // The person typed something in its terminal.
     rig.advance(1_000);
@@ -250,7 +252,7 @@ fn bots_do_not_keep_each_other_busy_forever() {
     }
     assert_eq!(rig.asks("a", "b", "And?"), Err("busy".into()));
     // Nobody typed them in yet.
-    assert_eq!(rig.queued("b").len(), 9);
+    assert_eq!(rig.queued("b").len(), 8);
 }
 
 #[test]
@@ -298,8 +300,15 @@ fn coding_work_goes_to_the_agent_that_the_person_chose() {
     ] {
         assert_eq!(rig.ask("settings.update", settings.clone()), Err(code.into()), "{settings}");
     }
-    let settings = rig.ok("settings.show", json!({}))["settings"]["coding"].clone();
-    assert_eq!(settings, json!({"agent": "codex", "autonomy": "edits", "projects": [app.path()], "packs": [], "cloud": false, "agents": ["claude", "codex", "grok"]}));
+    let mut settings = rig.ok("settings.show", json!({}))["settings"]["coding"].clone();
+    // Anybody of the harness registry may do it (Phase 23): the three it began with first, then the others.
+    let agents: Vec<String> = serde_json::from_value(settings["agents"].take()).unwrap();
+    assert_eq!(agents[..3], ["claude", "codex", "grok"]);
+    assert!(agents.iter().any(|agent| agent == "opencode") && !agents.iter().any(|agent| agent == "mine"));
+    settings.as_object_mut().unwrap().remove("agents");
+    assert_eq!(settings, json!({"agent": "codex", "autonomy": "edits", "projects": [app.path()], "packs": [], "cloud": false}));
+    rig.set(json!({"coding_agent": "opencode"}));
+    assert_eq!(rig.ok("settings.show", json!({}))["settings"]["coding"]["agent"], "opencode");
     rig.set(json!({"coding_agent": null}));
     assert_eq!(rig.ok("settings.show", json!({}))["settings"]["coding"].get("agent"), None);
 }

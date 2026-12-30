@@ -44,7 +44,9 @@ use crate::registry;
 use crate::review::{self, Opinion, Outcome};
 use crate::settings::Settings;
 use crate::store::{Kind as MessageKind, NewMessage, new_id};
+use crate::tasks::Task;
 use crate::time;
+use crate::work;
 use crate::timeline::{Kind as EntryKind, MAX_APPROVAL_BYTES, NewEntry, bot_conv, clip_value};
 
 /// With more tools than this, a bot is not listed them one by one: it looks
@@ -82,7 +84,14 @@ enum Said {
 #[derive(Clone, Debug, Serialize)]
 struct Waiting {
     id: String,
+    /// The bot in whose chat the card is: the one that calls, or the one
+    /// whose subagent does.
     bot: String,
+    /// The subagent that calls, and what its job is called.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subagent: Option<String>,
     /// The whole name, `<plugin>__<tool>`.
     tool: String,
     args: Value,
@@ -108,6 +117,7 @@ struct Waiting {
 /// The person allowed a call after the bot stopped waiting for it: the same
 /// call, made once more, runs once.
 struct Grant {
+    /// Who may make the call: a bot, or a subagent by its job's id.
     bot: String,
     fingerprint: u64,
     until_ms: u64,
@@ -1013,17 +1023,34 @@ impl Service {
 
     /// The bot a connector's tool is asked for. A subagent has none.
     fn connector_bot(&self, params: &Params) -> Result<BotConfig, ServiceError> {
-        if let Some((TASK_LABEL, _)) = self.owner(params)? {
-            let why = "connected apps are for bots, not for a subagent; say in your report what should be looked up or done";
-            return Err(ServiceError::new("not_allowed", why));
-        }
-        Ok(registry::load(&self.home, &params.text("bot")?)?)
+        Ok(self.connector_caller(params)?.0)
+    }
+
+    /// The bot a call is for, and the subagent that makes it, if one does. A
+    /// subagent has the apps that its job was given, of those that are
+    /// turned on for its bot now, and none of the others: its bot's settings
+    /// stand for it, with only these apps.
+    fn connector_caller(&self, params: &Params) -> Result<(BotConfig, Option<Task>), ServiceError> {
+        let Some((TASK_LABEL, id)) = self.owner(params)? else {
+            return Ok((registry::load(&self.home, &params.text("bot")?)?, None));
+        };
+        let task = self.job_of(&id).map_err(|_| {
+            let why = "connected apps are for bots, not for a subagent in a terminal; say in your report what should be looked up or done";
+            ServiceError::new("not_allowed", why)
+        })?;
+        let mut config = registry::load(&self.home, &task.bot)?;
+        config.plugins.retain(|app| task.plugins.contains(app));
+        // It works where its job says, and goes as far as its job was allowed.
+        config.autonomy = task.autonomy.unwrap_or(crate::config::Autonomy::Ask);
+        config.working_directory = Some(task.working_directory.clone());
+        Ok((config, Some(task)))
     }
 
     /// Who asks, for the record.
     fn connector_actor(&self, params: &Params, bot: &str) -> String {
         match self.owner(params) {
             Ok(Some((BOT_LABEL, id))) => format!("bot:{id}"),
+            Ok(Some((TASK_LABEL, id))) => format!("task:{id}"),
             // The person, for the bot.
             _ => format!("{} for {bot}", audit::PERSON),
         }
@@ -1123,6 +1150,11 @@ impl Service {
     /// turn it on for this bot. Nothing is connected here and no secret taken.
     pub(super) fn connector_ask(&self, params: Params) -> Reply {
         params.only(&["bot", "app", "why", "caller"])?;
+        // Which apps a bot has is between it and the person, not for a subagent to ask.
+        if let Some((TASK_LABEL, _)) = self.owner(&params)? {
+            let why = "a subagent has the apps that its job was given; say in your report which other one is needed";
+            return Err(ServiceError::new("not_allowed", why));
+        }
         let config = self.connector_bot(&params)?;
         let bot = config.id.clone();
         let app = params.text("app")?.trim().to_lowercase();
@@ -1241,7 +1273,7 @@ impl Service {
     /// A bot calls a connector's tool: `<plugin>__<tool>`.
     pub(super) fn connector_use(&self, params: Params) -> Reply {
         params.only(&["bot", "tool", "arguments", "caller"])?;
-        let config = self.connector_bot(&params)?;
+        let (config, job) = self.connector_caller(&params)?;
         let bot = config.id.as_str();
         let name = params.text("tool")?;
         let args = arguments(&params)?;
@@ -1272,9 +1304,10 @@ impl Service {
             _ => {
                 return refuse(
                     "not_allowed",
-                    format!(
-                        "the app {id:?} is not turned on for you. Ask the person with connect_app if you need it"
-                    ),
+                    match &job {
+                        Some(_) => format!("the app {id:?} is not among those your job was given. Say in your report what you need it for"),
+                        None => format!("the app {id:?} is not turned on for you. Ask the person with connect_app if you need it"),
+                    },
                 );
             }
         };
@@ -1307,8 +1340,12 @@ impl Service {
         }
         // 3. What its grade allows, in this turn.
         let (grade, confirmed) = plugin.policy.grade(tool);
-        let turn = self.active_turn(bot);
-        let outside = self.store().outside(bot);
+        // A subagent's job is one piece of work from its start to its report,
+        // and stays from outside if what began it was.
+        let (turn, outside) = match &job {
+            Some(job) => (Some(work::task(&job.id)), job.outside),
+            None => (self.active_turn(bot), self.store().outside(bot)),
+        };
         let summary = format!("{name} ({}) with {}", grade.word(), keys(&args));
         // The person's own yes to this very call, at a card.
         let mut by_person = false;
@@ -1324,6 +1361,7 @@ impl Service {
                 };
                 self.connector_wait(
                     &config,
+                    job.as_ref(),
                     &actor,
                     &name,
                     &args,
@@ -1549,6 +1587,7 @@ impl Service {
     fn connector_wait(
         &self,
         config: &BotConfig,
+        job: Option<&Task>,
         actor: &str,
         name: &str,
         args: &Value,
@@ -1558,6 +1597,8 @@ impl Service {
         summary: &str,
     ) -> Result<(), ServiceError> {
         let bot = config.id.as_str();
+        // Who makes the call: what was refused or allowed is theirs alone.
+        let who = job.map_or(bot, |job| job.id.as_str());
         let fingerprint = review::fingerprint(name, args);
         let now = self.now();
         // No is no for the rest of the turn.
@@ -1567,7 +1608,7 @@ impl Service {
             .lock()
             .unwrap()
             .iter()
-            .any(|(who, at, what)| who == bot && *at == turn && *what == fingerprint)
+            .any(|(by, at, what)| by == who && *at == turn && *what == fingerprint)
         {
             let why =
                 "the same was refused earlier in this turn. Do not try it again or another way";
@@ -1586,7 +1627,7 @@ impl Service {
             grants.retain(|grant| grant.until_ms > now);
             if let Some(place) = grants
                 .iter()
-                .position(|grant| grant.bot == bot && grant.fingerprint == fingerprint)
+                .position(|grant| grant.bot == who && grant.fingerprint == fingerprint)
             {
                 grants.remove(place);
                 return Ok(());
@@ -1595,7 +1636,7 @@ impl Service {
         let id = {
             let mut waiting = self.connectors.waiting.lock().unwrap();
             match waiting.iter_mut().find(|one| {
-                one.bot == bot && one.fingerprint == fingerprint && one.said == Said::Pending
+                one.bot == bot && one.task.as_deref() == job.map(|job| job.id.as_str()) && one.fingerprint == fingerprint && one.said == Said::Pending
             }) {
                 // The same call again joins the card that is there.
                 Some(one) => {
@@ -1607,6 +1648,8 @@ impl Service {
                     let one = Waiting {
                         id: new_id('a', now),
                         bot: bot.to_owned(),
+                        task: job.map(|job| job.id.clone()),
+                        subagent: job.map(|job| job.title.clone()),
                         tool: name.to_owned(),
                         args: args.clone(),
                         review: review.clone(),
@@ -1624,11 +1667,18 @@ impl Service {
                     if cut {
                         body["args_clipped"] = json!(true);
                     }
+                    // A subagent's card is in the chat of its bot, and says whose it is.
+                    if let Some(job) = job {
+                        body["subagent"] = json!({ "id": job.id, "title": job.title });
+                    }
                     let new = NewEntry {
                         id: Some(one.id.clone()),
-                        author: bot_conv(bot),
+                        author: match job {
+                            Some(job) => format!("task:{}", job.id),
+                            None => bot_conv(bot),
+                        },
                         kind: EntryKind::Approval,
-                        turn,
+                        turn: turn.filter(|_| job.is_none()),
                         reply_to: None,
                         body,
                     };
@@ -1636,6 +1686,9 @@ impl Service {
                     waiting.push(one);
                     drop(waiting);
                     self.chat_add(bot, new);
+                    if let Some(job) = job {
+                        self.job_waits(&job.id);
+                    }
                     self.audited(actor, Some(bot), "connector", summary.to_owned(), "asked");
                     id
                 }
@@ -1705,6 +1758,8 @@ impl Service {
                 message_id: None,
                 client_id: None,
                 trail: Some(trail),
+                origin: None,
+                hand_off: false,
             };
             store.enqueue(new, self.now())
         };
@@ -1746,14 +1801,14 @@ impl Service {
             if denied.len() >= 256 {
                 denied.remove(0);
             }
-            denied.push((one.bot.clone(), one.turn.clone(), one.fingerprint));
+            denied.push((one.task.clone().unwrap_or_else(|| one.bot.clone()), one.turn.clone(), one.fingerprint));
         }
         if !waited {
             // The call gave up waiting: the bot is told, and a yes holds for the same call once.
             let text = match allow {
                 true => {
                     self.connectors.grants.lock().unwrap().push(Grant {
-                        bot: one.bot.clone(),
+                        bot: one.task.clone().unwrap_or_else(|| one.bot.clone()),
                         fingerprint: one.fingerprint,
                         until_ms: now + APPROVAL_MS,
                     });
@@ -1767,7 +1822,24 @@ impl Service {
                     one.tool
                 ),
             };
-            self.connector_tell(&one.bot, text);
+            // A subagent that still runs is told itself, at the end of the
+            // turn it is at; its bot hears of it in the report. One that is
+            // over has nobody left to tell, and what was allowed goes with it.
+            match &one.task {
+                Some(task) => {
+                    if !self.job_tell(task, &text) {
+                        self.connectors
+                            .grants
+                            .lock()
+                            .unwrap()
+                            .retain(|grant| grant.bot != *task);
+                    }
+                }
+                None => self.connector_tell(&one.bot, text),
+            }
+        }
+        if let Some(task) = &one.task {
+            self.job_waits(task);
         }
         let mut patch = json!({ "state": if allow { "allowed" } else { "denied" } });
         if let Some(reason) = reason.filter(|_| !allow) {
@@ -1799,7 +1871,14 @@ impl Service {
     pub(super) fn connector_approvals_waiting(&self) -> Vec<Value> {
         let waiting = self.connectors.waiting.lock().unwrap();
         let open = waiting.iter().filter(|one| one.said == Said::Pending);
-        open.map(|one| json!({ "kind": "approval", "id": one.id, "bot": one.bot, "title": one.tool, "text": one.review["reason"], "at": one.at })).collect()
+        let waits = open.map(|one| {
+            let mut waits = json!({ "kind": "approval", "id": one.id, "bot": one.bot, "title": one.tool, "text": one.review["reason"], "at": one.at });
+            if let (Some(task), Some(title)) = (&one.task, &one.subagent) {
+                waits["subagent"] = json!({ "id": task, "title": title });
+            }
+            waits
+        });
+        waits.collect()
     }
 
     /// Those the person was not told of yet, each with its id for [`Self::connector_approval_told`].
@@ -1807,7 +1886,11 @@ impl Service {
         let waiting = self.connectors.waiting.lock().unwrap();
         let untold = waiting.iter().filter(|one| one.said == Said::Pending && !one.told).filter_map(|one| {
             let config = registry::load(&self.home, &one.bot).ok()?;
-            let text = format!("It wants to use {}, and waits for you: {}", one.tool, one.review["reason"].as_str().unwrap_or_default());
+            let who = match &one.subagent {
+                Some(title) => format!("Its subagent \"{title}\" wants"),
+                None => "It wants".to_owned(),
+            };
+            let text = format!("{who} to use {}, and waits for you: {}", one.tool, one.review["reason"].as_str().unwrap_or_default());
             let notice = json!({ "kind": "asks", "bot": config.id, "name": config.name, "text": text, "approval": one.id });
             Some((format!("{}{}", super::sessions::APPROVAL, one.id), notice))
         });
@@ -1846,12 +1929,37 @@ impl Service {
     /// The bot was stopped: what it asked to be allowed is not waited for,
     /// and what was allowed for later is not either.
     pub(super) fn connector_approvals_expire(&self, bot: &str) {
-        self.connector_approvals_drop(|one| one.bot == bot);
+        // Not what its subagents ask: each of those ends with its own job.
+        self.connector_approvals_drop(|one| one.bot == bot && one.task.is_none());
         self.connectors
             .grants
             .lock()
             .unwrap()
             .retain(|grant| grant.bot != bot);
+    }
+
+    /// The cards of a subagent whose turn ended: nobody waits at them any
+    /// more. What was allowed for later holds.
+    pub(super) fn connector_cards_expire_job(&self, task: &str) {
+        self.connector_approvals_drop(|one| one.task.as_deref() == Some(task));
+    }
+
+    /// The same, and what was allowed for later too: for a subagent whose
+    /// job is over, or whose turn ended with nothing more to be told.
+    pub(super) fn connector_approvals_expire_job(&self, task: &str) {
+        self.connector_cards_expire_job(task);
+        self.connectors
+            .grants
+            .lock()
+            .unwrap()
+            .retain(|grant| grant.bot != task);
+    }
+
+    /// How many calls of a subagent wait for the person.
+    pub(super) fn connector_approvals_job(&self, task: &str) -> usize {
+        let waiting = self.connectors.waiting.lock().unwrap();
+        let open = waiting.iter().filter(|one| one.said == Said::Pending && one.task.as_deref() == Some(task));
+        open.count()
     }
 
     /// Now and then: servers that nobody asked for a while are ended, and

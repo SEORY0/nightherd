@@ -12,7 +12,10 @@ function placeOf(cursor) {
 
 /** Whether an entry is something said to the person, which they may not have seen yet. As the daemon counts it. */
 export function said(conv, entry) {
-  const theirs = conv.startsWith("room:") ? entry.author !== "user" : entry.author === conv && entry.body?.to === undefined;
+  const { body } = entry, own = entry.author === conv && body?.to === undefined;
+  // In a bot's chat also what is shown there for somebody else: what a subagent or another bot asks, and what came of a job that was handed over.
+  const asked = entry.author !== "user" && ["choice", "approval"].includes(entry.kind), handed = body?.source === "handoff" || (body?.hand_off === true && body?.source === "answer");
+  const theirs = conv.startsWith("room:") ? entry.author !== "user" : own || asked || handed;
   return theirs && ["text", "attachment", "card", "choice", "approval", "draft"].includes(entry.kind);
 }
 
@@ -161,13 +164,29 @@ export const toolName = (name) => String(name || "A tool").replace(/^mcp__.+?__(
 function told(entry, bot, base) {
   const { body } = entry, kind = body.source ?? "message", from = body.from ?? "user";
   // A room's message has only what was said there. The others are read out of what the bot was told.
-  const message = { kind, text: body.text ?? "" }, inner = body.room ? null : fromTask(message) ?? fromAnswer(message) ?? fromRoutine(message) ?? fromChannel(message);
+  // So does the result of a job that was handed over: it is the other bot's own words, whatever they look like.
+  const handed = Boolean(body.hand_off) && kind === "answer";
+  const message = { kind, text: body.text ?? "" }, inner = body.room || handed ? null : fromTask(message) ?? fromAnswer(message) ?? fromRoutine(message) ?? fromChannel(message);
   return {
     ...base, ...carried(entry),
     // The person changes and takes back only what they wrote themselves, to this bot.
     own: entry.author === "user" && kind === "message" && !body.deleted,
-    kind, from, to: bot, room: body.room ?? null, title: inner?.title, text: inner?.text ?? body.text ?? "", coding: Boolean(inner?.coding), cloud: inner?.cloud, outgoing: false,
-    state: body.delivery ?? null, error: body.error ?? null, steered: body.steered ?? null, continues: Boolean(body.continues),
+    kind, from, to: bot, room: body.room ?? null, title: inner?.title, task: inner?.task ?? null, text: inner?.text ?? body.text ?? "", coding: Boolean(inner?.coding), cloud: inner?.cloud, outgoing: false,
+    // The result of a job the bot handed over is the person's to read: that the bot is not given it is no fault.
+    handOff: Boolean(body.hand_off), failed: handed && Boolean(body.failed), state: handed ? null : body.delivery ?? null, error: handed ? null : body.error ?? null, steered: body.steered ?? null, continues: Boolean(body.continues),
+  };
+}
+
+/** The subagent that asks, as an entry names it: `{ id, title }`, or null. */
+const asker = (one) => (one && typeof one === "object" && one.id ? { id: String(one.id), title: String(one.title ?? "") } : null);
+
+/** A job's card as the daemon keeps it in the chat of its bot (`job-<id>`). */
+function jobOf(entry, body) {
+  return {
+    id: body.task ?? entry.replace(/^job-/, ""), title: body.title ?? "", harness: body.harness ?? "", driver: body.driver ?? "terminal", coding: Boolean(body.coding), cloud: Boolean(body.cloud),
+    state: body.state ?? "starting", progress: body.progress ?? "", report: body.report ?? "", error: body.error ?? "", cut: Boolean(body.report_clipped), terminal: body.terminal ?? null,
+    // Where the work it belongs to began, and the piece of work that it stops with.
+    origin: body.origin_conv ?? null, tree: body.work_tree ?? null,
   };
 }
 
@@ -178,15 +197,19 @@ function itemOf(line, entry, bot) {
   if (kind === "tool" && quiet(body)) return null;
   if (kind === "tool") return { ...base, tool: { id, at, name: toolName(body.name), status: body.status ?? "running", input: body.input, output: body.output, ms: body.duration_ms, cut: { input: Boolean(body.input_clipped), output: Boolean(body.output_clipped) }, daemon: body.via === "daemon" } };
   // `raw` is the tool as its harness names it, which a rule is made of; `review` says why the daemon passed it on to the person.
-  if (kind === "approval") return { ...base, approval: { id, tool: body.tool ? toolName(body.tool) : "a tool", raw: body.tool ?? "", args: body.args, reason: body.reason ?? "", review: body.review ?? null, state: body.state ?? "pending", because: body.denied_because ?? "", cut: Boolean(body.args_clipped) } };
+  if (kind === "approval") return { ...base, approval: { id, tool: body.tool ? toolName(body.tool) : "a tool", raw: body.tool ?? "", args: body.args, reason: body.reason ?? "", review: body.review ?? null, state: body.state ?? "pending", because: body.denied_because ?? "", cut: Boolean(body.args_clipped), subagent: asker(body.subagent) } };
   // What the bot prepared for the person to send: the entry follows the draft.
   if (kind === "draft") return { ...base, draft: { ...body, id } };
   if (kind === "choice") {
     const picked = body.state === "answered" ? body.picked ?? [] : body.state === "skipped" ? [] : null;
     return {
-      ...base, kind: "choice", from: bot, to: "user", text: body.question ?? "", outgoing: true, state: body.delivery ?? null, error: body.error ?? null,
+      ...base, kind: "choice", from: body.asker?.id ?? bot, to: "user", text: body.question ?? "", outgoing: true, state: body.delivery ?? null, error: body.error ?? null,
       // The id is the question's, which an answer names: its entry is `m-<id>`.
-      choice: { id: id.replace(/^m-/, ""), options: body.options ?? [], several: Boolean(body.several), outside: Boolean(body.outside), picked, over: body.state === "closed" },
+      choice: { id: id.replace(/^m-/, ""), options: body.options ?? [], several: Boolean(body.several), outside: Boolean(body.outside), picked, over: body.state === "closed",
+        // Asked by another bot that works for this one, and where else the person sees it.
+        asker: body.asker ?? null, shownIn: body.relayed_to ?? null,
+        // Asked by a subagent of this bot, which gets the answer.
+        subagent: asker(body.subagent) },
     };
   }
   if (kind === "system") {
@@ -195,6 +218,8 @@ function itemOf(line, entry, bot) {
       if (body.outcome === "completed") return null;
       return { ...base, ended: { outcome: body.outcome, error: body.error ?? "", continued: Boolean(body.continued), goesOn: line.goesOn?.turn === id } };
     }
+    // A job that the bot handed to a subagent or to the coding agent: one card that follows it from its start to its report.
+    if (body.type === "job") return { ...base, job: jobOf(id, body) };
     if (body.type === "notice") return { ...base, kind: "notice", from: bot, to: "user", text: body.text ?? "", outgoing: true };
     return { ...told(entry, bot, base), from: "herdr" };
   }
@@ -203,8 +228,12 @@ function itemOf(line, entry, bot) {
   // One that asks the person to connect an app says which, and whether that is done.
   if (kind === "card") return { ...base, ...carried(entry), kind: "reply", from: bot, to: "user", text: "", outgoing: true, rich: body.card ?? {}, ...(body.connect ? { connect: body.connect } : {}) };
   if (kind !== "text") return null;
+  // What the bot said last in a room's turn is the room's, and shows there.
+  if (body.in_room) return null;
   if ("delivery" in body) return told(entry, bot, base);
-  if (body.to) return { ...base, kind: body.source ?? "dm", from: bot, to: body.to, text: body.text ?? "", outgoing: true };
+  // What came of a job that another bot handed on: it shows here, where the work began.
+  if (body.source === "handoff") return { ...base, ...carried(entry), kind: "handoff", from: body.from ?? entry.author?.replace(/^bot:/, "") ?? bot, to: "user", text: body.text ?? "", outgoing: true, handed: { by: body.by ?? null, job: body.job ?? "", failed: Boolean(body.failed) } };
+  if (body.to) return { ...base, kind: body.source ?? "dm", from: bot, to: body.to, text: body.text ?? "", outgoing: true, handOff: Boolean(body.hand_off) };
   // What the bot said to the person: a text of its session, or an answer that came another way.
   return { ...base, ...carried(entry), kind: "reply", from: bot, to: "user", text: body.text ?? "", outgoing: true, state: body.failed ? "failed" : null, screen: Boolean(body.screen), partial: Boolean(body.partial), via: body.via ?? null };
 }
@@ -215,6 +244,8 @@ export function shown(line, bot) {
   for (const entry of line.entries) {
     const item = itemOf(line, entry, bot);
     if (!item) continue;
+    // How a job ended is on its card: that the bot was told is a line, and not the report once more.
+    if (item.kind === "task" && item.task && line.ids.has(`job-${item.task}`)) item.carded = true;
     const before = list.at(-1);
     if (item.tool && before?.tools) before.tools.push(item.tool);
     else list.push(item.tool ? { id: `tools-${item.id}`, key: null, at: item.at, steps: [], tools: [item.tool] } : item);
@@ -235,7 +266,7 @@ export function inRoom(messages, entries) {
   const byId = new Map(entries.map((entry) => [entry.id, entry]));
   const list = messages.map((message) => {
     const entry = byId.get(`m-${message.message_id}`);
-    return entry ? { ...message, entry: entry.id, reactions: entry.body?.reactions ?? [] } : message;
+    return entry ? { ...message, entry: entry.id, reactions: entry.body?.reactions ?? [], mentions_user: Boolean(entry.body?.mentions_user) } : message;
   });
   // Nothing from before the page of messages that is shown.
   const from = Date.parse(messages[0]?.created_at ?? ""), page = messages.length ? from : -Infinity;
@@ -315,6 +346,21 @@ export function endSaid({ outcome, error, continued }) {
 
 /** How a message of the person's went into work that was under way. */
 export const steeredSaid = (how) => (how === "steered" ? "Went into the work under way" : how === "redirected" ? "Redirected the work: what it was at was stopped for this" : null);
+
+const JOB_STATES = { starting: "Starting", running: "Working", blocked: "Needs you", done: "Done", failed: "Failed", stopped: "Stopped" };
+const DRIVERS = { structured: "without a terminal", acp: "without a terminal, over ACP", terminal: "in a terminal" };
+
+/**
+ * A job's card in words: whose work it is and how it runs, where it stands, and the line below that while it is under way.
+ * `name` is what the window calls its program. `open`: it is not over; `bad`: it failed.
+ */
+export function jobSaid(job, name = job.harness) {
+  const open = ["starting", "running", "blocked"].includes(job.state);
+  const who = job.cloud ? "Claude in the cloud" : job.coding ? "Coding agent" : "Subagent";
+  // What is done in the cloud runs on no program here.
+  const how = job.cloud ? "" : [name, DRIVERS[job.driver] ?? job.driver].filter(Boolean).join(" ");
+  return { who, how, state: JOB_STATES[job.state] ?? job.state, open, bad: job.state === "failed", waits: job.state === "blocked", line: open ? job.progress : "" };
+}
 
 /** What a bot in a terminal says of its work, beside the way to watch it. */
 export function progressSaid(status) {

@@ -47,10 +47,12 @@ mod channels;
 mod chat;
 mod choices;
 mod cloud;
+mod collab;
 mod connectors;
 mod signin;
 mod drafts;
 mod identity;
+mod jobs;
 mod knowledge;
 mod memory;
 mod overview;
@@ -378,6 +380,8 @@ pub struct Service {
     turned: Turned,
     /// The bots that run without a terminal.
     sessions: sessions::Sessions,
+    /// The subagents that do.
+    jobs: jobs::Jobs,
     /// What the daemon follows of the bots that run in a terminal.
     terminal_state: terminals::Terminals,
     /// This program, for the commands that prompts tell bots to run. Asked for
@@ -415,6 +419,9 @@ pub struct Service {
     upkeep_marks: Mutex<()>,
     /// The servers of the connectors, and the calls that wait for the person.
     connectors: connectors::Connectors,
+    /// What bots do together: rooms they skip, mentions of the person, and
+    /// questions that show where the work began.
+    collab: collab::Collab,
 }
 
 impl Service {
@@ -466,6 +473,7 @@ impl Service {
             lines: Lines::default(),
             turned: Turned::default(),
             sessions: sessions::Sessions::default(),
+            jobs: jobs::Jobs::default(),
             terminal_state: terminals::Terminals::default(),
             program: program.unwrap_or_else(|_| "nightherd-botd".into()),
             me: OnceLock::new(),
@@ -482,6 +490,7 @@ impl Service {
             forgets: AtomicU64::new(0),
             upkeep_marks: Mutex::default(),
             connectors: connectors::Connectors::default(),
+            collab: collab::Collab::load(home),
         };
         // Deliveries of room messages that a crash kept from being queued.
         {
@@ -495,6 +504,7 @@ impl Service {
         service.memory_recover();
         service.packs_recover();
         service.sessions_recover();
+        service.jobs_recover();
         service.stops_recover();
         Ok(service)
     }
@@ -707,6 +717,7 @@ impl Service {
             "room.member.remove" => self.room_member_remove(params),
             "room.member.stop" => self.room_member_stop(params),
             "room.send" => self.room_send(params),
+            "room.skip" => self.room_skip(params),
             "room.history" => self.room_history(params),
             "core.status" => Ok(json!({ "core": self.probe_core() })),
             other => Err(ServiceError::new("unknown_op", format!("unknown op {other:?}"))),
@@ -733,13 +744,24 @@ impl Service {
         let mut settings = to_json(&Settings::load(&self.home)?)?;
         settings["keep_awake_supported"] = json!(awake::SUPPORTED);
         settings["primary"] = json!(self.primary());
-        settings["coding"]["agents"] = json!(CODING_AGENTS);
+        // Whoever can be started can do the coding work: the whole registry.
+        settings["coding"]["agents"] = json!(self.coding_agents());
+        settings["subagents"] = json!(Settings::load(&self.home)?.subagents);
         Ok(settings)
+    }
+
+    /// The harnesses that can do coding work, by their ids: those that come
+    /// with the app first, as they always were listed, then the others.
+    fn coding_agents(&self) -> Vec<String> {
+        let known = self.harnesses().unwrap_or_default();
+        let first = CODING_AGENTS.iter().map(|agent| (*agent).to_owned());
+        let rest = known.iter().map(|harness| harness.id.clone()).filter(|id| !CODING_AGENTS.contains(&id.as_str()));
+        first.chain(rest).collect()
     }
 
     /// Fields left out stay; null clears `primary` and `coding_agent`.
     fn settings_update(&self, params: Params) -> Reply {
-        params.only(&["keep_awake", "primary", "coding_agent", "coding_autonomy", "projects", "coding_packs", "coding_cloud", "embedder", "summaries", "caller"])?;
+        params.only(&["keep_awake", "primary", "coding_agent", "coding_autonomy", "projects", "coding_packs", "coding_cloud", "embedder", "summaries", "subagents", "caller"])?;
         self.person_only(&params)?;
         let _store = self.store();
         let mut settings = Settings::load(&self.home)?;
@@ -784,7 +806,10 @@ impl Service {
         if let Some(on) = params.optional::<bool>("summaries")? {
             settings.summaries_off = !on;
         }
-        settings.coding.validate(self.home.root())?;
+        if let Some(subagents) = params.optional("subagents")? {
+            settings.subagents = subagents;
+        }
+        settings.coding.validate(self.home.root(), &self.coding_agents())?;
         settings.save(&self.home)?;
         let changed: Vec<_> = params.0.keys().filter(|key| *key != "caller").cloned().collect();
         if !changed.is_empty() {
@@ -830,7 +855,7 @@ impl Service {
             }
             all.extend(store.tasks.all().filter(|t| t.state.open()).map(|t| (TASK_LABEL, t.id.clone())));
         }
-        self.sessions_at_work() || self.terminals_at_work() || all.iter().any(|(label, id)| matches!(self.core.find(label, id), Ok(Some(terminal)) if terminal.status == Status::Working))
+        self.sessions_at_work() || self.jobs_at_work() || self.terminals_at_work() || all.iter().any(|(label, id)| matches!(self.core.find(label, id), Ok(Some(terminal)) if terminal.status == Status::Working))
     }
 
     // Bots
@@ -1384,15 +1409,17 @@ impl Service {
         Err(ServiceError::new("secret_found", error))
     }
 
-    /// With `ask`, the answer comes back to the sender as a message.
+    /// With `ask`, the answer comes back to the sender as a message. With
+    /// `hand_off`, the other bot takes the whole job, and what comes of it is
+    /// shown in the conversation the work began in (see `collab`).
     fn dm(&self, params: Params) -> Reply {
-        params.only(&["from", "to", "text", "message_id", "client_id", "deliver", "ask"])?;
+        params.only(&["from", "to", "text", "message_id", "client_id", "deliver", "ask", "hand_off"])?;
         let (from, to) = (params.text("from")?, params.text("to")?);
         registry::load(&self.home, &from)?;
         if from == to {
             return Err(ServiceError::new("invalid", "a bot cannot dm itself"));
         }
-        let ask = params.flag("ask")?;
+        let ask = params.flag("ask")? || params.flag("hand_off")?;
         let trail = {
             let store = self.store();
             self.may_tell(&store, &from, &registry::load(&self.home, &to)?)?;
@@ -1400,6 +1427,9 @@ impl Service {
             let known = params.optional::<String>("message_id")?.is_some_and(|id| store.get(&to, &id).is_some());
             if ask && !known {
                 self.may_ask(&store, &from)?;
+            } else if !known {
+                // A plain dm has no answer to wait for, but it is one more in the row.
+                self.may_pass(&store, &from)?;
             }
             let trail = store.trail(&from);
             Trail { chain: trail.chain + 1, ..trail }
@@ -1454,9 +1484,8 @@ impl Service {
             turn = store.turn_now(&bot);
         }
         let via = Some(if current { "reply" } else { "hook" });
-        let new = NewReply { id, text, failed, turn, by_routine: false, screen: false, shows: Default::default(), via };
-        let (id, new) = store.reply(&bot, new, self.now())?;
-        self.bring_answers(&mut store);
+        let new = NewReply { id, text, failed, turn, by_routine: false, screen: false, shows: Default::default(), via, room: None };
+        let (id, new) = self.answered(&mut store, &bot, new, true)?;
         Ok(json!({ "bot": bot, "message_id": id, "duplicate": !new }))
     }
 
@@ -1500,6 +1529,9 @@ impl Service {
             message_id: params.optional("message_id")?,
             client_id: params.optional("client_id")?,
             trail,
+            origin: None,
+            // Only `dm` takes the word for it.
+            hand_off: kind == Kind::Question && params.flag("hand_off")?,
         };
         // What one bot hands to another belongs to the turn it is at.
         let hands = matches!(kind, Kind::Dm | Kind::Question).then(|| new.from.clone());
@@ -1513,6 +1545,19 @@ impl Service {
                 Some(from) => self.started_from(&mut store, from, at)?,
                 None => None,
             };
+            // A request between bots says where the work it belongs to began.
+            let mut new = new;
+            let origin = match (&parent, &hands) {
+                (Some(parent), _) => self.origin_of(&store, parent),
+                // Nothing on record led to it: it begins in the chat of the
+                // bot that hands it over, and is its own beginning.
+                (None, Some(from)) => {
+                    let id = new.message_id.get_or_insert_with(|| crate::store::new_message_id(self.now()));
+                    Some(work::Origin { origin_conv: crate::timeline::bot_conv(from), work_tree: work::turn(&bot, id) })
+                }
+                (None, None) => None,
+            };
+            new.origin = origin;
             // What is too long to type into a terminal goes there as a file.
             let (message, duplicate) = store.enqueue_attached(new, attachments, self.now(), MAX_SESSION_TEXT_BYTES)?;
             if let (Some(parent), false) = (parent, duplicate) {
@@ -1822,6 +1867,12 @@ impl Service {
 
     /// `true` for one that was there already.
     fn post(&self, store: &mut Store, id: &str, new: NewRoomMessage) -> Result<(RoomMessage, bool), ServiceError> {
+        self.post_at(store, id, new, None)
+    }
+
+    /// The same for what a bot said in the turn that `at` began, which may
+    /// be over by now: what it reaches belongs to that turn's work.
+    fn post_at(&self, store: &mut Store, id: &str, new: NewRoomMessage, at: Option<&str>) -> Result<(RoomMessage, bool), ServiceError> {
         let known = store.rooms.known(id, &new)?.cloned();
         let duplicate = known.is_some();
         let message = match known {
@@ -1832,17 +1883,28 @@ impl Service {
                 if let Err(e) = store.timeline.mirror_room(id, &message) {
                     eprintln!("nightherd-botd: cannot add to the timeline of the room {id}: {e}");
                 }
+                // A bot addresses the person: they are told.
+                if message.mentions.user && message.from != USER {
+                    let entry = crate::timeline::message_entry(&message.message_id);
+                    self.mentioned(&message.from, Some(id), &message.text, Some(entry));
+                }
                 message
             }
         };
         for target in message.targets.iter().filter(|t| t.missing()) {
-            self.route(store, id, &message.message_id, &target.bot)?;
+            self.route_at(store, id, &message.message_id, &target.bot, at)?;
         }
         Ok((message, duplicate))
     }
 
     /// Queues one target's delivery, under a key that makes doing it twice harmless.
     fn route(&self, store: &mut Store, room: &str, message_id: &str, bot: &str) -> io::Result<()> {
+        self.route_at(store, room, message_id, bot, None)
+    }
+
+    /// `at`: the message that began the turn in which the sender said it, if
+    /// that is known better than by what the sender is at now.
+    fn route_at(&self, store: &mut Store, room: &str, message_id: &str, bot: &str, at: Option<&str>) -> io::Result<()> {
         let now = self.now();
         let known = store.rooms.messages(room)?.iter().rfind(|m| m.message_id == message_id);
         let Some(message) = known.cloned() else {
@@ -1869,9 +1931,30 @@ impl Service {
                 message_id: None,
                 client_id: Some(delivery_key(&definition, message_id, bot)),
                 trail: None,
+                origin: None,
+                hand_off: false,
             };
             // What a bot says in a room belongs to the turn it is at.
-            let parent = sender.as_ref().and_then(|from| self.started_from(store, from, self.active_turn(from)).ok().flatten());
+            let parent = sender.as_ref().and_then(|from| {
+                let at = at.map(str::to_owned).or_else(|| self.active_turn(from));
+                self.started_from(store, from, at).ok().flatten()
+            });
+            // And to the work that turn belongs to; else it begins in the room.
+            let origin = match (&parent, &sender) {
+                (Some(parent), _) => self.origin_of(store, parent),
+                (None, Some(_)) => Some(work::Origin { origin_conv: crate::timeline::room_conv(room), work_tree: String::new() }),
+                (None, None) => None,
+            };
+            let rootless = origin.as_ref().is_some_and(|origin| origin.work_tree.is_empty());
+            let new = match rootless {
+                // Its own beginning: named here, so that it can say so.
+                true => {
+                    let id = crate::store::new_message_id(now);
+                    let origin = origin.map(|origin| work::Origin { work_tree: work::turn(bot, &id), ..origin });
+                    NewMessage { message_id: Some(id), origin, ..new }
+                }
+                false => NewMessage { origin, ..new },
+            };
             match store.enqueue_attached(new, attachments, now, MAX_TEXT_BYTES) {
                 Ok((delivery, duplicate)) => {
                     if let (Some(parent), false) = (parent, duplicate) {
@@ -2167,6 +2250,7 @@ impl Service {
     fn prompt(&self, message: &Message, config: &BotConfig) -> String {
         match message.kind {
             Kind::Dm => format!("[dm from {}] {}", message.from, message.text),
+            Kind::Question if message.hand_off => self.handed_over(message, config),
             Kind::Question => self.question(message, config),
             Kind::Message => self.started(&message.text, config).unwrap_or_else(|| message.text.clone()),
             Kind::Choice => self.answer(message),
@@ -2295,6 +2379,7 @@ impl Service {
         }
         self.hang_up_all();
         self.close_sessions();
+        self.close_jobs();
         self.close_connectors();
         if let Some(hold) = &self.options.awake {
             let _ = hold(false);

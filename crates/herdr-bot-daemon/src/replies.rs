@@ -25,8 +25,8 @@ pub const MAX_REPLY_BYTES: usize = 100_000;
 
 /// Tools of ours that no harness need ask for: they only look, ask another bot, or suggest what the person then
 /// decides about. Without this, a bot stands still at its first look into a skill while nobody is there.
-const HARMLESS: [&str; 25] = [
-    "ask_bot", "ask_person", "attach", "card", "check_subagent", "correct", "draft", "forget", "list_bots", "list_channels", "list_routines", "post_to_channel",
+const HARMLESS: [&str; 27] = [
+    "ask_bot", "hand_off", "skip_reply", "ask_person", "attach", "card", "check_subagent", "correct", "draft", "forget", "list_bots", "list_channels", "list_routines", "post_to_channel",
     "propose_routine", "propose_skill", "react", "read_skill", "recall", "remember", "reply", "say", "search_past", STOP_ALL,
     // The apps the person connected: whether a call runs is decided where it arrives (see `service::connectors`).
     "connect_app", "find_tool", "use_tool",
@@ -42,6 +42,11 @@ pub fn unasked(coding: bool) -> impl Iterator<Item = &'static str> {
     HARMLESS.into_iter().chain(coding.then_some(CODING))
 }
 
+/// The tools of the daemon's that a subagent without a terminal has: a
+/// question to the person, which shows in its bot's chat, and the apps that
+/// its job needs. It has none of the others (see `service::identity`).
+pub const JOB_TOOLS: [&str; 3] = ["ask_person", "find_tool", "use_tool"];
+
 /// The tools of the apps that are connected and turned on for `bot`, as
 /// claude names them. It need not ask before it calls one: whether the call
 /// runs is decided by the daemon, where it arrives (see `service::connectors`).
@@ -49,8 +54,13 @@ fn connector_tools(home: &BotHome, bot: &str) -> Vec<String> {
     let Ok(config) = crate::registry::load(home, bot) else {
         return Vec::new();
     };
+    tools_of(home, &config.plugins)
+}
+
+/// The same for these apps.
+fn tools_of(home: &BotHome, apps: &[String]) -> Vec<String> {
     let plugins = crate::connectors::Plugins::new(home);
-    let known = config.plugins.iter().filter_map(|id| plugins.load(id).ok());
+    let known = apps.iter().filter_map(|id| plugins.load(id).ok());
     let mut tools = Vec::new();
     for plugin in known.filter(|plugin| plugin.usable()) {
         tools.extend(plugin.offered().map(|(tool, _, _)| format!("mcp__herdr__{}", crate::connectors::tool_name(plugin.id(), &tool.name))));
@@ -191,6 +201,29 @@ pub fn session_args(
         "--settings".into(),
         path.to_string_lossy().into_owned(),
     ])
+}
+
+/// The same for a subagent that runs without a terminal, under the job's
+/// `id`: it need not ask for the few tools of the daemon's that it has, with
+/// the apps `apps`, and is kept from the daemon's own files as a bot is.
+/// Nothing else is allowed it here: what it asks for goes to its bot's chat.
+pub fn job_session_args(home: &BotHome, harness: &str, id: &str, apps: &[String]) -> io::Result<Vec<String>> {
+    if harness != CLAUDE {
+        return Ok(Vec::new());
+    }
+    let mut allow: Vec<_> = JOB_TOOLS.iter().map(|tool| format!("mcp__herdr__{tool}")).collect();
+    allow.extend(tools_of(home, apps));
+    create_private_dir(&home.state_dir())?;
+    let settings = json!({
+        "permissions": { "allow": allow, "deny": kept_from_claude(home) },
+        "sandbox": claude_sandbox(home),
+    });
+    let path = settings_path(home, id)?.with_extension("session.json");
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    write_atomic(&path, format!("{settings:#}\n").as_bytes())?;
+    Ok(vec!["--settings".into(), path.to_string_lossy().into_owned()])
 }
 
 /// claude's rules to read something in `dir` without asking. Behind a link, it looks for both names of a place.

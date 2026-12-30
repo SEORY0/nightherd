@@ -28,7 +28,7 @@ use crate::ipc::{Peer, Request};
 /// What a bot may ask at the endpoint of its session, and the parameter that
 /// says who acts there: it is always the bot. Everything else is the person's,
 /// or the daemon's own.
-const BOT_OPS: [(&str, Option<&str>); 55] = [
+const BOT_OPS: [(&str, Option<&str>); 56] = [
     ("ping", None),
     ("whoami", None),
     // What it answered.
@@ -100,17 +100,36 @@ const BOT_OPS: [(&str, Option<&str>); 55] = [
     ("room.show", None),
     ("room.history", None),
     ("room.send", Some("from")),
+    // `skip_reply`: it has nothing to add to the room that its turn is of.
+    ("room.skip", Some("bot")),
     // The main bot makes bots when the person agrees. What only the person
     // may set is refused there, as for a bot in a terminal.
     ("bot.create", None),
     ("core.status", None),
 ];
 
+/// What a subagent may ask at the endpoint of its session (see `jobs`), and
+/// the parameter that names it there. It has its report, a question to the
+/// person through its bot's chat, and the apps that its job was given. Every
+/// other operation is its bot's or the person's: it starts nothing, writes to
+/// nobody, remembers nothing, and approves nothing.
+const JOB_OPS: [(&str, Option<&str>); 8] = [
+    ("ping", None),
+    ("whoami", None),
+    ("task.report", Some("id")),
+    ("task.show", Some("id")),
+    ("choice.ask", Some("bot")),
+    ("connector.offer", Some("bot")),
+    ("connector.find", Some("bot")),
+    ("connector.use", Some("bot")),
+];
+
 /// Operations in which a parameter says who acts. A bot or a subagent acts
 /// only as itself; the person may act for any of them, as they always could.
-const ACTS_AS: [(&str, &str); 17] = [
+const ACTS_AS: [(&str, &str); 18] = [
     ("dm", "from"),
     ("room.send", "from"),
+    ("room.skip", "bot"),
     ("bot.reply", "bot"),
     ("bot.prompt", "bot"),
     ("choice.ask", "bot"),
@@ -151,14 +170,28 @@ impl Service {
         request: &'a Request,
         peer: &Peer,
     ) -> Result<Cow<'a, Request>, ServiceError> {
-        let Peer::Session { bot, key } = peer else {
-            return Ok(Cow::Borrowed(request));
+        let (label, bot) = match peer {
+            // The endpoint ends with its session; a request may still be on its way.
+            Peer::Session { bot, key } => (self.session_owner(&format!("{bot}:{key}"))?.0, bot.clone()),
+            // A subagent that asks at the person's door, known by its process,
+            // has no more there than at its own.
+            Peer::Control(Some(line)) => {
+                let jobs = self.job_processes();
+                match line.iter().find_map(|pid| jobs.iter().find(|(_, of)| of == pid)) {
+                    Some((job, _)) => (TASK_LABEL, job.clone()),
+                    None => return Ok(Cow::Borrowed(request)),
+                }
+            }
+            _ => return Ok(Cow::Borrowed(request)),
         };
-        // The endpoint ends with its session; a request may still be on its way.
-        self.session_owner(&format!("{bot}:{key}"))?;
-        let Some((_, acting)) = BOT_OPS.iter().find(|(op, _)| *op == request.op) else {
-            let why = "only the person can do this, not a bot; ask them";
-            self.refused((BOT_LABEL, bot), &request.op, why);
+        let bot = &bot;
+        // A subagent's session has fewer operations than a bot's.
+        let (ops, why): (&[(&str, Option<&str>)], &str) = match label {
+            TASK_LABEL => (&JOB_OPS, "a subagent cannot do this; say in your report what else is needed"),
+            _ => (&BOT_OPS, "only the person can do this, not a bot; ask them"),
+        };
+        let Some((_, acting)) = ops.iter().find(|(op, _)| *op == request.op) else {
+            self.refused((label, bot), &request.op, why);
             return Err(not_allowed(why));
         };
         let mut request = request.clone();
@@ -176,6 +209,8 @@ impl Service {
         params: &Params,
     ) -> Result<Option<(&'static str, String)>, ServiceError> {
         match params.1 {
+            // A bot's session, or that of a subagent, under its job's id.
+            Peer::Session { bot, .. } if self.job(bot).is_some() => return Ok(Some((TASK_LABEL, bot.clone()))),
             Peer::Session { bot, .. } => return Ok(Some((BOT_LABEL, bot.clone()))),
             Peer::Control(Some(line)) if line.is_empty() => {
                 return Err(not_allowed(
@@ -201,6 +236,11 @@ impl Service {
             .find_map(|pid| sessions.iter().find(|(_, of)| of == pid));
         if let Some((bot, _)) = session {
             return Some((BOT_LABEL, bot.clone()));
+        }
+        // The session of a subagent: what descends from it is the subagent's.
+        let jobs = self.job_processes();
+        if let Some((job, _)) = line.iter().find_map(|pid| jobs.iter().find(|(_, of)| of == pid)) {
+            return Some((TASK_LABEL, job.clone()));
         }
         // Without core there are no terminals to descend from.
         let terminals = self.core.processes().unwrap_or_default();

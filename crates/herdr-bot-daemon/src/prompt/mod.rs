@@ -80,7 +80,7 @@ pub mod budget {
     /// The skills by name and description.
     pub const SKILLS: usize = 3_584;
     /// The daemon's tools and how to call them.
-    pub const TOOLS: usize = 2_048;
+    pub const TOOLS: usize = 2_304;
     /// All of a bot that is not the main one.
     pub const FIXED: usize = BASE + RULES + PERSONA + MEMORY + SKILLS + TOOLS;
 }
@@ -564,7 +564,7 @@ mod tests {
         // claude reports its answers by its hooks, and has the tools by MCP.
         let by_harness = tool_guide(&bot("claude"), "botd");
         assert!(by_harness.contains("tools of `herdr`") && !by_harness.contains("tool <name>"));
-        assert!(!by_harness.contains("reply"), "{by_harness}");
+        assert!(!by_harness.contains("- reply") && !by_harness.contains("with reply"), "{by_harness}");
         // So has any program in a session of the daemon's.
         let session = BotConfig {
             driver: Some(Driver::Acp),
@@ -651,6 +651,7 @@ mod tests {
         // Attachments since Phase 19, and cards and reactions with them.
         assert!(BASE.contains("go into the chat as attachments"));
         assert!(BASE.contains("Use a card when") && BASE.contains("React with an emoji only when"));
+        // Handing work over is the tools' and the role's to say, since Phase 23.
         for later in ["connector", "connected app", "browser", "create_routine", "hand_off"] {
             assert!(!BASE.contains(later), "{later}");
         }
@@ -714,8 +715,7 @@ mod tests {
             for later in [
                 "create_routine",
                 "change_routine",
-                "hand_off",
-                "skip_reply",
+                // A subagent and a bot that works for another one ask with ask_person.
                 "ask_person_via_parent",
                 "connector",
                 "browser",

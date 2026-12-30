@@ -344,6 +344,8 @@ impl Service {
                 Some("outgoing") if notice["state"] == "waiting" => (format!("A message to {} waits for you", word("name")), word("text")),
                 Some("outgoing") => (format!("A message to {} was not sent", word("name")), word("text")),
                 Some("asks") => (format!("{} needs you (@{})", word("name"), word("bot")), word("text")),
+                Some("mention") if notice["room"].is_string() => (format!("{} mentions you in {}", word("name"), word("room_name")), word("text")),
+                Some("mention") => (format!("{} mentions you (@{})", word("name"), word("bot")), word("text")),
                 Some("draft") => (format!("@{} has a draft for you to send", word("bot")), word("text")),
                 _ => (format!("{} (@{})", word("name"), word("bot")), word("text")),
             };
@@ -407,6 +409,7 @@ impl Service {
             notices.push((draft.id.clone(), notice));
         }
         notices.extend(self.asked(store));
+        notices.extend(self.mention_notices(store));
         notices.extend(self.approval_notices());
         notices.extend(self.questions(store));
         Ok(notices)
@@ -419,6 +422,8 @@ impl Service {
             self.approval_told(id);
         } else if let Some(id) = id.strip_prefix(CHOICE) {
             store.told_open(id);
+        } else if let Some(id) = id.strip_prefix(super::collab::MENTION) {
+            self.mention_told(id);
         } else if store.routines.find(id).is_some() {
             store.routines.change(id, self.now(), |r| r.told = true)?;
         } else if store.channels.out(id).is_ok() {
@@ -708,6 +713,8 @@ impl Service {
                 message_id: None,
                 client_id: Some(key),
                 trail: None,
+                origin: None,
+                hand_off: false,
             };
             (Some(store.enqueue(new, now)?.0.message_id), None)
         };
@@ -1070,6 +1077,15 @@ fn job(routine: &Routine, config: &BotConfig, run: &Run, text: String, key: Stri
         coding: false,
         cloud: None,
         working_directory: config.working_directory.clone().unwrap_or(dir),
+        // The fresh run of a routine is the bot itself in a terminal, as before.
+        driver: Some(crate::config::Driver::Terminal),
+        command: None,
+        model: None,
+        autonomy: None,
+        plugins: Vec::new(),
+        origin_conv: Some(crate::timeline::bot_conv(&routine.bot)),
+        work_tree: Some(crate::work::run(&run.id)),
+        progress: None,
         outlive_parent: true,
         keep_open: false,
         chain: 0,

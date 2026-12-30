@@ -218,7 +218,16 @@ fn said(conv: &str, author: &str, kind: Kind, body: &Value) -> bool {
     let theirs = match conv.strip_prefix("room:") {
         Some(_) => author != USER,
         // What the bot of this conversation says, not what others say to it.
-        None => author == conv && body.get("to").is_none(),
+        // What is shown to the person here for somebody else is theirs to
+        // see as well: what a subagent or another bot asks, and what came
+        // of a job that was handed over.
+        None => {
+            let own = author == conv && body.get("to").is_none();
+            let asked = author != USER && matches!(kind, Kind::Choice | Kind::Approval);
+            let handed = body["source"] == "handoff"
+                || (body["hand_off"] == true && body["source"] == "answer");
+            own || asked || handed
+        }
     };
     theirs && matches!(kind, Kind::Text | Kind::Attachment | Kind::Card | Kind::Choice | Kind::Approval | Kind::Draft)
 }
@@ -676,6 +685,10 @@ impl Timeline {
             from => bot_conv(from),
         };
         let mut body = json!({ "text": message.text, "source": "room", "hop": message.hop });
+        // A bot addresses the person: the chat marks it.
+        if message.mentions.user && message.from != USER {
+            body["mentions_user"] = json!(true);
+        }
         if !message.attachments.is_empty() {
             body["attachments"] = json!(message.attachments);
         }
@@ -790,6 +803,10 @@ fn records(
             if message.from != USER {
                 body.insert("from".into(), json!(message.from));
             }
+            // A whole job handed over, or what came of one.
+            if message.hand_off {
+                body.insert("hand_off".into(), json!(true));
+            }
             // The files that came with it.
             if !message.attachments.is_empty() {
                 body.insert("attachments".into(), json!(message.attachments));
@@ -829,7 +846,10 @@ fn records(
             kind: Kind::Text,
             turn: None,
             reply_to: None,
-            body: json!({ "text": message.text, "source": word(&message.kind), "to": message.bot }),
+            body: match message.hand_off {
+                true => json!({ "text": message.text, "source": word(&message.kind), "to": message.bot, "hand_off": true }),
+                false => json!({ "text": message.text, "source": word(&message.kind), "to": message.bot }),
+            },
         })),
         Event::Replied => {
             // What began the turn, as the answer's record names it.
@@ -846,6 +866,10 @@ fn records(
                     // Asked after something from outside: the person looks twice.
                     if message.trail.is_some_and(|trail| trail.outside) {
                         body["outside"] = json!(true);
+                    }
+                    // Asked while it works for another bot: where else it shows.
+                    if let Some(conv) = &message.relayed_to {
+                        body["relayed_to"] = json!(conv);
                     }
                     records.push(Record::New(NewEntry {
                         id: Some(message_entry(&message.message_id)),
@@ -864,6 +888,14 @@ fn records(
                     reply_to: None,
                     body: json!({ "type": "notice", "text": message.text }),
                 })),
+                // The answer of a room's turn is in the room. A text that
+                // the session wrote into this chat says where it went.
+                _ if message.room.is_some() => {
+                    if let Shows::Entry(id) = shows {
+                        let patch = json!({ "reply": message.message_id, "in_room": message.room });
+                        records.push(Record::Update(id.clone(), patch));
+                    }
+                }
                 _ => match shows {
                     Shows::Nothing => {}
                     Shows::Entry(id) => {
@@ -936,6 +968,25 @@ mod tests {
     use super::*;
 
     const AT: &str = "2026-12-22T00:00:00Z";
+
+    #[test]
+    fn what_is_shown_to_the_person_for_others_counts_as_said() {
+        let own = |author: &str, kind: Kind, body: Value| said("bot:a", author, kind, &body);
+        // The bot's own words, and not what it or others say to another bot.
+        assert!(own("bot:a", Kind::Text, json!({"text": "Hi"})));
+        assert!(!own("bot:a", Kind::Text, json!({"text": "Hi", "to": "b"})));
+        assert!(!own("bot:b", Kind::Text, json!({"text": "Hi", "source": "dm", "delivery": "queued"})));
+        // What a subagent or another bot asks the person here.
+        assert!(own("task:s-1", Kind::Approval, json!({"state": "pending"})));
+        assert!(own("bot:b", Kind::Choice, json!({"asker": {"id": "b"}})));
+        // What came of a job that was handed over, in either form.
+        assert!(own("bot:b", Kind::Text, json!({"source": "handoff", "text": "Done"})));
+        assert!(own("bot:b", Kind::Text, json!({"source": "answer", "hand_off": true, "delivery": "cancelled"})));
+        assert!(!own("bot:b", Kind::Text, json!({"source": "answer", "delivery": "queued"})));
+        // A job's card is the daemon's, and nothing the person wrote is news to them.
+        assert!(!own("task:s-1", Kind::System, json!({"type": "job"})));
+        assert!(!own("user", Kind::Text, json!({"text": "Hi", "delivery": "queued"})));
+    }
 
     fn timeline(dir: &std::path::Path) -> Timeline {
         Timeline::open(dir.join("timeline"), Arc::new(Events::new("r".into())))
