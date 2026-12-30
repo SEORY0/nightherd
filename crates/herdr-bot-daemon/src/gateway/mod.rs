@@ -19,6 +19,7 @@
 //! - What is pushed to a phone names a bot and nothing it said ([`push`]).
 
 pub mod allowlist;
+pub mod assets;
 pub mod devices;
 pub mod hooks;
 pub mod http;

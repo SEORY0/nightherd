@@ -625,7 +625,7 @@ impl Service {
 
     /// Records an event, unless its source told it before, and gathers it
     /// for each routine it fits. Returns it, and those routines.
-    fn take_event(&self, source: &str, event: &str, ext_id: Option<String>, payload: Value) -> Result<(Option<InboxEvent>, Vec<String>), ServiceError> {
+    pub(super) fn take_event(&self, source: &str, event: &str, ext_id: Option<String>, payload: Value) -> Result<(Option<InboxEvent>, Vec<String>), ServiceError> {
         if !payload.is_object() {
             return Err(ServiceError::new("invalid", "what an event carries is a JSON object"));
         }

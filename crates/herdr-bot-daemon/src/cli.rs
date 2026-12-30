@@ -25,6 +25,7 @@ mod harness;
 mod library;
 mod mcp;
 mod memory;
+mod remote;
 mod channels;
 mod routines;
 mod safety;
@@ -451,7 +452,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
         out(&HELP.replace(
             "%MORE%",
             &format!(
-                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
                 chat::HELP,
                 choices::HELP,
                 approvals::HELP,
@@ -464,6 +465,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
                 tasks::HELP,
                 routines::HELP,
                 channels::HELP,
+                remote::HELP,
                 background::HELP
             ),
         ));
@@ -516,6 +518,8 @@ fn run(mut args: Vec<String>) -> Result<()> {
         "review",
         "settings",
         "autostart",
+        "remote",
+        "webhook",
     ]
     .contains(&command.as_str());
     let action = if group && !args.is_empty() {
@@ -583,6 +587,8 @@ fn run(mut args: Vec<String>) -> Result<()> {
         ("activity", _) => background::activity(context, args),
         ("settings", _) => background::settings(context, &action, args),
         ("autostart", _) => background::autostart(context, &action, args),
+        ("remote", _) => remote::run(context, &action, args),
+        ("webhook", _) => remote::webhook(context, &action, args),
         ("mcp", _) => mcp::run(context, args),
         ("tool", _) => tools::run(context, args),
         (_, "") if group => usage(format!("{command} needs a subcommand")),

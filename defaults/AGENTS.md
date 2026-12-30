@@ -1239,6 +1239,13 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   suggested skill, under Memory (Accept for all bots). In a `SKILL.md`, `metadata:` may say `nightherd-when: before` (read it before every such job)
   and `nightherd-tags: <words>` (the situations it is for: a bot with more than 40 skills is told them by these).
   `nightherd-botd harness list` has the agent programs the bots' daemon knows and how far each was tried.
+  The person's phone or other computer reaches the bots through a web app that the daemon serves, over a private
+  network or a tailnet and never a public address: `nightherd-botd remote on [--bind <ip>] [--port <port>] [--hooks]`
+  (off until then; `remote status`, `remote off`), `remote pair` for a one-time code and the address to open on the
+  device, `remote devices` and `remote revoke <id>`. A device chats, attaches files, stops a bot, answers approvals,
+  questions and drafts, pauses and runs routines, and reads memory; secrets, permissions and settings stay on the
+  desktop. `nightherd-botd webhook create|list|delete` makes signed webhooks that routines follow (`on webhook <name>`;
+  the secret is printed once). All of these are the person's alone: a bot and a connected device are refused.
   The person can add one as `.shared/harnesses/<id>.json` in the bots' home, such as
   `{"name": "Mine", "argv": ["mine"], "structured": {"protocol": "acp", "argv": ["mine", "acp"]}}`.
   A bot runs on any of them (`bot create <id> --harness <name>`), and `--driver structured|acp|terminal` says how:

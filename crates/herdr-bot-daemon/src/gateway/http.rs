@@ -141,6 +141,7 @@ type Api = dyn Fn(&str, Value, &Device) -> Response + Send + Sync;
 type Events = dyn Fn(Option<&str>, Duration, &Device) -> EventBatch + Send + Sync;
 type Hook = dyn Fn(&HookCall) -> Response + Send + Sync;
 type Assets = dyn Fn(&str) -> Option<Asset> + Send + Sync;
+type Paired = dyn Fn(&Device) + Send + Sync;
 
 /// What the daemon does for the gateway.
 pub struct Handlers {
@@ -153,6 +154,9 @@ pub struct Handlers {
     pub hook: Box<Hook>,
     /// A file of the web app by its path (one of [`ASSETS`]), if it is built in.
     pub asset: Box<Assets>,
+    /// Told of a device that was just paired, for the record. It never
+    /// sees the code or the token.
+    pub paired: Box<Paired>,
 }
 
 /// What the gateway reads and writes itself.
@@ -802,6 +806,7 @@ fn pair(shared: &Shared, head: &Head, reader: &mut BufReader<&TcpStream>) -> Rou
     let reply = match shared
         .devices
         .complete_pairing(text("code"), text("name"), time::now_ms())
+        .inspect(|paired| (shared.handlers.paired)(&paired.device))
     {
         Ok(paired) => Reply::json(
             200,
@@ -1177,6 +1182,7 @@ mod tests {
                     body: Cow::Borrowed(b"// app"),
                 })
             }),
+            paired: Box::new(|_| {}),
         };
         let options = Options {
             hooks_enabled,
@@ -1348,6 +1354,7 @@ mod tests {
                 events: Box::new(|_, _, _| EventBatch::default()),
                 hook: Box::new(|_| Response::ok(json!({}))),
                 asset: Box::new(|_| None),
+                paired: Box::new(|_| {}),
             };
             let refused =
                 GatewayHandle::start(Options::new(addr.parse().unwrap()), parts, handlers)
