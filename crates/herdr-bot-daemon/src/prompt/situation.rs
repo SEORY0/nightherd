@@ -184,9 +184,11 @@ pub fn room(room: &Room) -> String {
 
 /// What a bot reads of a message from a messenger: `message` is who wrote
 /// it, where, and what, as JSON.
-pub fn guest(messenger: &str, link: &str, message: &str) -> String {
+/// `owner`: it comes from an account that the person named as their own
+/// there. It is from outside all the same.
+pub fn guest(messenger: &str, link: &str, message: &str, owner: bool) -> String {
     fill(
-        part("guest", ""),
+        part("guest", if owner { "owner" } else { "" }),
         &[
             ("messenger", messenger),
             ("link", link),

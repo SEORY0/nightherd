@@ -31,8 +31,23 @@ impl Secrets {
         for token in messenger.tokens() {
             let given = tokens.get(token.name).map(String::as_str).unwrap_or_default();
             let clean = given.len() < 1000 && given.chars().all(|c| c.is_ascii_graphic());
-            if !clean || given.len() <= token.prefix.len() || !given.starts_with(token.prefix) {
-                return Err(invalid(format!("the {} token has to begin with {}", token.name, token.prefix)));
+            match messenger {
+                // `<the bot's number>:<its secret>`, as BotFather gives it out. It goes
+                // into an address, so nothing in it may end that part of one.
+                Messenger::Telegram => {
+                    let parts = given.split_once(':').filter(|(id, secret)| {
+                        let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+                        !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) && !secret.is_empty() && secret.chars().all(plain)
+                    });
+                    if !clean || parts.is_none() {
+                        return Err(invalid(format!("the {} token has to look like 123456:ABC-DEF, as BotFather gives it", token.name)));
+                    }
+                }
+                Messenger::Slack => {
+                    if !clean || given.len() <= token.prefix.len() || !given.starts_with(token.prefix) {
+                        return Err(invalid(format!("the {} token has to begin with {}", token.name, token.prefix)));
+                    }
+                }
             }
         }
         Ok(Self(tokens))
@@ -198,6 +213,21 @@ mod tests {
             let error = Secrets::new(Messenger::Slack, tokens).unwrap_err().to_string();
             assert!(error.contains("has to begin with") && !error.contains("evil") && !error.contains("secret"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_telegram_token_is_a_number_a_colon_and_a_secret() {
+        let one = |token: &str| Secrets::new(Messenger::Telegram, [("bot".to_owned(), token.to_owned())].into());
+        let good = one("123456:AAH-made_up").unwrap();
+        assert_eq!(good.get("bot"), "123456:AAH-made_up");
+        assert_eq!(good.hide("https://api.telegram.org/bot123456:AAH-made_up/getMe"), "https://api.telegram.org/bot[token]/getMe");
+        let long = format!("1:{}", "a".repeat(1000));
+        for bad in ["", "123456", "123456:", ":secret", "12a:secret", "xoxb-1-secret", "1:sec ret", "1:secret/../x", "1:secret?x=1", "1:secret\r\nHost: evil", "1:sécret", &long] {
+            let error = one(bad).unwrap_err().to_string();
+            assert!(error.contains("BotFather") && !error.contains("secret") && !error.contains("evil") && !error.contains("aaaa"), "{error}");
+        }
+        // Nothing of Slack's is asked of it, and nothing of its own of Slack.
+        assert!(Secrets::new(Messenger::Slack, [("bot".to_owned(), "123456:AAH".to_owned())].into()).is_err());
     }
 
     #[test]

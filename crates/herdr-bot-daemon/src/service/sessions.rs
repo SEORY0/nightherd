@@ -37,7 +37,7 @@ use super::chat::Ending;
 use super::choices::checked_questions;
 use super::jobs::Job;
 use super::{Flushed, Flushing, Outcome, Params, Reply, Service, ServiceError, Slots, to_json};
-use crate::config::{BotConfig, Driver};
+use crate::config::{Autonomy, BotConfig, Driver};
 use crate::context;
 use crate::core::BOT_LABEL;
 use crate::files::write_atomic;
@@ -114,6 +114,9 @@ pub(super) struct Live {
     events: Mutex<Receiver<HarnessEvent>>,
     capabilities: Capabilities,
     started_at: String,
+    /// How far its program goes by itself, as it was started: the bot's own
+    /// autonomy, or `ask` for a turn that somebody outside began.
+    autonomy: Autonomy,
     /// Never held while the store is waited for.
     state: Mutex<LiveState>,
 }
@@ -735,6 +738,7 @@ impl Service {
             session,
             events: Mutex::new(events),
             started_at: time::rfc3339(now),
+            autonomy: config.autonomy,
             state: Mutex::new(state),
         }))
     }
@@ -1027,9 +1031,23 @@ impl Service {
             flushed.outcome = Outcome::Waiting;
             return Ok(flushed);
         }
+        // A bot whose program decides by itself (`edits`, `auto`) does so
+        // for a whole session. A turn that somebody outside begins is not
+        // its to decide: the session is ended and goes on with the same
+        // conversation as one that asks about everything, and the daemon's
+        // review then sends each question to the person (see `review`).
+        // The next turn that is the person's own gets the bot's own way back.
+        let lowered = BotConfig { autonomy: config.autonomy_in(self.store().from_outside(&message)), ..config.clone() };
+        let live = match live {
+            Some(live) if !at_work && live.autonomy != lowered.autonomy => {
+                self.close_session(bot, true);
+                None
+            }
+            live => live,
+        };
         let live = match live {
             Some(live) => live,
-            None => match self.ensure_session(config, driver) {
+            None => match self.ensure_session(&lowered, driver) {
                 Ok((live, _)) => live,
                 Err(e) => {
                     self.fail(&message, &e.message, 1)?;
@@ -1078,7 +1096,7 @@ impl Service {
             // session goes on with the conversation and gets it.
             self.pump();
             self.close_session(bot, true);
-            match self.ensure_session(config, driver) {
+            match self.ensure_session(&lowered, driver) {
                 Ok((reopened, _)) => {
                     // The end of the old program took the message for lost.
                     let now = self.now();

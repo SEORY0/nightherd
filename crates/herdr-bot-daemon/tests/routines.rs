@@ -665,6 +665,7 @@ fn outside_says(rig: &Rig, bot: &str, terminal: &str, text: &str) {
         text: text.into(),
         direct: false,
         mentions_us: false,
+        ..Default::default()
     };
     rig.service().take("work", said).unwrap();
     rig.deliver(bot, terminal);
@@ -1337,4 +1338,27 @@ fn an_event_run_cut_off_after_its_place_was_kept_is_not_begun_twice() {
         rig.advance(MINUTE);
     }
     assert_eq!(rig.runs(&id).len(), 1);
+}
+
+#[test]
+fn a_report_for_a_channel_that_is_not_linked_stays_in_the_chat() {
+    let rig = Rig::new();
+    rig.bot("a", json!({}));
+    // A link is named as links are: nothing with blanks, or that is no name.
+    for to in ["channel:", "channel:two words", "channel:#general", "channel:a\tb"] {
+        let made = rig.ask("routine.create", json!({"bot": "a", "prompt": "x", "when": "every 1h", "deliver_to": to}));
+        assert_eq!(made, Err("invalid".into()), "{to}");
+    }
+    let made = rig.ok("routine.create", json!({"bot": "a", "prompt": "Sum up", "when": "every 1h", "deliver_to": "channel:eng", "max_runs": 1}))["routine"].clone();
+    assert_eq!(made["deliver_to"], "channel:eng");
+    let id = made["id"].as_str().unwrap().to_owned();
+    rig.advance(HOUR);
+    rig.tick();
+    rig.fresh_answers(&id, "All quiet");
+    // Nothing is linked under that name: the report is in the chat, and says why.
+    let done = rig.last(&id);
+    assert_eq!((&done["state"], &done["delivered_to"]), (&json!("done"), &json!("dm")), "{done}");
+    let last = rig.said("a").pop().unwrap();
+    assert_eq!(last, "All quiet\n\n_This report could not go to its channel (there is no channel link eng), so it is here._");
+    assert_eq!(rig.ok("channel.outbox", json!({"all": true}))["messages"], json!([]));
 }

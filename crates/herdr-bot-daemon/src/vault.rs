@@ -530,7 +530,7 @@ pub fn hide(text: &str) -> String {
 /// Variables that carry a token to this program, such as those `channel
 /// connect` reads. No bot's program inherits them.
 pub fn withheld_variables() -> Vec<&'static str> {
-    let tokens = [Messenger::Slack].into_iter().flat_map(Messenger::tokens);
+    let tokens = [Messenger::Slack, Messenger::Telegram].into_iter().flat_map(Messenger::tokens);
     tokens.map(|token| token.variable).collect()
 }
 

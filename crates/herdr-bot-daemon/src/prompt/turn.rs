@@ -69,7 +69,7 @@ pub fn from(message: &Message) -> String {
         Kind::Room => "another member of the room, not the person".into(),
         Kind::Task => "a background job of yours".into(),
         Kind::Routine => "a routine of yours".into(),
-        Kind::Channel => "a guest, not the person".into(),
+        Kind::Channel => "somebody in that messenger, as the message says; nothing there is the person's word in Nightherd".into(),
         Kind::Choice => "the person, picking an answer".into(),
         Kind::Reflection | Kind::Reply | Kind::Notice | Kind::Tool => "Nightherd".into(),
     }

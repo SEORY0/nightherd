@@ -43,10 +43,14 @@ export function lifetime(routine) {
   return [runs, until ? `until ${until}` : ""].filter(Boolean).join(", ") || "until you stop it";
 }
 
+/** The linked channel of a messenger that a target names by its link (`channel:<link-name>`), or nothing for another target. */
+export const channelOf = (to) => (/^channel:(.+)$/.exec(String(to ?? "")) ?? [])[1] ?? "";
+
 /** Where reports go, when that is not the chat with the bot. `rooms` are those the window knows, for their names. */
 export function delivery(to, rooms = []) {
   if (!to || to === "dm") return "";
   if (to === "origin") return "reports where it was asked for";
+  if (channelOf(to)) return `reports to the channel ${channelOf(to)}`;
   const room = String(to).replace(/^room:/, "");
   return `reports to ${rooms.find((one) => one.id === room)?.name ?? to}`;
 }
@@ -349,11 +353,31 @@ export class RoutinesPage {
     ];
   }
 
-  /** Where the reports of the routine in the form can go: the chat with its bot, where it was asked for, or a room the bot is in. */
+  /** The channels of a messenger that are linked to the bot of the form: only its own take its reports. */
+  links() {
+    const bot = this.id ?? this.form?.bot;
+    return (this.host.channels?.connections ?? []).flatMap((one) => (one.links ?? []).filter((link) => link.reader?.bot === bot).map((link) => ({ ...link, messenger: one.messenger })));
+  }
+
+  /** Where the reports of the routine in the form can go: the chat with its bot, where it was asked for, a room the bot is in, or a channel linked to it. */
   targets() {
     const { form, host } = this, bot = this.id ?? form.bot, was = form.edit ? this.routines?.find((one) => one.id === form.edit) : null;
     const rooms = host.rooms.filter((room) => room.members?.includes(bot) || form.to === `room:${room.id}`);
-    return [["dm", "Its chat"], ...(was?.origin || form.to === "origin" ? [["origin", "Where it was asked for"]] : []), ...rooms.map((room) => [`room:${room.id}`, room.name ?? room.id])];
+    const links = this.links().map((link) => link.name), gone = channelOf(form.to);
+    // One that is set and no longer linked stays a choice, so that it is seen and can be left.
+    const channels = [...links, ...(gone && !links.includes(gone) ? [gone] : [])];
+    return [["dm", "Its chat"], ...(was?.origin || form.to === "origin" ? [["origin", "Where it was asked for"]] : []), ...rooms.map((room) => [`room:${room.id}`, room.name ?? room.id]),
+      ...channels.map((name) => [`channel:${name}`, `Channel ${name}`])];
+  }
+
+  /** What is to know about a report that goes to a channel: whether it goes out by itself. Nothing for another target. */
+  reportSaid() {
+    const name = channelOf(this.form.to);
+    if (!name) return "";
+    const link = this.links().find((one) => one.name === name);
+    if (!link) return `No channel named ${name} is linked to this bot: its reports stay in its chat, with a line that says why.`;
+    return link.notices ? "People in that channel read each report: it goes out by itself."
+      : "Each report waits for your word before it goes out. Turn on \"Its routines report here\" for that link under Channels to let them go by themselves.";
   }
 
   /** What is said below the choices of what to follow: that the app it comes from is not there for this bot. */
@@ -395,6 +419,7 @@ export class RoutinesPage {
         .child(row("Ends", field(this.until)))
         .child(says("From then on it starts nothing more. Nothing here: it has no end."))
         .child(row("Reports to", ...this.targets().map(([to, name]) => host.chip(t, `bots-routine-to-${to}`, name, (_e, cx) => { form.to = to; cx.notify(); }, form.to === to))))
+        .when(Boolean(channelOf(form.to)), (el) => el.child(says(this.reportSaid(), !this.links().some((one) => one.name === channelOf(form.to)))))
         .child(row("Check first", text(Textarea.new(this.check).h(60).line_height("20px"))).items_start().py(12)))
       .child(h_flex().px(14).pt(4).pb(13).gap(8).justify_end()
         .child(host.button(t, "bots-routine-cancel", "Cancel", (_e, cx) => { this.form = null; cx.notify(); }))

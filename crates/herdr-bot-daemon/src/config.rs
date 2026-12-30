@@ -418,6 +418,25 @@ impl BotConfig {
         self.autonomy.loose() || self.argv().is_ok_and(|argv| approves_itself(&argv))
     }
 
+    /// Whether a turn that somebody outside began can be held to asking the
+    /// person about everything, whatever the bot does without asking
+    /// otherwise. A bot that asks anyway can. One with `edits` or `auto` can
+    /// in a session of the daemon's, which is opened with `ask` for such a
+    /// turn (see `service::sessions`); in a terminal its program goes on as
+    /// it was started, and one that was told to approve everything cannot
+    /// be told otherwise for a turn.
+    pub fn held_outside(&self) -> bool {
+        let approves = self.argv().is_ok_and(|argv| approves_itself(&argv));
+        !approves && (!self.autonomy.loose() || self.driver.is_some_and(Driver::structured))
+    }
+
+    /// How far it goes in a turn: as far as it does, but only to `ask` in
+    /// one that somebody outside began, for a bot whose program would decide
+    /// by itself.
+    pub fn autonomy_in(&self, outside: bool) -> Autonomy {
+        if outside && self.autonomy.loose() { Autonomy::Ask } else { self.autonomy }
+    }
+
     /// Who looks at what it is about to do, for `bot.status` and the window:
     /// `daemon` (the safety review, see `review`), `tools_only` (a balanced bot
     /// in a terminal: its program's own commands are not reviewed, only the

@@ -294,7 +294,8 @@ pub fn all() -> Vec<Tool> {
                 "max_runs": { "type": "integer", "description": "After so many runs it is over. A single time has one" },
                 "deliver_to": text(
                     "Where its reports go: \"dm\" (your chat with the person, the default), \"origin\" (the conversation this is asked \
-                     in) or \"room:<id>\""
+                     in), \"room:<id>\" or \"channel:<link>\" (a linked channel of yours; it waits for the person there unless they let \
+                     routines report in it)"
                 ),
                 "quiet": { "type": "boolean", "description": "Say nothing to the person when nothing is new. On unless you say false" },
                 "fresh": { "type": "boolean", "description": "In a new session each time instead of this one. On unless you say false" },
@@ -330,7 +331,7 @@ pub fn all() -> Vec<Tool> {
                 "time_zone": text("Such as Asia/Seoul"),
                 "expires_at": text("When it is over; empty for never"),
                 "max_runs": { "type": "integer", "description": "After so many runs it is over; 0 for no such end" },
-                "deliver_to": text("\"dm\", \"origin\" or \"room:<id>\""),
+                "deliver_to": text("\"dm\", \"origin\", \"room:<id>\" or \"channel:<link>\""),
                 "quiet": { "type": "boolean", "description": "Say nothing to the person when nothing is new" },
                 "fresh": { "type": "boolean", "description": "In a new session each time" },
                 "notify": { "type": "boolean", "description": "Whether the person's screen says how each run ended" },
