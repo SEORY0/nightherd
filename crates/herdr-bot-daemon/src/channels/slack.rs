@@ -52,9 +52,11 @@ const FILE_PATIENCE: Duration = Duration::from_secs(120);
 const MAX_BACKFILL: usize = 200;
 /// Threads that began since, looked into in one catch-up of a channel.
 const MAX_THREADS: usize = 20;
-/// Pages read of one list in one catch-up. Past that many, the oldest of a
-/// channel's are not reached.
-const MAX_PAGES: usize = 50;
+/// Pages read of one list in one catch-up, so that it ends. Only the oldest
+/// that are asked for are kept while reading, however many pages there are.
+/// A channel with more than that many pages since the cursor is not caught
+/// up: Slack gives the newest first, so what was read is not what comes next.
+const MAX_PAGES: usize = 500;
 /// Messages from before the cursor that are looked at again, for whether
 /// they were edited since.
 const MAX_RECHECKED: usize = 50;
@@ -202,7 +204,9 @@ impl Slack {
     /// of them, each with how many replies it has. All pages are read, since
     /// Slack gives the newest of a channel first. Also whether that is all
     /// there is: of a thread, which Slack gives oldest first, reading stops
-    /// once there are enough.
+    /// once there are enough. A channel that has more pages than are read
+    /// (`MAX_PAGES`) gives nothing and fails: the oldest were not reached,
+    /// and whoever read on from the newer ones would pass them over.
     fn missed(&self, method: &str, arguments: &[(&str, String)], channel: &str, me: &str, since: Option<u64>, keep: usize) -> Result<(Vec<(Incoming, u64)>, bool), ChannelError> {
         let oldest_first = method == "conversations.replies";
         let (mut found, mut whole, mut next): (Vec<(Incoming, u64)>, bool, Option<String>) = (Vec::new(), true, None);
@@ -236,7 +240,10 @@ impl Slack {
                 break;
             }
         }
-        Ok((found, false))
+        match oldest_first {
+            true => Ok((found, false)),
+            false => Err(ChannelError::Refused(self.secrets.hide(&format!("Slack ({method}): more than {MAX_PAGES} pages were written in {channel} since it was last read, too many to catch up with")))),
+        }
     }
 
     /// Messages of a channel from before `since` that were edited after it, as the edits they are.
@@ -1158,6 +1165,40 @@ mod tests {
         let missed = slack.backfill(&place(None), missed[1].external_id.as_deref(), 2).unwrap();
         assert_eq!(texts(&missed), ["three", "four"]);
         assert_eq!(stand.asked("/api/conversations.history")[2].form().get("oldest"), Some(&ts(200)));
+    }
+
+    #[test]
+    fn a_channel_with_more_pages_than_are_read_is_not_taken_for_caught_up() {
+        let stand = Stand::start();
+        let slack = stand.slack();
+        // The newest first, one to a page.
+        let page = |n: usize, more: bool| {
+            let next = if more { json!({"next_cursor": format!("page{n}")}) } else { json!({}) };
+            json!({"ok": true, "has_more": more, "response_metadata": next, "messages": [wrote(100 + n as u64, &format!("at {n}"))]})
+        };
+        // Many pages are read to their end for the oldest, and only those are kept.
+        let pages = 120;
+        for n in (1..=pages).rev() {
+            stand.says("conversations.history", page(n, n > 1));
+        }
+        let missed = slack.backfill(&place(None), Some(&ts(50)), 2).unwrap();
+        assert_eq!(texts(&missed), ["at 1", "at 2"]);
+        let before = stand.asked("/api/conversations.history").len();
+        // Pages without end: what was read is the newest, not what comes
+        // after the cursor. None of it is given, or it would be read on from.
+        for n in (1..=MAX_PAGES).rev() {
+            stand.says("conversations.history", page(n + 1_000, true));
+        }
+        let error = slack.backfill(&place(None), Some(&ts(50)), 2).unwrap_err();
+        assert!(matches!(&error, ChannelError::Refused(why) if why.contains("too many to catch up with")), "{error}");
+        assert_eq!(stand.asked("/api/conversations.history").len() - before, MAX_PAGES);
+        // A thread comes oldest first: its first ones are what comes next, however many follow.
+        stand.says("conversations.replies", json!({"ok": true, "has_more": true, "response_metadata": {"next_cursor": "more"}, "messages": [
+            {"type": "message", "user": "U1", "ts": ts(60), "thread_ts": ts(40), "text": "first"},
+            {"type": "message", "user": "U1", "ts": ts(70), "thread_ts": ts(40), "text": "second"},
+        ]}));
+        let replies = slack.backfill(&place(Some(&ts(40))), Some(&ts(50)), 2).unwrap();
+        assert_eq!(texts(&replies), ["first", "second"]);
     }
 
     #[test]

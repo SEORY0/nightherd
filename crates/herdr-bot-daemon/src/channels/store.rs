@@ -579,7 +579,7 @@ pub fn unlinked(posted: bool) -> String {
 /// Whether a place in a channel comes after another. Ids that count up
 /// (Slack's `1700000000.000100`, Telegram's numbers) are compared as numbers;
 /// anything else is taken as newer.
-fn after(new: &str, known: &str) -> bool {
+pub fn after(new: &str, known: &str) -> bool {
     let parts = |id: &str| {
         let (whole, part) = id.split_once('.').unwrap_or((id, ""));
         let digits = part.chars().all(|c| c.is_ascii_digit());

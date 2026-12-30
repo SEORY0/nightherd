@@ -381,6 +381,7 @@ pub struct Service {
     turned: Turned,
     /// What was found of messages that came while the daemon was off.
     caught: channels::Caught,
+    behind: channels::Behind,
     /// The bots that run without a terminal.
     sessions: sessions::Sessions,
     /// The subagents that do.
@@ -480,6 +481,7 @@ impl Service {
             lines: Lines::default(),
             turned: Turned::default(),
             caught: channels::Caught::default(),
+            behind: channels::Behind::default(),
             sessions: sessions::Sessions::default(),
             jobs: jobs::Jobs::default(),
             terminal_state: terminals::Terminals::default(),

@@ -1557,7 +1557,13 @@ struct Archive {
     asked: Mutex<Vec<(Place, Option<String>)>>,
     /// Happens when a file is asked for.
     at_a_file: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// Happens when it is asked for what was missed in a channel, with how often it was by then.
+    at_asking: Mutex<Option<AtAsking>>,
+    /// Comes in as soon as it listens.
+    at_once: Mutex<Vec<Incoming>>,
 }
+
+type AtAsking = Box<dyn Fn(&Archive, usize) + Send>;
 
 impl Archive {
     fn has(&self, messages: impl IntoIterator<Item = Incoming>) {
@@ -1572,6 +1578,9 @@ impl Archive {
 impl Adapter for Archive {
     fn listen(&self, stop: &AtomicBool, sink: &dyn Sink) -> Result<(), ChannelError> {
         sink.up();
+        for message in std::mem::take(&mut *self.at_once.lock().unwrap()) {
+            sink.take(message).unwrap();
+        }
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1588,6 +1597,10 @@ impl Adapter for Archive {
 
     fn backfill(&self, place: &Place, since_cursor: Option<&str>, limit: usize) -> Result<Vec<Incoming>, ChannelError> {
         self.asked.lock().unwrap().push((place.clone(), since_cursor.map(str::to_owned)));
+        if let Some(happens) = self.at_asking.lock().unwrap().as_ref().filter(|_| place.thread.is_none()) {
+            let channel = self.asked.lock().unwrap().iter().filter(|(place, _)| place.thread.is_none()).count();
+            happens(self, channel);
+        }
         if let Some(error) = self.errors.lock().unwrap().pop() {
             return Err(error);
         }
@@ -1682,6 +1695,46 @@ fn a_look_for_what_was_missed_that_failed_is_done_again() {
 }
 
 #[test]
+fn what_comes_in_before_the_look_began_does_not_pass_over_what_was_missed() {
+    let mut rig = Rig::new();
+    let archive = Arc::new(Archive::default());
+    let mut options = rig.options();
+    options.adapter = Box::new({
+        let archive = archive.clone();
+        move |_, _| Ok(archive.clone())
+    });
+    rig.service = None;
+    rig.service = Some(Arc::new(herdr_bot_daemon::Service::open(&rig.home(), rig.core.clone(), options).unwrap()));
+    rig.bot("a", json!({}));
+    rig.connect();
+    rig.link(json!({"bot": "a"}));
+    let now = rig.clock.load(Ordering::Relaxed);
+    rig.take(written(100, "U1", "Before", now));
+    // One was written while it was off, and as soon as it is back another comes in. The history fails at first.
+    archive.has([written(200, "U1", "Meanwhile", now), written(300, "U1", "Back", now)]);
+    archive.at_once.lock().unwrap().push(written(300, "U1", "Back", now));
+    archive.errors.lock().unwrap().push(ChannelError::Later("Slack (conversations.history): 503".into(), None));
+    let stop = Arc::new(AtomicBool::new(false));
+    let daemon = std::thread::spawn({
+        let (service, stop) = (rig.service().clone(), stop.clone());
+        move || service.run_flusher(&stop)
+    });
+    let caught = || rig.ok("channel.list", json!({}))["connections"][0]["caught_up"]["links"][0].clone();
+    until("looked and failed", || caught()["error"].is_string() && all_of(&rig, "a").len() == 2);
+    // The new one is there, but the link is not read past the one that is still to fetch.
+    assert_eq!(cursor(&rig), json!("100"));
+    rig.advance(30_000);
+    until("looked again", || caught()["recovered"] == 1);
+    assert_eq!((all_of(&rig, "a").len(), archive.asked()[1].1.as_deref()), (3, Some("100")));
+    until("read up to the newest", || cursor(&rig) == json!("300"));
+    // From then on, what comes in moves the cursor again.
+    rig.take(written(400, "U1", "Later", now));
+    assert_eq!(cursor(&rig), json!("400"));
+    stop.store(true, Ordering::Relaxed);
+    daemon.join().unwrap();
+}
+
+#[test]
 fn a_reply_in_a_thread_from_before_is_caught_up_too() {
     let rig = Rig::new();
     let a = rig.bot("a", json!({}));
@@ -1745,6 +1798,62 @@ fn of_more_than_one_answer_holds_the_oldest_are_read_first_and_none_is_passed_ov
     let texts: Vec<_> = rig.waiting("a")[1..].iter().map(|m| framed(m["text"].as_str().unwrap())["text"].clone()).collect();
     assert_eq!(texts, (0..10).map(|n| json!(format!("New {n}"))).collect::<Vec<_>>());
     assert_eq!(cursor(&rig), json!("5009"));
+}
+
+#[test]
+fn what_comes_in_during_a_look_does_not_let_it_pass_over_what_is_still_to_fetch() {
+    let rig = Rig::new();
+    rig.bot("a", json!({}));
+    rig.connect();
+    rig.link(json!({"bot": "a", "catch_up_s": 600}));
+    let now = rig.clock.load(Ordering::Relaxed);
+    rig.take(written(100, "U1", "Before", now - 3 * HOUR));
+    // More than one answer holds. While the second one is asked for, a new message comes in.
+    let archive = Archive::default();
+    archive.has((0..250).map(|n| written(1_000 + n, "U2", "Old", now - 2 * HOUR + n)));
+    let comes_in = |nth: usize, id: u64, text: &'static str| -> AtAsking {
+        let service = rig.service().clone();
+        Box::new(move |archive: &Archive, asked| {
+            if asked == nth {
+                let live = written(id, "U1", text, now);
+                archive.has([live.clone()]);
+                service.take("work", live).unwrap();
+            }
+        })
+    };
+    *archive.at_asking.lock().unwrap() = Some(comes_in(2, 9_000, "Just now"));
+    let found = rig.service().catch_up("work", &archive).unwrap();
+    // The second answer was asked for from where the first ended, not from the new message.
+    let from = |archive: &Archive| archive.asked().iter().filter(|(place, _)| place.thread.is_none()).map(|(_, since)| since.clone().unwrap()).collect::<Vec<_>>();
+    assert_eq!(from(&archive), ["100", "1199", "9000"]);
+    assert_eq!(found["links"], json!([{"link": "eng", "recovered": 0, "older": 250}]), "{found}");
+    // At the end the link is read as far as the new message, which is there once.
+    assert_eq!((cursor(&rig), rig.waiting("a").len()), (json!("9000"), 2));
+
+    // A look that does not get to the end leaves the cursor where it got to, whatever came in meanwhile.
+    let archive = Archive::default();
+    archive.has((0..250).map(|n| written(9_100 + n, "U2", "Old", now - 2 * HOUR + n)));
+    let (first, third) = (comes_in(1, 9_900, "During the first"), comes_in(3, 9_950, "During the third"));
+    *archive.at_asking.lock().unwrap() = Some(Box::new(move |archive: &Archive, asked| {
+        first(archive, asked);
+        third(archive, asked);
+        if asked == 1 || asked == 3 {
+            archive.errors.lock().unwrap().push(ChannelError::Later("Slack (conversations.history): 503".into(), None));
+        }
+    }));
+    // Nothing was fetched: the link is not read past anything.
+    let found = rig.service().catch_up("work", &archive).unwrap();
+    assert!(found["links"][0]["error"].is_string(), "{found}");
+    assert_eq!((cursor(&rig), rig.waiting("a").len()), (json!("9000"), 3));
+    // The first answer was read, the second failed: as far as the first.
+    let found = rig.service().catch_up("work", &archive).unwrap();
+    assert!(found["links"][0]["error"].is_string(), "{found}");
+    assert_eq!((cursor(&rig), rig.waiting("a").len()), (json!("9299"), 4));
+    // The next look fetches the rest, and only then is the link read up to the newest that came in.
+    let found = rig.service().catch_up("work", &archive).unwrap();
+    assert_eq!(found["links"], json!([{"link": "eng", "recovered": 0, "older": 50}]), "{found}");
+    assert_eq!(from(&archive), ["9000", "9000", "9299", "9299", "9950"]);
+    assert_eq!((cursor(&rig), rig.waiting("a").len()), (json!("9950"), 4));
 }
 
 #[test]

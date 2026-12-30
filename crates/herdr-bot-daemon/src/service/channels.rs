@@ -22,7 +22,7 @@
 //! person is told how much there was.
 
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -37,7 +37,7 @@ use super::rich::was_read;
 use crate::audit;
 use crate::blobs::{self, Attachment, MAX_ATTACHMENTS, MAX_BLOB_BYTES};
 use crate::channels::secrets::Secrets;
-use crate::channels::store::{Connection, DEFAULT_CATCH_UP_S, Link, NewOutgoing, OutState, Outgoing, Reader, Received, unlinked};
+use crate::channels::store::{Connection, DEFAULT_CATCH_UP_S, Link, NewOutgoing, OutState, Outgoing, Reader, Received, after, unlinked};
 use crate::channels::{Adapter, ChannelError, Incoming, IncomingAttachment, MessageKind, Messenger, OutgoingAttachment, OutgoingMessage, Place, Sink, card_text};
 use crate::core::{BOT_LABEL, TASK_LABEL};
 use crate::guard::{self, Risk};
@@ -115,6 +115,99 @@ pub(super) struct Turned(Mutex<HashMap<String, VecDeque<Value>>>);
 #[derive(Default)]
 pub(super) struct Caught(Mutex<HashMap<String, Value>>);
 
+/// Which links are not read up to now, by connection: what was missed
+/// there is still to be fetched, or is being fetched. A message that comes
+/// in meanwhile does not move such a link's cursor, or the cursor would
+/// pass what was not fetched yet; how far it came is kept here until the
+/// look for what was missed got to the end of the link.
+#[derive(Default)]
+pub(super) struct Behind(Mutex<HashMap<String, Waiting>>);
+
+#[derive(Default)]
+struct Waiting {
+    /// The connection came up with a history to ask: each link waits for a look.
+    late: bool,
+    /// How often it came up. What came in before the last time says nothing of what was missed since.
+    ups: u64,
+    /// Links that a look read to their end since it last came up.
+    caught: HashSet<String>,
+    /// Links that are looked at just now, and by how many.
+    looking: HashMap<String, usize>,
+    /// By link: the newest message that came in while it was behind.
+    live: HashMap<String, String>,
+}
+
+impl Behind {
+    fn of<T>(&self, connection: &str, change: impl FnOnce(&mut Waiting) -> T) -> T {
+        change(self.0.lock().unwrap().entry(connection.to_owned()).or_default())
+    }
+
+    /// The connection is there (again): its links are behind, where there is a history to ask.
+    fn up(&self, connection: &str, history: bool) {
+        self.of(connection, |waiting| {
+            (waiting.late, waiting.ups) = (history, waiting.ups + 1);
+            waiting.caught.clear();
+            waiting.live.clear();
+        });
+    }
+
+    fn ups(&self, connection: &str) -> u64 {
+        self.of(connection, |waiting| waiting.ups)
+    }
+
+    /// A message came in at `place` of a link. Whether the link is behind:
+    /// then the place is kept here, and the link's cursor stays.
+    fn hold(&self, connection: &str, link: &str, place: &str) -> bool {
+        self.of(connection, |waiting| {
+            let behind = waiting.looking.contains_key(link) || (waiting.late && !waiting.caught.contains(link));
+            if behind && waiting.live.get(link).is_none_or(|known| after(place, known)) {
+                waiting.live.insert(link.to_owned(), place.to_owned());
+            }
+            behind
+        })
+    }
+
+    /// A link that was never read has nothing behind it.
+    fn began(&self, connection: &str, link: &str) {
+        self.of(connection, |waiting| {
+            waiting.caught.insert(link.to_owned());
+            waiting.live.remove(link);
+        });
+    }
+
+    /// A look at a link begins.
+    fn look(&self, connection: &str, link: &str) {
+        self.of(connection, |waiting| {
+            *waiting.looking.entry(link.to_owned()).or_default() += 1;
+            waiting.caught.remove(link);
+        });
+    }
+
+    /// A look at a link is over. With `whole`, it read the link to its end,
+    /// and the connection had come up that many times when it last asked:
+    /// unless it came up again since, the link is not behind any more, and
+    /// the newest that came in meanwhile is returned for its cursor.
+    fn looked(&self, connection: &str, link: &str, whole: Option<u64>) -> Option<String> {
+        self.of(connection, |waiting| {
+            if let Some(looks) = waiting.looking.get_mut(link) {
+                *looks -= 1;
+                if *looks == 0 {
+                    waiting.looking.remove(link);
+                }
+            }
+            if whole != Some(waiting.ups) {
+                return None;
+            }
+            waiting.caught.insert(link.to_owned());
+            waiting.live.remove(link)
+        })
+    }
+
+    fn forget(&self, connection: &str) {
+        self.0.lock().unwrap().remove(connection);
+    }
+}
+
 /// The files of a message that were taken in, and a line for each that was not.
 #[derive(Default)]
 struct Files {
@@ -143,7 +236,12 @@ impl Sink for Taking<'_> {
     fn up(&self) {
         self.service.note_line(self.connection, "connected", None);
         // Each time it is there again, what was written meanwhile is looked for (see `channels_all`).
-        if let Some(line) = self.service.lines.0.lock().unwrap().get_mut(self.connection) {
+        let mut lines = self.service.lines.0.lock().unwrap();
+        let line = lines.get_mut(self.connection);
+        // Until that look is through, what comes in does not move the cursors (see `Behind`).
+        let history = line.as_ref().is_some_and(|line| line.adapter.as_ref().is_some_and(|adapter| adapter.capabilities().backfill));
+        self.service.behind.up(self.connection, history);
+        if let Some(line) = line {
             (line.caught, line.catch_again_ms, line.catch_failures) = (false, 0, 0);
             line.ups += 1;
         }
@@ -549,7 +647,14 @@ impl Service {
         // How far the link was read, for what is fetched after the daemon was
         // off. Also past what is not wanted: it is not wanted then either.
         let cursor = message.external_id.clone().unwrap_or_else(|| message.id.clone());
+        // Not while what was missed in the link is still to be fetched: a
+        // cursor that is moved here would pass it. Then `catch_up` moves it.
         let read = |store: &mut Store| {
+            match link.cursor {
+                Some(_) if self.behind.hold(&connection.id, &link.name, &cursor) => return,
+                Some(_) => {}
+                None => self.behind.began(&connection.id, &link.name),
+            }
             if let Err(e) = store.channels.set_cursor(&link.name, Some(&cursor), now) {
                 eprintln!("nightherd-botd: channel {}: cannot note how far {} was read: {e}", connection.id, link.name);
             }
@@ -838,6 +943,11 @@ impl Service {
     /// at for whether its text changed. Returns what was found, link by
     /// link, with `more` where not all of it could be fetched this time.
     /// When it fails, the links are read as far as it got.
+    ///
+    /// A look reads on from where it got to itself, and a message that
+    /// comes in meanwhile does not move the link's cursor (see `Behind`):
+    /// only when the look reached the end of the link is the cursor put at
+    /// the newest of both.
     pub fn catch_up(&self, connection: &str, adapter: &dyn Adapter) -> Result<Value, ServiceError> {
         let now = self.now();
         let (messenger, links) = {
@@ -846,16 +956,21 @@ impl Service {
             (connection.messenger, connection.links.iter().filter(|link| link.cursor.is_some()).cloned().collect::<Vec<_>>())
         };
         let backfill = adapter.capabilities().backfill;
-        let (mut found, mut failed) = (Vec::new(), None);
+        let (mut found, mut failed, mut behind) = (Vec::new(), None, false);
         for link in links.into_iter().filter(|_| backfill) {
             let (mut recovered, mut older, mut more, mut error) = (0, 0, false, None);
+            // How far this look read the link: each round reads on from where
+            // the one before ended, whatever came in meanwhile.
+            let (mut since, mut ups) = (link.cursor.clone(), self.behind.ups(connection));
+            self.behind.look(connection, &link.name);
             for round in 0..CATCH_UP_ROUNDS {
-                // As it is now: each round reads on from where the one before ended.
-                let cursor_of = |name: &str| self.store().channels.named(name).ok().map(|(_, link)| link.cursor.clone());
-                let Some(cursor) = cursor_of(&link.name) else { break };
-                let link = Link { cursor, ..link.clone() };
-                let mut counts = (0, 0);
-                let went = self.catch_up_round(connection, adapter, messenger, &link, (now, round), &mut counts);
+                if self.store().channels.named(&link.name).is_err() {
+                    break;
+                }
+                ups = self.behind.ups(connection);
+                let link = Link { cursor: since.clone(), ..link.clone() };
+                let (mut counts, mut reached) = ((0, 0), None);
+                let went = self.catch_up_round(connection, adapter, messenger, &link, (now, round), (&mut counts, &mut reached));
                 (recovered, older) = (recovered + counts.0, older + counts.1);
                 match went {
                     Ok(Ok(())) => {}
@@ -866,10 +981,18 @@ impl Service {
                     }
                 }
                 // Nothing new was read: that was all.
-                more = error.is_none() && cursor_of(&link.name).is_some_and(|after| after != link.cursor);
+                more = error.is_none() && reached.is_some();
+                since = reached.or(since);
                 if !more {
                     break;
                 }
+            }
+            // At its end, the link is read as far as what came in meanwhile, if that is further.
+            let whole = error.is_none() && !more;
+            behind |= !whole;
+            let live = self.behind.looked(connection, &link.name, whole.then_some(ups));
+            if let Some(Err(e)) = live.map(|live| self.store().channels.set_cursor(&link.name, Some(&live), now)) {
+                eprintln!("nightherd-botd: channel {connection}: cannot note how far {} was read: {e}", link.name);
             }
             let mut one = match error {
                 Some(error) => json!({ "link": link.name, "error": error }),
@@ -885,6 +1008,10 @@ impl Service {
         }
         let found = json!({ "at": time::rfc3339(now), "links": found });
         self.caught.0.lock().unwrap().insert(connection.to_owned(), found.clone());
+        // What is left is looked for again by itself (see `channels_all`), also when the person asked for this look.
+        if let Some(line) = self.lines.0.lock().unwrap().get_mut(connection).filter(|_| behind) {
+            line.caught = false;
+        }
         match failed {
             Some(e) => Err(e),
             None => Ok(found),
@@ -892,9 +1019,10 @@ impl Service {
     }
 
     /// One answer of the messenger about a link, from its cursor on. Counts
-    /// into `counts` what was taken in and what was too old. The inner error
-    /// is the messenger's: nothing was read then.
-    fn catch_up_round(&self, connection: &str, adapter: &dyn Adapter, messenger: Messenger, link: &Link, (now, round): (u64, usize), counts: &mut (usize, usize)) -> Result<Result<(), String>, ServiceError> {
+    /// into `counts` what was taken in and what was too old, and says in
+    /// `reached` how far past that cursor the link is read now, if at all.
+    /// The inner error is the messenger's: nothing was read then.
+    fn catch_up_round(&self, connection: &str, adapter: &dyn Adapter, messenger: Messenger, link: &Link, (now, round): (u64, usize), (counts, reached): (&mut (usize, usize), &mut Option<String>)) -> Result<Result<(), String>, ServiceError> {
         let since = link.cursor.as_deref();
         let mut missed = match adapter.backfill(&link.place, since, CATCH_UP_LIMIT) {
             Ok(missed) => missed,
@@ -929,6 +1057,13 @@ impl Service {
         let known = |id: &str| self.store().channels.received(connection).iter().any(|r| r.outer_id == id);
         let own = |message: &Incoming| self.store().channels.connection(connection).is_ok_and(|c| c.link(&message.place).is_some_and(|of| of.name == link.name));
         let place_of = |message: &Incoming| message.external_id.clone().unwrap_or_else(|| message.id.clone());
+        let mut read_to = |past: &str| {
+            self.store().channels.set_cursor(&link.name, Some(past), now)?;
+            if since.is_none_or(|since| after(past, since)) {
+                *reached = Some(past.to_owned());
+            }
+            Ok::<(), ServiceError>(())
+        };
 
         // First what is too old: the link is read past it and the person is
         // told, whatever becomes of the newer ones afterwards.
@@ -953,31 +1088,36 @@ impl Service {
             }
         }
         if let Some(past) = past.take() {
-            self.store().channels.set_cursor(&link.name, Some(&past), now)?;
+            read_to(&past)?;
         }
         if !older.is_empty() {
             self.tell_missed(messenger, link, &older, now, round)?;
             counts.1 += older.len();
         }
-        for message in newer {
-            if !written(&message) {
-                self.take_with(connection, message, Some(adapter))?;
-                continue;
+        let take_newer = || {
+            for message in newer {
+                if !written(&message) {
+                    self.take_with(connection, message, Some(adapter))?;
+                    continue;
+                }
+                let (id, at) = (message.id.clone(), place_of(&message));
+                if own(&message) && known(&id) {
+                    self.take_if_edited(connection, message, adapter)?;
+                } else if own(&message) {
+                    self.take_with(connection, message, Some(adapter))?;
+                    counts.0 += usize::from(known(&id));
+                }
+                past = Some(at);
             }
-            let (id, at) = (message.id.clone(), place_of(&message));
-            if own(&message) && known(&id) {
-                self.take_if_edited(connection, message, adapter)?;
-            } else if own(&message) {
-                self.take_with(connection, message, Some(adapter))?;
-                counts.0 += usize::from(known(&id));
-            }
-            past = Some(at);
-        }
+            Ok::<(), ServiceError>(())
+        };
+        let went = take_newer();
         // Also past what was here already, or it would be fetched every time.
+        // And as far as it got when one could not be taken in.
         if let Some(past) = past {
-            self.store().channels.set_cursor(&link.name, Some(&past), now)?;
+            read_to(&past)?;
         }
-        Ok(Ok(()))
+        went.map(Ok)
     }
 
     /// The threads of a channel link that something was last received or
@@ -1346,11 +1486,13 @@ impl Service {
         if let Some(line) = self.lines.0.lock().unwrap().remove(id) {
             line.stop.store(true, Ordering::Relaxed);
         }
+        self.behind.forget(id);
     }
 
     pub(super) fn hang_up_all(&self) {
-        for (_, line) in self.lines.0.lock().unwrap().drain() {
+        for (id, line) in self.lines.0.lock().unwrap().drain() {
             line.stop.store(true, Ordering::Relaxed);
+            self.behind.forget(&id);
         }
     }
 

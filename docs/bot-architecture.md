@@ -4475,6 +4475,15 @@ Nothing is passed over when there is much:
   something it left out (`Adapter::backfill`; Slack's pages are all read for that, and a channel's answer ends before a
   thread it could not look into, 20 a time). The link is asked again from where the answer ended, five times in one look;
   if there is still more, the link says `more` and the daemon looks again later.
+- **Slack's pages are read to the end, or not at all.** Slack gives a channel's newest page first, so only the oldest 200
+  are kept while the pages are read. If there are more than 500 pages since the cursor, the answer is an error and not the
+  newest ones: the cursor stays, since reading on from those would pass over everything older.
+- **What comes in meanwhile does not move the cursor.** A look reads on from where it got to itself, round after round,
+  not from the link's cursor. From the moment a connection with a history is up until a look read a link to its end, a
+  message that comes in there is handled as always but leaves the link's cursor alone (`Behind`); the same holds while the
+  person's own `channel catch-up` runs. Only when the look reached the end of the link, with the connection up all the
+  while, is the cursor put at the newest of what was fetched and what came in. A look that ends with `error` or `more`
+  leaves the cursor where it got to.
 - **What is too old is told first.** The messages are handled in the order they were written, so the old ones come before
   the new ones: the cursor moves past them and the notice is written before any newer message is taken in. If one of those
   fails, the notice is there already and the cursor stands before the message that failed.
