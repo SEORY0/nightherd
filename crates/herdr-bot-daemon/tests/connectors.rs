@@ -2249,3 +2249,82 @@ fn what_is_decided_late_about_a_subagents_call_reaches_it_when_its_turn_ends() {
     assert_eq!(bench.ask("approval.decide", json!({"id": late, "allow": true})), Err("not_found".into()));
     assert_eq!(call(&session, &id).unwrap_err().0, "not_allowed");
 }
+
+#[test]
+fn a_subagent_told_of_a_late_yes_while_it_waits_for_an_answer_still_reports() {
+    let (bench, log) = with_agents();
+    bench.ok("bot.create", json!({"id": "main"}));
+    bench.ok("settings.update", json!({"primary": "main"}));
+    bench.notes();
+    bench.grade("notes", "update_note", "write");
+    // Nothing is allowed without the person.
+    bench.reviewer.allows.store(false, Ordering::Relaxed);
+    let sent = || std::fs::read_to_string(&log).unwrap_or_default();
+    let task = |id: &str| bench.ok("task.show", json!({"id": id}))["task"].clone();
+    let pumped = |what: &str, holds: &dyn Fn() -> bool| {
+        bench.until(what, || {
+            bench.service().pump();
+            holds()
+        })
+    };
+    let choices = || bench.ok("choice.list", json!({}))["choices"].as_array().unwrap().clone();
+
+    // A subagent whose turn ended at a question to the person: it is at no
+    // turn, and waits for the answer.
+    let params = json!({"bot": "main", "text": "Ask first. <<question>>", "title": "Notes", "plugins": ["notes"]});
+    let id = bench.ok("task.start", params)["task"]["id"].as_str().unwrap().to_owned();
+    bench.service().tend(&id).unwrap();
+    pumped("its question", &|| choices().len() == 1);
+    let prefix = format!("session:{id}:");
+    let lines = sent();
+    let lines = lines.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok());
+    let mut sessions = lines.filter_map(|line| line["env"]["session"].as_str().map(str::to_owned));
+    let session = sessions.find(|session| session.starts_with(&prefix)).unwrap();
+    let call = || bench.call(&session, &id, "notes__update_note", json!({"q": "tea"}));
+    // One more question, as its tool `ask_person` asks.
+    let questions = json!([{"question": "Go on?", "options": [{"label": "<<slow>>"}, {"label": "No"}]}]);
+    let asked = bench.ok("choice.ask", json!({"bot": id, "questions": questions, "caller": session}));
+    let own = asked["choices"][0].clone();
+    // Its call gives up waiting. A card from before the end of its turn was
+    // taken in goes with that turn, so it calls until one outlasts a look.
+    let card = || {
+        let cards = bench.approvals();
+        cards.into_iter().find(|card| card["tool"] == "notes__update_note")
+    };
+    bench.until("a card that stands while it waits", || {
+        bench.service().pump();
+        assert_eq!(call().unwrap_err().0, "waiting");
+        bench.service().pump();
+        card().is_some()
+    });
+    assert_eq!(task(&id)["state"], "blocked");
+    assert!(task(&id)["report"].is_null());
+
+    // The person says yes late: it is told at once, and goes on with that.
+    let card = card().unwrap();
+    bench.ok("approval.decide", json!({"id": card["id"], "allow": true}));
+    pumped("the word of the yes", &|| sent().contains("The person allowed notes__update_note"));
+
+    // Then the person answers a question of its own, while it is at the turn
+    // that the word began. Its harness ends that turn and begins one with
+    // the answer, which keeps it at work.
+    bench.ok("choice.answer", json!({"id": own, "picked": [0]}));
+    pumped("the turn of the answer", &|| sent().contains("answered your question \\\"Go on?"));
+    bench.service().pump();
+    // The yes it was told of holds for the turn that took the place of the
+    // one it was told in.
+    let called = call();
+    assert!(called.is_ok(), "{called:?} {}", task(&id));
+    assert_eq!(task(&id)["state"], "blocked");
+    assert!(task(&id)["report"].is_null());
+
+    // The other answer begins its last turn: that ends in its report, and
+    // the job is over.
+    bench.ok("choice.answer", json!({"id": choices()[0]["id"], "picked": [0]}));
+    pumped("the end of the job", &|| {
+        let _ = bench.service().tend(&id);
+        task(&id)["state"] == "done"
+    });
+    assert_eq!(task(&id)["report"], "Hello");
+    assert!(bench.approvals().is_empty());
+}

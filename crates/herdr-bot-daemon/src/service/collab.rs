@@ -117,6 +117,8 @@ pub(super) struct Collab {
     /// Questions that also show where the work began, while they are open:
     /// the bot that asked, and that conversation.
     relayed: Mutex<HashMap<String, (String, String)>>,
+    /// Held while the file is written, so that it is written one at a time.
+    keeping: Mutex<()>,
 }
 
 impl Collab {
@@ -149,6 +151,9 @@ impl Collab {
     /// Writes the skips, the mentions and the notes down as they are now.
     fn keep(&self) {
         let Some(path) = &self.path else { return };
+        // One at a time, from the look to the file: a save that looked
+        // earlier must not write after one that looked later.
+        let _one = self.keeping.lock().unwrap();
         let kept = Kept {
             skips: self.skips.lock().unwrap().clone(),
             mentions: self.mentions.lock().unwrap().clone(),
@@ -650,4 +655,48 @@ pub(super) fn addresses_person(text: &str) -> bool {
     mentions::parse(text)
         .iter()
         .any(|name| name == mentions::USER)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Saves from several threads at once: the file ends as the memory is,
+    /// and not as one of them saw it before another added its note.
+    #[test]
+    fn saves_at_the_same_time_leave_the_latest_in_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(KEPT);
+        let collab = Collab {
+            path: Some(path.clone()),
+            ..Collab::default()
+        };
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                let collab = &collab;
+                scope.spawn(move || {
+                    for n in 0..10 {
+                        let note = Handed {
+                            bot: format!("bot-{thread}"),
+                            entry: format!("entry-{thread}-{n}"),
+                            at: String::new(),
+                        };
+                        collab.notes.lock().unwrap().push(note);
+                        collab.keep();
+                    }
+                });
+            }
+        });
+        let kept: Kept = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let entries = |notes: &[Handed]| {
+            let mut entries: Vec<String> = notes.iter().map(|note| note.entry.clone()).collect();
+            entries.sort();
+            entries
+        };
+        assert_eq!(kept.notes.len(), 80);
+        assert_eq!(
+            entries(&kept.notes),
+            entries(&collab.notes.lock().unwrap())
+        );
+    }
 }
