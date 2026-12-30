@@ -5,7 +5,7 @@
 
 import { autonomies, setFolder } from "./about.js";
 import { outgoing } from "./channels.js";
-import { cardSaid, richCard } from "./cards.js";
+import { cardSaid, richCard, routineOf, routineSaid } from "./cards.js";
 import { connectCard, connectOf } from "./connectors.js";
 import { Choices } from "./choices.js";
 import { agentOf, askedBy, away, logo, worker } from "./coding.js";
@@ -40,6 +40,7 @@ export class Chat {
     this.ui = ui;
     this.over = null; // the message under the pointer
     this.copied = null; // the one whose text was just taken
+    this.sure = null; // the routine whose Delete was clicked once on its card
     this.away = false; // whether the end is out of sight
     this.choices = new Choices(host, ui);
   }
@@ -61,6 +62,8 @@ export class Chat {
     if (m.choice) return this.choices.of(m);
     // What only a timeline has: the tools it used, what it asked to be allowed, and how a turn ended.
     if (m.tools || m.approval || m.ended || m.draft || m.job) return m;
+    // The card of a routine that the bot made here. One that this window cannot read is the line the daemon wrote for that.
+    if (m.routine) return routineOf(m.routine) ? { ...m, routine: routineOf(m.routine) } : { ...m, routine: null, quiet: String(m.routine.text ?? "A routine") };
     // Of what the bot wrote only an answer has a state of its own: that its turn failed.
     const { host } = this, one = {
       id: m.id, at: m.at, text: m.text ?? "", steps: m.steps, state: m.outgoing && !(m.kind === "reply" && m.state === "failed") ? null : m.state, error: m.error,
@@ -105,6 +108,8 @@ export class Chat {
 
   /** One of a room's: whom it reached is said only where it did not. */
   ofRoom(m, room) {
+    // The card of a routine that a bot made in this room: the daemon's, as in the chat with a bot.
+    if (m.routine) return routineOf(m.routine) ? { id: m.message_id, at: m.created_at, text: "", who: m.from, routine: routineOf(m.routine) } : { id: m.message_id, at: m.created_at, text: "", quiet: String(m.routine.text ?? "A routine") };
     const targets = m.targets ?? [], says = (x) => `@${x.bot} ${(STATES[x.state] ?? x.state).toLowerCase()}${x.last_error && x.state !== "delivered" ? `: ${x.last_error}` : ""}`;
     const late = targets.filter((x) => !["blocked", "delivered"].includes(x.state));
     const about = [m.hop > 0 ? `Passed on ${m.hop} ${m.hop === 1 ? "time" : "times"}` : "", m.to_default_host ? "To the host, for it mentions nobody" : "", ...targets.filter((x) => x.state !== "blocked").map(says)];
@@ -296,6 +301,45 @@ export class Chat {
         .children(said.open ? [host.button(t, `bots-jobcard-stop-${job.id}`, stopping ? "Stopping…" : "Stop", (_e, cx) => host.stop({ id: bot }, { id: job.id }, cx), { off: stopping })] : []));
   }
 
+  /** What a button on a routine's card does: the daemon's command of that name, and then all that shows the routine is read again. */
+  routineDo(one, action, cx) {
+    const { host } = this;
+    this.sure = null;
+    host.act(cx, `routine:${one.id}`, async () => {
+      try {
+        await host.botd(["routine", action, one.id]);
+      } finally {
+        // The card follows the routine by itself where the chat is followed; a room's is read again.
+        await host.overview();
+        if (host.selected?.kind === "room") await host.converse();
+      }
+    });
+  }
+
+  /**
+   * A routine that a bot made in this chat, where the person asked for it: what it is called, when it runs and where its reports go,
+   * and what can be done about it here. Deleting takes two clicks. One with a script of its own is accepted on its page, where the script is.
+   */
+  routine(t, one, most) {
+    const { div, h_flex, v_flex, svg } = this.ui, { host } = this, { routine } = one, said = routineSaid(routine, host.rooms), busy = host.doing.has(`routine:${routine.id}`);
+    const look = (_e, cx) => host.go({ kind: "page", id: "automations", open: routine.id }, cx), tone = routine.state === "active" ? "done" : routine.state === "proposed" ? "blocked" : "idle";
+    const button = ({ action, label, review, primary }) => review ? host.button(t, `bots-routinecard-review-${routine.id}`, label, look, { primary: true })
+      : action === "delete" && this.sure !== routine.id ? host.button(t, `bots-routinecard-delete-${routine.id}`, label, (_e, cx) => { this.sure = routine.id; cx.notify(); }, { off: busy })
+        : host.button(t, `bots-routinecard-${action === "delete" ? "sure" : action}-${routine.id}`, action === "delete" ? "Really delete?" : label, (_e, cx) => this.routineDo(routine, action, cx), { primary, off: busy });
+    const line = (text, tone = t.muted) => div().px(13).pt(5).text_size(12.5).line_height("18px").text_color(tone).child(text);
+    return v_flex().id(`bots-routinecard-${routine.id}`).w(most).rounded(16).bg(card(t)).border_1().border_color(routine.state === "proposed" ? t.input : edge(t))
+      .child(h_flex().px(13).pt(11).gap(10).items_center()
+        .child(svg(I("clock")).size(15).flex_none().text_color(t.muted))
+        .child(div().flex_1().min_w(0).truncate().text_size(13).font_medium().text_color(said.gone ? t.muted : t.foreground).child(routine.name))
+        .child(h_flex().flex_none().gap(6).items_center().child(host.dot(t, tone).size(6)).child(div().text_size(12).text_color(t.muted).child(said.state))))
+      .children(said.lines.map((text) => line(text)))
+      .children(said.notes.map((text) => line(text, t.blocked)))
+      .child(h_flex().px(9).pt(8).pb(9).gap(6).items_center().flex_wrap()
+        .children(said.buttons.map(button))
+        .child(div().flex_1())
+        .children(said.gone ? [] : [host.chip(t, `bots-routinecard-open-${routine.id}`, "Details", look)]));
+  }
+
   /** How a turn ended that did not end as it should, and the way on from one that failed or was cut off. Not from one that the person stopped. */
   ended(t, one, width) {
     const { div, h_flex } = this.ui, { host } = this, { text, bad } = endSaid(one.ended), bot = host.selected.id;
@@ -326,9 +370,9 @@ export class Chat {
     const editing = Boolean(one.entry) && host.editing?.entry === one.entry && host.editing.key === `${host.selected.kind}:${host.selected.id}`;
     const said = v_flex().flex_initial().min_w(0).when(mine, (el) => el.items_end()).when(!mine, (el) => el.items_start())
       .when(Boolean(faces && !mine && !up), (el) => el.child(div().px(12).pb(3).max_w(most).truncate().text_size(11.5).text_color(t.muted).child(one.label ?? bot?.name ?? `@${one.who}`)))
-      .child(editing ? this.editor(t, one, most) : one.connect ? connectCard(host, this.ui, t, one.id, one.connect, one.rich, most) : one.rich ? richCard(host, this.ui, t, one.id, one.rich, most, bot ?? host.item(host.selected)) : one.tools ? this.tools(t, one, most) : one.job ? this.job(t, one, most) : one.approval ? this.allowing(t, one, most) : one.draft ? draftCard(host, this.ui, t, draftOf(one.draft, host.selected.id), { width: most }) : one.choice ? this.choices.card(t, one, most) : one.card ? this.aside(t, one, most) : this.bubble(t, one, { up, down, most })).children(this.reactions(t, one)).children(this.foot(t, one));
+      .child(editing ? this.editor(t, one, most) : one.connect ? connectCard(host, this.ui, t, one.id, one.connect, one.rich, most) : one.rich ? richCard(host, this.ui, t, one.id, one.rich, most, bot ?? host.item(host.selected)) : one.tools ? this.tools(t, one, most) : one.job ? this.job(t, one, most) : one.routine ? this.routine(t, one, most) : one.approval ? this.allowing(t, one, most) : one.draft ? draftCard(host, this.ui, t, draftOf(one.draft, host.selected.id), { width: most }) : one.choice ? this.choices.card(t, one, most) : one.card ? this.aside(t, one, most) : this.bubble(t, one, { up, down, most })).children(this.reactions(t, one)).children(this.foot(t, one));
     // Nothing to copy from what is no text.
-    const beside = !one.tools && !one.approval && !one.draft && !one.job && !editing && (this.over === one.id || host.open.has(`steps-${one.id}`) || host.menus.open === `bots-react-${one.id}` || (Boolean(one.entry) && host.deleting === one.entry)) ? [this.actions(t, one)] : [];
+    const beside = !one.tools && !one.approval && !one.draft && !one.job && !one.routine && !editing && (this.over === one.id || host.open.has(`steps-${one.id}`) || host.menus.open === `bots-react-${one.id}` || (Boolean(one.entry) && host.deleting === one.entry)) ? [this.actions(t, one)] : [];
     const face = faces && !mine ? [div().flex_none().w(28).child(down ? div() : bot ? avatar(this.ui, t, bot, "idle", 28, t.background) : h_flex().size(28).rounded(14).bg(card(t)).items_center().justify_center().child(this.ui.svg("mods/bots/chat.svg").size(14).text_color(t.muted)))] : [];
     return h_flex().id(`bots-msg-${one.id}`).w(width).gap(8).when(mine, (el) => el.justify_end())
       // What a search led here for stands out.

@@ -1218,6 +1218,8 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   nobody looks) and `bots.new` open its pages, and `layout.select {"stack": "center", "child": "home"}`
   shows the last one. Beside a chat are the bot's jobs and routines, its skills, its memory, the changes
   and files of its folder, and behind the gear how it is set up.
+  A routine that a bot makes in a chat shows there as a card: Pause, Resume and Delete work from it, and one
+  that waits for the person is turned on or declined there (one with a shell check is reviewed on its page first).
   One bot can be the main one, on top: it knows the others, asks them, and hands coding work to
   Claude Code, Codex or Grok Build in the folders the person chose
   (`nightherd-botd settings set primary|coding-agent|projects|coding-autonomy`, or behind that gear).

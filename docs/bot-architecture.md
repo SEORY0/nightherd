@@ -4246,7 +4246,30 @@ nightherd-botd trigger emit github pr_opened --id pr-17 --json '{"repo":"me/app"
   drafts of connected apps are made with their tools.
 - A run in the bot's own session answers in the bot's chat as before; `deliver_to` adds the other place to it.
 - A bot can still pause its own routine by `routine.pause` in any turn, as in Phase 5.
-- The window's part (the Routines tab with the new settings, and the card's buttons) is not in this part.
+
+### The window
+
+`routines.js` (a bot's Routines tab) and `automations.js` (all of them on one page) show the four states, what a routine
+follows from outside (`trigger.kind` and its filter), whether it has an end (`max_runs` with `total_runs`, `expires_at`), where
+its reports go, and how many runs failed in a row: one that the daemon paused after three says so. A routine that is over
+has no switch and is not run, paused or resumed; Edit can give it more runs or a later end, which turns it on again.
+
+- **The form** makes a routine quiet and in a new session each time unless a chip is turned off: only `--no-quiet` and
+  `--no-fresh` are said to the daemon, so that its own choice of `fresh` for a bot that cannot run beside itself holds.
+  Under "More options" are the events that can be followed (`trigger list --bot <bot>`, with a line when the app they come
+  from is not connected or not turned on), `--max-runs`, `--expires-at`, `--deliver-to` (the bot's chat, the rooms it is in,
+  and where it was asked for when it has an origin) and the shell check.
+- **Edit** opens the same form with what the routine has, and sends `routine change <id>` with only what was changed;
+  `--max-runs=0` and `--expires-at=` take an end away.
+- **Runs** say what began them (`schedule`, `event`, `manual` for `person`), how they went, how many events they stand
+  for, where the report went, and one line of the answer or the error.
+- **The card** (`routine-<id>`, a `system` entry with `type: "routine"`) is drawn by `chat.js` from `cards.js`
+  (`routineOf`, `routineSaid`) in the chat of a bot and, through `inRoom`, in a room. Its buttons are the `actions` the
+  daemon names, and only `approve`, `pause`, `resume` and `delete` are known: each runs `routine <action> <id>`. Delete
+  takes two clicks; declining a suggestion is `delete`. A suggestion with a shell check, which the card does not show, has
+  "Review" in place of "Turn on": it opens the Automations page on that routine, where the script is read before it is
+  accepted. A window from before shows the card's `text` line.
+- The notice `paused` (the failure after which a routine was turned off) is told as that.
 
 ## Roadmap
 
@@ -4276,7 +4299,7 @@ nightherd-botd trigger emit github pr_opened --id pr-17 --json '{"repo":"me/app"
 | **21** | What a bot is told, in layers with budgets and in files of their own (`prompts/*.md`): how to work, the person's rules, who it is, what is known, skills, tools, and a frame for each turn. Every harness starts with the same words. Jobs, routines, rooms, guests and other bots' questions have theirs, with what others wrote as data. `[herdr]` is `[nightherd]`. Skills: the `core` pack that every bot begins with, `everyday` brought up to date, the person's shared skills (a bot's own before a shared one before a pack's), a list by situation for a bot with many, and a skill that memory upkeep may suggest. |
 | **22** | Connectors, the daemon's first part: plugins under `.state/plugins/` with their secrets in the vault, an MCP client (stdio and streamable HTTP), and a broker that every call of a connector's tool passes: the bot's own plugins only, a grade for each tool (read, draft, write, send, destroy, blocked), the safety review for writes, a card for what cannot be taken back, nothing but allowed reads in a turn from outside, and results marked as data, masked and bounded. MCP servers of the person's own by URL or command (`connector`), the tools `find_tool`, `use_tool` and `connect_app`. Second part: Gmail, Calendar, Drive, Notion, GitHub and Slack as the person, signed in with OAuth (PKCE, a loopback redirect) or a token, and drafts for Gmail and Slack that the daemon sends when the person does; what sends or schedules a message is never a bot's. Third part: the Connectors page (connect, the client and token forms through a vault handoff, disconnect, servers of the person's own, bots, tools and grades), the `connect_app` card and draft cards with Send in the chat, plugin skills between shared ones and packs, and the skills and prompts brought up to date. |
 | **23** | Bots that work together: subagents on any harness with their approvals and questions in the chat of their bot, and a work tree that says what was started from what, so that a stop reaches all of it. `hand_off` gives another bot a whole job whose result shows where the work began; a question to the person from such work shows there too and is answered to the one that asked; a room is answered by what a bot says last (`skip_reply` for nothing); `@user` from a bot notifies the person; and the limit on chains holds for every message between bots. In the window: a card in the chat for each job, from its start to its report, with the way to its terminal or its details and a Stop; approval and question cards that say which subagent asks; cards for a job handed over and its result; "Addressed to you" in a room; and how subagents run, under Automations. |
-| **24** | Routines that bots make, the daemon's part: cron in the person's own time zone, `@every`, once at a time, and events from outside through an inbox that keeps each once and gathers them. A routine has an end or none, is quiet and in a session of its own unless said otherwise, reports where it was told to, and is paused after three failures in a row. A bot makes and changes its own routines when the person asks (`create_routine`, `change_routine`), with a card in the chat, and never from a run; a run has no standing permission to send or change anything. |
+| **24** | Routines that bots make, with the window's tab, form and chat card: cron in the person's own time zone, `@every`, once at a time, and events from outside through an inbox that keeps each once and gathers them. A routine has an end or none, is quiet and in a session of its own unless said otherwise, reports where it was told to, and is paused after three failures in a row. A bot makes and changes its own routines when the person asks (`create_routine`, `change_routine`), with a card in the chat, and never from a run; a run has no standing permission to send or change anything. |
 
 `nightherd-botd` is a program of its own that has to be installed. The window starts it when there are bots (Phase 9), the system does
 at login if the person says so (Phase 8), and `nightherd-botd core ensure` does at any time.

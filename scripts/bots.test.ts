@@ -10,6 +10,7 @@ import * as looks from "../defaults/mods/bots/look.js";
 import * as storeModule from "../defaults/mods/bots/store.js";
 import * as timelineModule from "../defaults/mods/bots/timeline.js";
 import * as cardsModule from "../defaults/mods/bots/cards.js";
+import * as routinesModule from "../defaults/mods/bots/routines.js";
 import * as composerModule from "../defaults/mods/bots/composer.js";
 
 const { clock, complete, fromChannel, fromRoom, hints, items, noticeOf, notices, runsApart, segments, sessionWord, squeeze, stopSaid, structured, typing, unread } = transcript as any;
@@ -893,17 +894,169 @@ test("a routine is made once its time makes sense", async () => {
   expect(off()).toBe(true);
   await type("daily 09:00");
   expect(s.text()).toContain("Next: Fri 2026-01-02 09:00 (Asia/Seoul)");
-  await s.click("bots-routine-quiet");
+  // Quiet and in a new session each time unless said otherwise: that is the daemon's own, and is not said to it.
   await s.click("bots-routine-create");
-  expect(s.calls).toContainEqual(["routine", "create", "ada", " --look", "--when=daily 09:00", "--quiet"]);
+  expect(s.calls).toContainEqual(["routine", "create", "ada", " --look", "--when=daily 09:00"]);
   expect(find(s.draw(), "bots-routine-form")).toBeNull();
+  // The other way is said.
+  await s.click("bots-routine-new");
+  page.prompt.type("Look");
+  await type("daily 09:00");
+  await s.click("bots-routine-quiet");
+  await s.click("bots-routine-fresh");
+  await s.click("bots-routine-create");
+  expect(s.calls).toContainEqual(["routine", "create", "ada", "Look", "--when=daily 09:00", "--no-fresh", "--no-quiet"]);
+});
+
+const { CAUSES, RUN_WORDS, STATE_WORDS, delivery, failing, lifetime, notification, outcome, ran, traits, triggerSaid } = routinesModule as any;
+
+test("a routine says what it follows, how long it goes on, where it reports, and that it keeps failing", () => {
+  const rooms = [design], plain = { time_zone: "UTC", fresh: true, quiet: true, max_per_day: 300, retries: 1 };
+  // What it follows from outside: the kind of event, and which of them.
+  expect(triggerSaid({ kind: "github.pr_opened", source: "github", filter: { repo: "me/app", author: "kim" }, debounce_s: 5 })).toBe("github.pr_opened · repo=me/app author=kim");
+  expect([triggerSaid({ kind: "webhook", source: "webhook" }), triggerSaid(null), triggerSaid({ filter: { repo: "x" } }), triggerSaid("slack")]).toEqual(["webhook", "", "", ""]);
+  // Bounded by a number of runs or by a time, or neither; and why one is over.
+  expect(lifetime({ state: "active" })).toBe("until you stop it");
+  expect(lifetime({ state: "active", max_runs: 5, total_runs: 2 })).toBe("2 of 5 runs");
+  expect(lifetime({ state: "active", max_runs: 1 })).toBe("runs once");
+  expect(lifetime({ state: "paused", max_runs: 5, total_runs: 2, expires_at: "2026-12-31" })).toBe("2 of 5 runs, until 2026-12-31");
+  expect(lifetime({ state: "completed", max_runs: 5, total_runs: 5, expires_at: "2026-12-31" })).toBe("over: it had its 5 runs");
+  expect(lifetime({ state: "completed", max_runs: 1, total_runs: 1 })).toBe("over: it had its one run");
+  expect(lifetime({ state: "completed", max_runs: 5, total_runs: 2, expires_at: "2026-12-31" })).toBe("over: it ended 2026-12-31");
+  expect(lifetime({ state: "completed" })).toBe("over");
+  // Where its reports go is said only when that is not the chat with its bot; a room by its name.
+  expect([delivery(undefined), delivery("dm"), delivery("origin"), delivery("room:design", rooms), delivery("room:gone", rooms)]).toEqual(["", "", "reports where it was asked for", "reports to Design", "reports to room:gone"]);
+  expect(traits(plain)).toBe("UTC · until you stop it · new session each time · quiet when nothing is new · up to 300 a day (0 today) · 1 retry");
+  expect(traits({ ...plain, fresh: false, quiet: false, notify: false, retries: 0, cooldown_s: 60, runs_today: 2, max_runs: 3, total_runs: 1, expires_at: "2026-12-31", deliver_to: "room:design", trigger: { kind: "slack.message", debounce_s: 5 } }, rooms))
+    .toBe("UTC · 1 of 3 runs, until 2026-12-31 · in the bot's own session · reports every time · reports to Design · no notifications · gathers events for 5 s · at least 1 min apart · up to 300 a day (2 today) · no retries");
+  // Failures in a row, and that the daemon turned it off after them. Resuming starts the count again, so one that the person paused says nothing of it.
+  expect(failing({ state: "active" })).toBe("");
+  expect(failing({ state: "active", consecutive_failures: 1 })).toBe("Failed 1 time in a row. After 3 it is paused.");
+  expect(failing({ state: "paused", consecutive_failures: 2 })).toBe("Failed 2 times in a row. After 3 it is paused.");
+  expect(failing({ state: "paused", consecutive_failures: 3 })).toBe("Paused by itself: it failed 3 times in a row. Resume it once that is fixed.");
+  expect(Object.keys(STATE_WORDS)).toEqual(["active", "paused", "proposed", "completed"]);
+});
+
+test("a run says what began it, how it went, what it stands for and where its report went", () => {
+  expect([outcome(null), outcome({ state: "done", count: 1 }), outcome({ state: "done", nothing_new: true }), outcome({ state: "failed", error: "API Error" }), outcome({ state: "skipped", count: 3, error: "too soon" }), outcome({ state: "due", attempt: 2, error: "no network" })])
+    .toEqual(["never ran", "done", "nothing new", "failed: API Error", "skipped 3 times: too soon", "trying again: no network"]);
+  expect(Object.keys(RUN_WORDS)).toEqual(["due", "queued", "running", "done", "failed", "skipped"]);
+  expect(CAUSES).toEqual({ schedule: "schedule", event: "event", person: "manual" });
+  expect(ran({ cause: "schedule", state: "done", answer: "**Two** commits\nsince yesterday" })).toBe("schedule · done · Two commits since yesterday");
+  expect(ran({ cause: "person", state: "done", nothing_new: true, delivered_to: "dm" })).toBe("manual · nothing new");
+  // Events that came together are one run, and say how many they were.
+  expect(ran({ cause: "event", state: "done", events: [{}, {}, {}], delivered_to: "room:design", answer: "Three PRs" }, [design])).toBe("event · done · 3 events · to Design · Three PRs");
+  expect(ran({ cause: "event", state: "failed", events: [{}], delivered_to: "origin", error: "no quota" })).toBe("event · failed: no quota · 1 event · where it was asked for");
+  expect(ran({ cause: "event", state: "skipped", count: 1, error: "too soon", events: [] })).toBe("event · skipped: too soon");
+  // The failure after which the daemon paused a routine is told as that.
+  expect(notification({ kind: "paused", bot: "ada", name: "Watch CI", text: "API\nError" })).toEqual({ title: "Watch CI failed 3 times in a row and is paused (@ada)", body: "API Error", level: "error" });
+  expect(notification({ kind: "failed", bot: "ada", name: "Watch CI", text: "x" }).title).toBe("Watch CI failed (@ada)");
+});
+
+test("the routines of a bot show each state, what they follow and their runs, and one is changed in place", async () => {
+  const watch = {
+    ...morning, id: "r-3", name: "New PRs", when: "on github.pr_opened repo=me/app", state: "active", next_at: null, events_waiting: 2, consecutive_failures: 1,
+    trigger: { kind: "github.pr_opened", source: "github", filter: { repo: "me/app" }, debounce_s: 5 }, deliver_to: "room:design", max_runs: 5, total_runs: 2, quiet: true, fresh: true, origin: { conv: "bot:ada" },
+    last_run: { id: "u-9", state: "failed", error: "no quota", count: 1, due_at: "2026-01-01T00:00:00Z" },
+  };
+  const broken = { ...morning, id: "r-4", name: "Nightly", state: "paused", consecutive_failures: 3, next_at: null };
+  const over = { ...morning, id: "r-5", name: "Remind me", when: "at 2026-01-01 09:00", state: "completed", max_runs: 1, total_runs: 1, next_at: null, lifetime: "bounded" };
+  const runs = [
+    { id: "u-9", cause: "event", state: "failed", error: "no quota", count: 1, due_at: "2026-01-01T00:00:00Z", events: [{}, {}] },
+    { id: "u-8", cause: "person", state: "done", count: 1, due_at: "2026-01-01T00:00:00Z", delivered_to: "room:design", answer: "One PR" },
+  ];
+  const triggers = [{ kind: "schedule", name: "every", example: "every 30m" }, { kind: "external", name: "github.pr_opened", example: "on github.pr_opened repo=me/app", app: "github", connected: false, enabled: false },
+    { kind: "external", name: "webhook", example: "on webhook deploy" }];
+  const s = await open({
+    props: { bot: "ada" }, look: { routines: [watch, broken, over] },
+    answers: { "routine show": ok({ runs }), routine: ok({}), "trigger list": ok({ triggers }), "routine preview": ok({ next: [], local: [], event: true, external: true, time_zone: "UTC" }) },
+  });
+  await s.click("bots-tab-routines");
+  // What it follows and that it fails stand beside its name; one that is off says why.
+  expect(s.text("bots-routine-r-3")).toBe("New PRs on github.pr_opened repo=me/app · failed: no quota github.pr_opened · repo=me/app Failed 1 time waits for it");
+  expect(s.text("bots-routine-r-4")).toContain("Paused after failures paused");
+  expect(s.text("bots-routine-r-5")).toContain("Over over");
+  await s.click("bots-routine-r-3");
+  expect(s.text("bots-routine-follows-r-3")).toBe("Follows github.pr_opened · repo=me/app · 2 gathered for its next run");
+  expect(s.text("bots-routine-failing-r-3")).toBe("Failed 1 time in a row. After 3 it is paused.");
+  expect(s.text()).toContain("2 of 5 runs · new session each time · quiet when nothing is new · reports to Design");
+  expect(s.text("bots-run-u-9")).toEndWith("event · failed: no quota · 2 events");
+  expect(s.text("bots-run-u-8")).toEndWith("manual · done · to Design · One PR");
+  await s.click("bots-routine-r-4");
+  expect(s.text("bots-routine-failing-r-4")).toStartWith("Paused by itself: it failed 3 times in a row.");
+  expect(find(s.draw(), "bots-routine-resume-r-4")).not.toBeNull();
+  // One that is over is neither run, paused nor resumed: it is read, changed or deleted.
+  await s.click("bots-routine-r-5");
+  for (const name of ["run", "stop", "pause", "resume"]) expect(find(s.draw(), `bots-routine-${name}-r-5`)).toBeNull();
+  expect(find(s.draw(), "bots-routine-delete-r-5")).not.toBeNull();
+  expect(s.text()).toContain("over: it had its one run");
+
+  // Changing it: the form has what it has, and only what was changed is said to the daemon.
+  const { page } = s.view;
+  await s.click("bots-routine-edit-r-3");
+  expect([page.when.value(), page.name.value(), page.prompt.value(), page.most.value(), page.form.to, page.form.more]).toEqual(["on github.pr_opened repo=me/app", "New PRs", "Sum up the **night**", "5", "room:design", true]);
+  expect(s.calls).toContainEqual(["trigger", "list", "--bot", "ada"]);
+  expect(find(s.draw(), "bots-routine-run-r-3")).toBeNull();
+  // What can be followed from outside is offered, and an app that is not connected is named.
+  expect(find(s.draw(), "bots-routine-source-webhook")).not.toBeNull();
+  expect(find(s.draw(), "bots-routine-source-every")).toBeNull();
+  expect(s.text("bots-routine-form")).toContain("github is not connected: nothing comes from it yet.");
+  expect(s.text("bots-routine-form")).toContain("Each time that happens outside.");
+  // Its reports can go back to where it was asked for, to its chat, or to a room its bot is in.
+  expect(["dm", "origin", "room:design"].map((to) => Boolean(find(s.draw(), `bots-routine-to-${to}`)))).toEqual([true, true, true]);
+  page.most.type("many");
+  expect(find(s.draw(), "bots-routine-create").click).toBeUndefined();
+  page.most.type("");
+  page.until.type("2026-12-31");
+  await s.click("bots-routine-to-dm");
+  await s.click("bots-routine-quiet");
+  expect(s.text("bots-routine-create")).toBe("Save");
+  await s.click("bots-routine-create");
+  expect(s.calls).toContainEqual(["routine", "change", "r-3", "--max-runs=0", "--expires-at=2026-12-31", "--deliver-to=dm", "--no-quiet"]);
+  expect(find(s.draw(), "bots-routine-form")).toBeNull();
+  // Nothing changed: nothing is asked of the daemon.
+  await s.click("bots-routine-edit-r-3");
+  await s.click("bots-routine-create");
+  expect(s.calls.filter((call: string[]) => call[1] === "change")).toHaveLength(1);
+});
+
+test("the form of a routine has examples of each kind, bounds, and where its reports go", async () => {
+  const preview = (args: string[]) => ok(args[2].startsWith("in ") ? { next: ["x"], local: ["Fri 2026-01-02 09:20"], once: true, event: false, time_zone: "UTC" } : { next: [], local: [], event: true, external: args[2].includes("."), time_zone: "UTC" });
+  const s = await open({ props: { bot: "ada" }, answers: { "routine create": ok({}), "routine preview": preview } });
+  await s.click("bots-tab-routines");
+  await s.click("bots-routine-new");
+  const { page } = s.view, examples = Array.from({ length: 7 }, (_, i) => textOf(find(s.draw(), `bots-routine-example-${i}`)));
+  expect(examples).toEqual(["@every 30m", "weekdays 09:00", "in 20m", "on github.pr_opened repo=me/app", "on mail.received from=@bank.com", "on slack.message in #releases", "on done of <bot>"]);
+  expect([page.form.quiet, page.form.fresh, page.form.to, page.form.more]).toEqual([true, true, "dm", false]);
+  page.prompt.type("Remind me of the call");
+  await s.click("bots-routine-example-2");
+  expect(s.text("bots-routine-form")).toContain("Once: Fri 2026-01-02 09:20 (UTC)");
+  await s.click("bots-routine-cancel");
+  await s.click("bots-routine-new");
+  page.prompt.type("Sum up the mail");
+  await s.click("bots-routine-example-4");
+  expect(s.text("bots-routine-form")).toContain("Each time that happens outside.");
+  await s.click("bots-routine-more");
+  // Ada is in the room Design; where it was asked for is no choice for one that is made here.
+  expect(["dm", "origin", "room:design"].map((to) => Boolean(find(s.draw(), `bots-routine-to-${to}`)))).toEqual([true, false, true]);
+  page.most.type("10");
+  page.until.type("2026-12-31 18:00");
+  page.check.type("test -f todo.md");
+  await s.click("bots-routine-to-room:design");
+  await s.click("bots-routine-create");
+  expect(s.calls).toContainEqual(["routine", "create", "ada", "Sum up the mail", "--when=on mail.received from=@bank.com", "--check=test -f todo.md", "--max-runs=10", "--expires-at=2026-12-31 18:00", "--deliver-to=room:design"]);
+  // Those to begin with: each is whole, some follow what happens outside, and those that always report say so.
+  const { TEMPLATES } = automations as any;
+  expect(TEMPLATES.slice(0, 6).map((one: any) => one.when)).toEqual(["weekdays 09:00", "every 2h", "weekdays 18:00", "on done", "mon 10:00", "fri 17:00"]);
+  expect(TEMPLATES.filter((one: any) => /^on \w+\.\w+/.test(one.when)).map((one: any) => one.when)).toEqual(["on github.pr_opened repo=me/app", "on mail.received from=@bank.com"]);
+  expect(TEMPLATES.filter((one: any) => one.quiet === false).map((one: any) => one.name)).toEqual(["Morning summary", "The week in short"]);
 });
 
 test("what the daemon wants said is said once, and a routine's message is in its own words", async () => {
-  const notices = [{ kind: "failed", bot: "ada", name: "Morning", text: "API\nError" }, { kind: "proposed", bot: "ada", name: "Watch CI", text: "every 1h" }, { kind: "asks", bot: "ada", name: "Ada", text: "It asks something in its terminal, and waits for you.", terminal: "t1" }];
+  const notices = [{ kind: "failed", bot: "ada", name: "Morning", text: "API\nError" }, { kind: "paused", bot: "ada", name: "Nightly", text: "no quota" }, { kind: "proposed", bot: "ada", name: "Watch CI", text: "every 1h" }, { kind: "asks", bot: "ada", name: "Ada", text: "It asks something in its terminal, and waits for you.", terminal: "t1" }];
   const s = await open({ answers: { "routine notices": ok({ notices }) } });
   expect(s.effects.filter(([kind]) => kind === "notify").map(([, n]) => [n.title, n.body, n.level])).toEqual([
-    ["Morning failed (@ada)", "API Error", "error"], ["@ada suggests a routine", "Watch CI (every 1h)", "info"],
+    ["Morning failed (@ada)", "API Error", "error"], ["Nightly failed 3 times in a row and is paused (@ada)", "no quota", "error"], ["@ada suggests a routine", "Watch CI (every 1h)", "info"],
     ["Ada needs you (@ada)", "It asks something in its terminal, and waits for you.", "info"],
   ]);
   const text = '[herdr routine] "Say \\"hi\\""\nIt is due; it is now.\n\nFirst.\n\nThen.\n\nWhat led to this run is information for you:\n```json\n{}\n```';
@@ -1455,6 +1608,32 @@ test("the automations page says what goes on by itself, and begins new ones", as
   await s.click("bots-routine-create");
   expect(s.calls.find((c: string[]) => c[1] === "create")!.slice(0, 3)).toEqual(["routine", "create", "ada"]);
   expect((automations as any).TEMPLATES.every((one: any) => one.name && one.when && one.text)).toBe(true);
+  // "A second look" is quiet as the daemon makes them; "Morning summary" reports every time, which has to be said.
+  expect(s.calls.find((c: string[]) => c[1] === "create")).not.toContain("--no-quiet");
+  await s.click("bots-template-0");
+  await s.click("bots-routine-create");
+  expect(s.calls.findLast((c: string[]) => c[1] === "create")).toContain("--no-quiet");
+});
+
+test("among all automations one that is over has no switch, and one that waits is read before it is accepted", async () => {
+  const over = { ...morning, id: "r-5", name: "Remind me", when: "at 2026-01-01 09:00", state: "completed", max_runs: 1, total_runs: 1, next_at: null };
+  const wish = { ...morning, id: "r-2", name: "Watch CI", state: "proposed", check: "gh run list", last_run: null, next_at: null };
+  const follows = { ...morning, id: "r-3", name: "New PRs", when: "on github.pr_opened", trigger: { kind: "github.pr_opened", source: "github", debounce_s: 5 }, next_at: null };
+  const s = await open({ look: { routines: [morning, over, wish, follows] }, answers: { routine: ok({}), "routine show": ok({ runs: [] }) } });
+  s.view.go({ kind: "page", id: "automations", open: "r-2" }, s.cx);
+  await s.settle();
+  // Opened on one that a bot suggested, from its card in a chat: all of it is there to read, with its script, and nothing to run or pause.
+  expect(s.text("bots-proposal-r-2")).toContain("runs this script on your machine, without asking again: gh run list");
+  expect(find(s.draw(), "bots-routine-run-r-2")).toBeNull();
+  expect(find(s.draw(), "bots-routine-switch-r-2")).toBeNull();
+  await s.click("bots-routines-all");
+  expect(find(s.draw(), "bots-routine-switch-r-1")).not.toBeNull();
+  expect(find(s.draw(), "bots-routine-switch-r-5")).toBeNull();
+  expect(s.text("bots-card-r-5")).toBe("Remind me Ada · at 2026-01-01 09:00 · over nothing new Over");
+  expect(s.text("bots-card-r-3")).toContain("github.pr_opened");
+  await s.click("bots-card-r-5");
+  expect(s.text()).toContain("It is over, and starts nothing more.");
+  for (const name of ["run", "pause", "resume"]) expect(find(s.draw(), `bots-routine-${name}-r-5`)).toBeNull();
 });
 
 test("beside a chat a bot is changed in place, and works by itself only in a folder that was chosen", async () => {
@@ -3608,6 +3787,121 @@ test("a job shows in the chat of its bot as a card that follows it, and what its
   await s.click("bots-jobcard-open-s-1");
   expect(s.calls).toContainEqual(["task", "show", "s-1"]);
   expect(s.text("bots-task-s-1")).toContain("Read the logs");
+});
+
+const { routineOf, routineSaid } = cardsModule as any;
+const routineCard = (seq: number, more: object = {}) => entryOf(seq, "routine-r-7", "system", "system", {
+  type: "routine", routine: "r-7", bot: "ada", name: "New PRs", when: "on github.pr_opened repo=me/app", time_zone: "UTC", state: "active", quiet: true, fresh: true, deliver_to: "origin",
+  actions: ["pause", "delete"], text: 'Routine "New PRs" (on github.pr_opened repo=me/app): active', trigger: { kind: "github.pr_opened", source: "github", filter: { repo: "me/app" }, debounce_s: 5 }, check: false, ...more,
+});
+
+test("the card of a routine has only what such a card has, and says it in words", () => {
+  const body = (routineCard(1) as any).body, one = routineOf(body);
+  expect(one).toEqual({
+    id: "r-7", bot: "ada", name: "New PRs", when: "on github.pr_opened repo=me/app", state: "active", quiet: true, fresh: true, to: "origin", next: null, until: null, most: null, left: null,
+    follows: "github.pr_opened · repo=me/app", check: false, warning: "", actions: ["pause", "delete"],
+  });
+  expect(routineSaid(one)).toEqual({
+    state: "On", gone: false, bad: false, notes: [],
+    lines: ["on github.pr_opened repo=me/app", "until you stop it · new session each time · quiet when nothing is new · reports where it was asked for"],
+    buttons: [{ action: "pause", label: "Pause", review: false, primary: false }, { action: "delete", label: "Delete", review: false, primary: false }],
+  });
+  // Only the actions this window knows, each once; nothing else that a card names is done.
+  expect(routineOf({ ...body, actions: ["pause", "run", "pause", "rm -rf", "__proto__", 7, "resume"] }).actions).toEqual(["pause", "resume"]);
+  expect(routineOf({ ...body, actions: "delete" }).actions).toEqual([]);
+  expect([routineOf(null), routineOf({ ...body, type: "job" }), routineOf({ ...body, routine: 7 }), routineOf({ ...body, routine: "" })]).toEqual([null, null, null, null]);
+  // Bounded ones say what is left, and where its reports go is a room by its name.
+  const bounded = routineOf({ ...body, max_runs: 5, runs_left: 3, expires_at: "2026-12-31", deliver_to: "room:design", fresh: false, quiet: false, when: "every 1h", trigger: null });
+  expect(routineSaid(bounded, [design]).lines).toEqual(["every 1h", "3 of 5 runs left · until 2026-12-31 · in the bot's own session · reports every time · reports to Design"]);
+  expect(routineSaid(routineOf({ ...body, when: "in 20m", max_runs: 1, runs_left: 1, deliver_to: "dm", trigger: null })).lines[1]).toStartWith("runs once · new session each time · quiet when nothing is new · reports in its bot's chat");
+  // Each state: what it is called, and what can be done about it.
+  const said = (more: object) => { const all = routineSaid(routineOf({ ...body, ...more })); return [all.state, all.buttons.map((b: any) => b.label)]; };
+  expect(said({ state: "paused", actions: ["resume", "delete"] })).toEqual(["Paused", ["Resume", "Delete"]]);
+  expect(said({ state: "proposed", actions: ["approve", "delete"] })).toEqual(["Suggested", ["Turn on", "Decline"]]);
+  expect(said({ state: "completed", actions: ["delete"], max_runs: 1, runs_left: 0 })).toEqual(["Over", ["Delete"]]);
+  expect(routineSaid(routineOf({ ...body, state: "completed", actions: ["delete"], max_runs: 2, runs_left: 0 })).lines[1]).toStartWith("had its 2 runs");
+  // One with a script of its own, or that reads like an instruction, is not turned on from its card: it is read first.
+  const risky = routineSaid(routineOf({ ...body, state: "proposed", actions: ["approve", "delete"], check: true, warning: "line 1 reads like an instruction" }));
+  expect(risky.buttons[0]).toEqual({ action: "approve", label: "Review", review: true, primary: true });
+  expect(risky.notes).toEqual(["It does nothing until you turn it on.", "It also runs a shell script on your machine: read it before you turn it on.", "Look closely: line 1 reads like an instruction"]);
+  expect(risky.bad).toBe(true);
+  // One that was deleted says so, and nothing more.
+  expect(routineSaid(routineOf({ ...body, state: "deleted", actions: [] }))).toMatchObject({ state: "Deleted", gone: true, lines: [], notes: [], buttons: [] });
+  // In a room its card is one of the timeline's that the room's messages do not have.
+  const at = (n: number) => `2026-12-22T09:00:0${n}.000Z`, messages = [{ message_id: "r1", from: "user", text: "@ada watch the PRs", created_at: at(1) }];
+  const all = inRoom(messages, [{ id: "routine-r-7", kind: "system", author: "system", at: at(2), body }, { id: "e-1", kind: "system", author: "system", at: at(3), body: { type: "turn", outcome: "completed" } }]);
+  expect(all.map((each: any) => each.message_id)).toEqual(["r1", "routine-r-7"]);
+  expect(all[1]).toMatchObject({ from: "ada", routine: body });
+  // The card is the daemon's own, and no news of the bot's.
+  expect(timelineModule.said("bot:ada", routineCard(1))).toBe(false);
+});
+
+test("a routine that a bot made shows in its chat as a card, and is paused, resumed and deleted from there", async () => {
+  const d = timelines([toBot(1, "Tell me of new PRs"), routineCard(2)]);
+  const s: any = await open({ props: { bot: "ada" }, answers: { ...d.answers, routine: ok({}) } });
+  await d.follow(s);
+  // No plain line of the daemon's: a card with what it is and what can be done about it.
+  expect(s.text("bots-msg-routine-r-7")).toBe("New PRs On on github.pr_opened repo=me/app until you stop it · new session each time · quiet when nothing is new · reports where it was asked for Pause Delete Details");
+  expect(s.text()).not.toContain('Routine "New PRs"');
+  await s.click("bots-routinecard-pause-r-7");
+  expect(s.calls).toContainEqual(["routine", "pause", "r-7"]);
+  // The daemon changes the card as the routine changes.
+  await d.happen(s, changed("routine-r-7", { state: "paused", actions: ["resume", "delete"] }));
+  expect(s.text("bots-msg-routine-r-7")).toContain("New PRs Paused");
+  expect(find(s.draw(), "bots-routinecard-pause-r-7")).toBeNull();
+  await s.click("bots-routinecard-resume-r-7");
+  expect(s.calls).toContainEqual(["routine", "resume", "r-7"]);
+  // Deleting takes a second click.
+  await s.click("bots-routinecard-delete-r-7");
+  expect(s.calls).not.toContainEqual(["routine", "delete", "r-7"]);
+  await s.click("bots-routinecard-sure-r-7");
+  expect(s.calls).toContainEqual(["routine", "delete", "r-7"]);
+  await d.happen(s, changed("routine-r-7", { state: "deleted", actions: [], next_at: null, text: 'Routine "New PRs": deleted' }));
+  expect(s.text("bots-msg-routine-r-7")).toBe("New PRs Deleted");
+  // Its page has all of it.
+  await d.happen(s, changed("routine-r-7", { state: "active", actions: ["pause", "delete"] }));
+  await s.click("bots-routinecard-open-r-7");
+  expect(find(s.draw(), "bots-automations")).not.toBeNull();
+});
+
+test("a routine that waits for the person is turned on or declined from its card, unless it has a script to read first", async () => {
+  const d = timelines([toBot(1, "Watch CI for me"), routineCard(2, { state: "proposed", actions: ["approve", "delete"] })]);
+  const s: any = await open({ props: { bot: "ada" }, answers: { ...d.answers, routine: ok({}) } });
+  await d.follow(s);
+  expect(s.text("bots-msg-routine-r-7")).toContain("It does nothing until you turn it on. Turn on Decline Details");
+  await s.click("bots-routinecard-approve-r-7");
+  expect(s.calls).toContainEqual(["routine", "approve", "r-7"]);
+  // Declining is the daemon's delete, as on the page.
+  await s.click("bots-routinecard-delete-r-7");
+  await s.click("bots-routinecard-sure-r-7");
+  expect(s.calls).toContainEqual(["routine", "delete", "r-7"]);
+  // With a script of its own there is no accepting it unread.
+  await d.happen(s, changed("routine-r-7", { check: true }));
+  expect(find(s.draw(), "bots-routinecard-approve-r-7")).toBeNull();
+  expect(s.text("bots-msg-routine-r-7")).toContain("It also runs a shell script on your machine: read it before you turn it on. Review Decline Details");
+  // A card that names no routine is the line the daemon wrote for a window that knows none.
+  await d.happen(s, added(entryOf(3, "routine-r-8", "system", "system", { type: "routine", text: 'Routine "Odd": active' })));
+  expect(s.text()).toContain('Routine "Odd": active');
+  // Reviewing leads to its page, and accepts nothing.
+  const before = s.calls.length;
+  await s.click("bots-routinecard-review-r-7");
+  expect(s.calls.slice(before).some((call: string[]) => call[1] === "approve")).toBe(false);
+  expect(find(s.draw(), "bots-automations")).not.toBeNull();
+});
+
+test("in a room the card of a routine that a bot made there takes the person's word too", async () => {
+  const messages = [{ message_id: "r1", from: "user", text: "@ada watch the PRs", created_at: WHEN, targets: [], hop: 0 }];
+  let state = "active";
+  const card = () => ({ ...(routineCard(2, { state, actions: state === "active" ? ["pause", "delete"] : ["resume", "delete"], deliver_to: "room:design" }) as any), conv: "room:design", at: "2026-12-22T09:00:01.000Z" });
+  const answers = { "room history": ok({ room: design, messages }), timeline: () => ok({ conv: "room:design", entries: [card()], more: false }), "routine pause": () => { state = "paused"; return ok({}); } };
+  const s: any = await open({ props: { room: "design" }, answers });
+  expect(s.text("bots-msg-routine-r-7")).toContain("New PRs On on github.pr_opened repo=me/app");
+  expect(s.text("bots-msg-routine-r-7")).toContain("reports to Design Pause Delete Details");
+  await s.click("bots-routinecard-pause-r-7");
+  expect(s.calls).toContainEqual(["routine", "pause", "r-7"]);
+  // The room is read again, and has the card as it is now.
+  expect(s.text("bots-msg-routine-r-7")).toContain("New PRs Paused");
+  expect(find(s.draw(), "bots-routinecard-resume-r-7")).not.toBeNull();
 });
 
 test("a job in a terminal is watched from its card, and the coding agent's is named so", async () => {
