@@ -4463,11 +4463,32 @@ messenger can show them (`capabilities` in `channel list --json`).
 ### What was missed
 
 Each link keeps a cursor: the last message it handled. When a connection is up (and again after it was lost), what was written
-since is fetched from the messenger's history, 200 messages a link at the most, each once (`Service::catch_up`). What is within
+since is fetched from the messenger's history, each message once (`Service::catch_up`). What is within
 the link's `--catch-up <duration>` (an hour unless said) is taken as if it had just come. What is older is not answered: the
-person gets one notice in the bot's chat, "While offline, N older messages arrived in <link> …", with who wrote. `channel
+person gets a notice in the bot's chat, "While offline, N older messages arrived in <link> …", with who wrote. `channel
 catch-up <id>` does it at once, and with `--inspect` only shows how the last one went. Slack has a history to ask; Telegram
 has none (`capabilities.backfill` is false), and gives what it still holds with the next poll.
+
+Nothing is passed over when there is much:
+
+- **The oldest first.** An answer of the adapter holds 200 messages at the most, the oldest ones, and nothing later than
+  something it left out (`Adapter::backfill`; Slack's pages are all read for that, and a channel's answer ends before a
+  thread it could not look into, 20 a time). The link is asked again from where the answer ended, five times in one look;
+  if there is still more, the link says `more` and the daemon looks again later.
+- **What is too old is told first.** The messages are handled in the order they were written, so the old ones come before
+  the new ones: the cursor moves past them and the notice is written before any newer message is taken in. If one of those
+  fails, the notice is there already and the cursor stands before the message that failed.
+- **A look that failed is done again.** A connection counts as caught up only when a look went through for every link
+  without `error` and without `more`. Otherwise the daemon tries again after 30 seconds, then after twice as long each
+  time, up to five minutes, without waiting for the connection to drop.
+- **Threads from before.** A channel's history names only the threads that began since the cursor. So the threads of a
+  channel link in which something was last received or sent (20 at the most) are asked for by themselves, and the Slack
+  adapter remembers, while the daemon runs, the threads that went on after the end of its last answer. A thread that
+  the messenger refuses to give (it was deleted) is left out; the channel is read all the same.
+- **Edits.** A message that is fetched and is on record already is compared with what it said when it came; if its text
+  changed, it is taken as an edit of that message. For Slack, the last 50 messages of the channel from before the cursor
+  are looked at for an edit since (`edited.ts`) and come as edits. Edits of older messages, and of replies in threads,
+  that were made while the daemon was off are not seen.
 
 ### Link options, added
 

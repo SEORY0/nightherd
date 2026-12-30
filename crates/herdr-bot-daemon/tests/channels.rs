@@ -1540,3 +1540,283 @@ fn a_routine_reports_to_a_channel_by_itself_only_where_the_person_said_so() {
     let said = said_in(&rig, "a", "routine").pop().unwrap();
     assert_eq!(said, "Calm\n\n_This report could not go to its channel (there is no channel link ops), so it is here._");
 }
+
+/// A messenger with a history that a test writes. Asked for a channel, it
+/// gives the messages in the channel itself; asked for a thread, that
+/// thread's: after the cursor, the oldest first and no more than asked for.
+#[derive(Default)]
+struct Archive {
+    messages: Mutex<Vec<Incoming>>,
+    /// Given again whatever the cursor: what is on record already, as it is now.
+    again: Mutex<Vec<Incoming>>,
+    /// What it fails with first.
+    errors: Mutex<Vec<ChannelError>>,
+    /// Threads that it refuses to give.
+    gone: Mutex<Vec<String>>,
+    /// Where it was asked, and from which cursor.
+    asked: Mutex<Vec<(Place, Option<String>)>>,
+    /// Happens when a file is asked for.
+    at_a_file: Mutex<Option<Box<dyn Fn() + Send>>>,
+}
+
+impl Archive {
+    fn has(&self, messages: impl IntoIterator<Item = Incoming>) {
+        self.messages.lock().unwrap().extend(messages);
+    }
+
+    fn asked(&self) -> Vec<(Place, Option<String>)> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl Adapter for Archive {
+    fn listen(&self, stop: &AtomicBool, sink: &dyn Sink) -> Result<(), ChannelError> {
+        sink.up();
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    fn split(&self, text: &str) -> Vec<String> {
+        vec![text.to_owned()]
+    }
+
+    fn send(&self, _to: &Place, _text: &str) -> Result<(), ChannelError> {
+        Ok(())
+    }
+
+    fn backfill(&self, place: &Place, since_cursor: Option<&str>, limit: usize) -> Result<Vec<Incoming>, ChannelError> {
+        self.asked.lock().unwrap().push((place.clone(), since_cursor.map(str::to_owned)));
+        if let Some(error) = self.errors.lock().unwrap().pop() {
+            return Err(error);
+        }
+        if place.thread.as_ref().is_some_and(|thread| self.gone.lock().unwrap().contains(thread)) {
+            return Err(ChannelError::Refused("thread_not_found".into()));
+        }
+        let number = |id: Option<&str>| id.and_then(|id| id.parse::<u64>().ok()).unwrap_or(0);
+        let since = number(since_cursor);
+        let mut found: Vec<Incoming> = self.messages.lock().unwrap().iter().filter(|m| m.place == *place && number(m.external_id.as_deref()) > since).cloned().collect();
+        found.sort_by_key(|m| number(m.external_id.as_deref()));
+        found.truncate(limit);
+        if place.thread.is_none() {
+            found.extend(self.again.lock().unwrap().iter().cloned());
+        }
+        Ok(found)
+    }
+
+    fn fetch_file(&self, _file_ref: &str) -> Result<(Vec<u8>, String, Option<String>), ChannelError> {
+        if let Some(happens) = &*self.at_a_file.lock().unwrap() {
+            happens();
+        }
+        Err(ChannelError::Refused("it is gone".into()))
+    }
+
+    fn capabilities(&self) -> herdr_bot_daemon::channels::Capabilities {
+        herdr_bot_daemon::channels::Capabilities { backfill: true, ..Default::default() }
+    }
+}
+
+/// A message in the channel with the messenger's own id and when it was written.
+fn written(id: u64, from: &str, text: &str, at_ms: u64) -> Incoming {
+    Incoming { external_id: Some(id.to_string()), at_ms: Some(at_ms), ..said(&id.to_string(), from, text) }
+}
+
+/// The same as a reply in a thread.
+fn replied(thread: u64, id: u64, from: &str, text: &str, at_ms: u64) -> Incoming {
+    Incoming { place: place(Some(&thread.to_string())), reply_to: place(Some(&thread.to_string())), ..written(id, from, text, at_ms) }
+}
+
+fn cursor(rig: &Rig) -> Value {
+    rig.ok("channel.list", json!({}))["connections"][0]["links"][0]["cursor"].clone()
+}
+
+#[test]
+fn a_look_for_what_was_missed_that_failed_is_done_again() {
+    let mut rig = Rig::new();
+    let archive = Arc::new(Archive::default());
+    let mut options = rig.options();
+    options.adapter = Box::new({
+        let archive = archive.clone();
+        move |_, _| Ok(archive.clone())
+    });
+    rig.service = None;
+    rig.service = Some(Arc::new(herdr_bot_daemon::Service::open(&rig.home(), rig.core.clone(), options).unwrap()));
+    rig.bot("a", json!({}));
+    rig.connect();
+    rig.link(json!({"bot": "a"}));
+    let now = rig.clock.load(Ordering::Relaxed);
+    rig.take(written(100, "U1", "Before", now));
+    assert_eq!(all_of(&rig, "a").len(), 1);
+    // One was written while it was off, and the messenger's history is down when it is back.
+    archive.has([written(200, "U1", "Meanwhile", now)]);
+    archive.errors.lock().unwrap().push(ChannelError::Later("Slack (conversations.history): 503".into(), None));
+    let stop = Arc::new(AtomicBool::new(false));
+    let daemon = std::thread::spawn({
+        let (service, stop) = (rig.service().clone(), stop.clone());
+        move || service.run_flusher(&stop)
+    });
+    let caught = || rig.ok("channel.list", json!({}))["connections"][0]["caught_up"]["links"][0].clone();
+    until("looked and failed", || caught()["error"].is_string());
+    assert_eq!(caught(), json!({"link": "eng", "error": "Slack (conversations.history): 503"}));
+    // Not at once again, and the message is not there.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!((archive.asked().len(), all_of(&rig, "a").len()), (1, 1));
+    // After a while it is, without the connection going down in between.
+    rig.advance(30_000);
+    until("looked again", || all_of(&rig, "a").len() == 2);
+    until("done", || caught()["recovered"] == 1);
+    assert_eq!((caught(), cursor(&rig)), (json!({"link": "eng", "recovered": 1, "older": 0}), json!("200")));
+    // And once it went through, it is not done over and over.
+    until("at rest", || {
+        let asked = archive.asked().len();
+        std::thread::sleep(Duration::from_millis(200));
+        asked == archive.asked().len()
+    });
+    let asked = archive.asked().len();
+    rig.advance(HOUR);
+    std::thread::sleep(Duration::from_millis(300));
+    stop.store(true, Ordering::Relaxed);
+    daemon.join().unwrap();
+    assert_eq!(archive.asked().len(), asked);
+}
+
+#[test]
+fn a_reply_in_a_thread_from_before_is_caught_up_too() {
+    let rig = Rig::new();
+    let a = rig.bot("a", json!({}));
+    rig.connect();
+    rig.link(json!({"bot": "a"}));
+    let now = rig.clock.load(Ordering::Relaxed);
+    // A thread began, and was answered, before the daemon went off.
+    rig.take(written(100, "U1", "Shall we?", now));
+    rig.turn("a", &a, "Yes");
+    assert_eq!(rig.send_out(&Paper::default()).len(), 1);
+    // While it was off: a reply there, a new message, and one more reply after that.
+    let archive = Archive::default();
+    archive.has([replied(100, 150, "U2", "When?", now - 3_000), written(160, "U1", "Something else", now - 2_000), replied(100, 170, "U1", "Today?", now - 1_000)]);
+    let found = rig.service().catch_up("work", &archive).unwrap();
+    assert_eq!(found["links"], json!([{"link": "eng", "recovered": 3, "older": 0}]), "{found}");
+    // The channel says nothing of a thread that began before the cursor: it was asked for by itself.
+    assert_eq!(archive.asked()[..2], [(place(None), Some("100".into())), (place(Some("100")), Some("100".into()))]);
+    let texts: Vec<_> = rig.waiting("a").iter().map(|m| framed(m["text"].as_str().unwrap())["text"].clone()).collect();
+    assert_eq!(texts, ["When?", "Something else", "Today?"]);
+    assert_eq!(cursor(&rig), json!("170"));
+    // A thread that cannot be read any more does not keep the channel from being read.
+    archive.has([written(175, "U2", "Still here", now)]);
+    archive.gone.lock().unwrap().push("100".into());
+    assert_eq!(rig.service().catch_up("work", &archive).unwrap()["links"], json!([{"link": "eng", "recovered": 1, "older": 0}]));
+    assert_eq!(cursor(&rig), json!("175"));
+    // A thread with a link of its own is that link's to catch up.
+    rig.bot("b", json!({}));
+    rig.link(json!({"bot": "b", "name": "one", "thread": "100"}));
+    let before = archive.asked().len();
+    archive.has([replied(100, 180, "U1", "For b", now)]);
+    let found = rig.service().catch_up("work", &archive).unwrap();
+    assert_eq!(found["links"][0], json!({"link": "eng", "recovered": 0, "older": 0}), "{found}");
+    assert!(archive.asked()[before..].iter().all(|(of, _)| *of != place(Some("100"))), "{:?}", archive.asked());
+}
+
+#[test]
+fn of_more_than_one_answer_holds_the_oldest_are_read_first_and_none_is_passed_over() {
+    let rig = Rig::new();
+    rig.bot("a", json!({}));
+    rig.connect();
+    rig.link(json!({"bot": "a", "catch_up_s": 600}));
+    let now = rig.clock.load(Ordering::Relaxed);
+    rig.take(written(100, "U1", "Before", now - 3 * HOUR));
+    // A thousand and ten that are old by now, and ten of the last minute.
+    let archive = Archive::default();
+    archive.has((0..1010).map(|n| written(1_000 + n, "U2", "Old", now - 2 * HOUR + n)));
+    archive.has((0..10).map(|n| written(5_000 + n, "U1", &format!("New {n}"), now - 60_000 + n)));
+    // One look asks five times, each time from where the answer before ended.
+    let found = rig.service().catch_up("work", &archive).unwrap();
+    assert_eq!(found["links"], json!([{"link": "eng", "recovered": 0, "older": 1000, "more": true}]), "{found}");
+    let from: Vec<_> = archive.asked().iter().filter(|(place, _)| place.thread.is_none()).map(|(_, since)| since.clone().unwrap()).collect();
+    assert_eq!(from, ["100", "1199", "1399", "1599", "1799"]);
+    assert_eq!((cursor(&rig), rig.waiting("a").len()), (json!("1999"), 1));
+    // The person was told of each part, and the next look goes on with the rest.
+    assert_eq!(said_in(&rig, "a", "notice").len(), 5);
+    rig.advance(1_000);
+    let found = rig.service().catch_up("work", &archive).unwrap();
+    assert_eq!(found["links"], json!([{"link": "eng", "recovered": 10, "older": 10}]), "{found}");
+    let notices = said_in(&rig, "a", "notice");
+    assert!(notices[5].as_str().unwrap().starts_with("While offline, 10 older messages arrived in eng (Slack) from U2"), "{notices:?}");
+    let texts: Vec<_> = rig.waiting("a")[1..].iter().map(|m| framed(m["text"].as_str().unwrap())["text"].clone()).collect();
+    assert_eq!(texts, (0..10).map(|n| json!(format!("New {n}"))).collect::<Vec<_>>());
+    assert_eq!(cursor(&rig), json!("5009"));
+}
+
+#[test]
+fn what_was_edited_while_the_daemon_was_off_is_read_as_it_is_now() {
+    let rig = Rig::new();
+    let a = rig.bot("a", json!({}));
+    rig.connect();
+    rig.link(json!({"bot": "a"}));
+    let now = rig.clock.load(Ordering::Relaxed);
+    rig.take(written(100, "U1", "Meet at 5", now));
+    rig.take(written(110, "U2", "Fine with me", now));
+    // Both come again with what was missed: one says something else by now.
+    let archive = Archive::default();
+    archive.again.lock().unwrap().extend([written(100, "U1", "Meet at 6", now), written(110, "U2", "Fine with me", now)]);
+    archive.has([written(120, "U1", "See you", now)]);
+    let found = rig.service().catch_up("work", &archive).unwrap();
+    assert_eq!(found["links"], json!([{"link": "eng", "recovered": 1, "older": 0}]), "{found}");
+    let texts = || rig.waiting("a").iter().map(|m| framed(m["text"].as_str().unwrap())["text"].clone()).collect::<Vec<_>>();
+    assert_eq!(texts(), ["Meet at 6", "Fine with me", "See you"]);
+    // It is the same message, changed: not one more, and the other one is as it was.
+    let waiting = rig.waiting("a");
+    assert_eq!(entry_of(&rig, "a", &waiting[0])["body"]["edited"], true);
+    assert_ne!(entry_of(&rig, "a", &waiting[1])["body"]["edited"], true);
+    assert_eq!(cursor(&rig), json!("120"));
+    // Somebody else's word under that id changes nothing, nor does an empty one.
+    *archive.again.lock().unwrap() = vec![written(100, "U2", "Meet never", now), written(110, "U2", " ", now)];
+    rig.service().catch_up("work", &archive).unwrap();
+    assert_eq!(texts(), ["Meet at 6", "Fine with me", "See you"]);
+    let read = rig.turn("a", &a, "At 6 then");
+    assert!(read.contains("Meet at 6") && !read.contains("Meet at 5"), "{read}");
+}
+
+#[test]
+fn the_person_is_told_of_what_is_too_old_also_when_what_follows_fails() {
+    let rig = Rig::new();
+    rig.bot("a", json!({}));
+    rig.connect();
+    rig.link(json!({"bot": "a", "catch_up_s": 600}));
+    let now = rig.clock.load(Ordering::Relaxed);
+    rig.take(written(100, "U1", "Before", now - 3 * HOUR));
+    let archive = Archive::default();
+    let file = IncomingAttachment { id: "F1".into(), name: "a.txt".into(), mime_type: None, size_bytes: Some(5), url: "f1".into() };
+    archive.has([
+        written(200, "U1", "Old one", now - 2 * HOUR),
+        written(210, "U2", "Old two", now - 2 * HOUR + 1),
+        Incoming { attachments: vec![file], ..written(300, "U1", "New, with a file", now - 60_000) },
+        written(310, "U1", "Newer", now - 30_000),
+    ]);
+    // While the first new one is taken in, the bot's own file cannot be read: nothing can be taken for it.
+    let manifest = rig.home().bot("a").unwrap().manifest;
+    let aside = manifest.with_extension("aside");
+    *archive.at_a_file.lock().unwrap() = Some(Box::new({
+        let (manifest, aside) = (manifest.clone(), aside.clone());
+        move || {
+            std::fs::rename(&manifest, &aside).unwrap();
+            std::fs::create_dir(&manifest).unwrap();
+        }
+    }));
+    assert!(rig.service().catch_up("work", &archive).is_err());
+    *archive.at_a_file.lock().unwrap() = None;
+    std::fs::remove_dir(&manifest).unwrap();
+    std::fs::rename(&aside, &manifest).unwrap();
+    // The old ones were told of before, and the link is read past them and no further.
+    let notices = said_in(&rig, "a", "notice");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].as_str().unwrap().starts_with("While offline, 2 older messages arrived in eng (Slack) from U1, U2"), "{notices:?}");
+    assert_eq!((cursor(&rig), rig.waiting("a").len()), (json!("210"), 1));
+    let last = rig.ok("channel.catch_up", json!({"id": "work", "inspect": true}))["last"]["links"][0].clone();
+    assert!(last["error"].is_string() && last["link"] == "eng", "{last}");
+    // The next look takes the new ones, and says nothing twice.
+    rig.advance(1_000);
+    let found = rig.service().catch_up("work", &archive).unwrap();
+    assert_eq!(found["links"], json!([{"link": "eng", "recovered": 2, "older": 0}]), "{found}");
+    assert_eq!((said_in(&rig, "a", "notice").len(), cursor(&rig), rig.waiting("a").len()), (1, json!("310"), 3));
+}

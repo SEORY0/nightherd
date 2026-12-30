@@ -13,9 +13,10 @@
 
 use regex::Regex;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{self, Read};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tungstenite::stream::MaybeTlsStream;
@@ -49,8 +50,16 @@ pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 const FILE_PATIENCE: Duration = Duration::from_secs(120);
 /// Messages asked of Slack at once when catching up; it advises no more.
 const MAX_BACKFILL: usize = 200;
-/// Threads looked into in one catch-up of a channel.
+/// Threads that began since, looked into in one catch-up of a channel.
 const MAX_THREADS: usize = 20;
+/// Pages read of one list in one catch-up. Past that many, the oldest of a
+/// channel's are not reached.
+const MAX_PAGES: usize = 50;
+/// Messages from before the cursor that are looked at again, for whether
+/// they were edited since.
+const MAX_RECHECKED: usize = 50;
+/// Threads that are remembered as not caught up to their end, for each channel.
+const MAX_CARRIED: usize = 100;
 /// Slack takes 3,000 characters in the text of a block, and 150 in a header.
 const MAX_BLOCK_CHARS: usize = 2_900;
 const MAX_HEADER_CHARS: usize = 150;
@@ -64,6 +73,10 @@ pub struct Slack {
     api: String,
     http: reqwest::blocking::Client,
     secrets: Secrets,
+    /// By channel: threads that have replies after where the last catch-up
+    /// of the channel stopped. The next one asks for them too, since their
+    /// first messages are behind its cursor by then (see `backfill`).
+    carried: Mutex<HashMap<String, Vec<String>>>,
 }
 
 pub fn api() -> io::Result<String> {
@@ -87,7 +100,7 @@ impl Slack {
             http = http.no_proxy();
         }
         let http = http.build().map_err(|e| io::Error::other(e.to_string()))?;
-        Ok(Self { api, http, secrets })
+        Ok(Self { api, http, secrets, carried: Mutex::default() })
     }
 
     /// One call of Slack's Web API.
@@ -184,17 +197,62 @@ impl Slack {
         (plain && fits).then_some(parsed)
     }
 
-    /// Messages of `conversations.history` or `conversations.replies`, as they would have come in.
-    fn missed(&self, method: &str, arguments: &[(&str, String)], channel: &str, me: &str) -> Result<Vec<(Incoming, u64)>, ChannelError> {
-        let answer = self.read(method, arguments)?;
-        let messages = answer["messages"].as_array().map(Vec::as_slice).unwrap_or_default();
-        let read = |message: &Value| {
-            let mut event = message.clone();
-            event["channel"] = json!(channel);
-            let replies = message["reply_count"].as_u64().unwrap_or(0);
-            incoming(&json!({ "event": event }), me).map(|message| (message, replies))
+    /// Messages of `conversations.history` or `conversations.replies` after
+    /// `since`, as they would have come in, oldest first: the oldest `keep`
+    /// of them, each with how many replies it has. All pages are read, since
+    /// Slack gives the newest of a channel first. Also whether that is all
+    /// there is: of a thread, which Slack gives oldest first, reading stops
+    /// once there are enough.
+    fn missed(&self, method: &str, arguments: &[(&str, String)], channel: &str, me: &str, since: Option<u64>, keep: usize) -> Result<(Vec<(Incoming, u64)>, bool), ChannelError> {
+        let oldest_first = method == "conversations.replies";
+        let (mut found, mut whole, mut next): (Vec<(Incoming, u64)>, bool, Option<String>) = (Vec::new(), true, None);
+        for _ in 0..MAX_PAGES {
+            let mut arguments = arguments.to_vec();
+            arguments.extend(next.take().map(|cursor| ("cursor", cursor)));
+            let answer = self.read(method, &arguments)?;
+            let read = |message: &Value| {
+                let mut event = message.clone();
+                event["channel"] = json!(channel);
+                let replies = message["reply_count"].as_u64().unwrap_or(0);
+                incoming(&json!({ "event": event }), me).map(|message| (message, replies))
+            };
+            found.extend(answer["messages"].as_array().into_iter().flatten().filter_map(read));
+            // Slack leaves out what is at `oldest` itself, but a thread always begins with its first message.
+            found.retain(|(message, _)| match (since, at(message)) {
+                (Some(since), Some(at)) => at > since,
+                _ => true,
+            });
+            found.sort_by_key(|(message, _)| at(message));
+            found.dedup_by(|a, b| a.0.id == b.0.id);
+            if found.len() > keep {
+                found.truncate(keep);
+                whole = false;
+            }
+            next = answer["response_metadata"]["next_cursor"].as_str().filter(|cursor| !cursor.is_empty()).map(str::to_owned);
+            if answer["has_more"] != true || next.is_none() {
+                return Ok((found, whole));
+            }
+            if oldest_first && found.len() >= keep {
+                break;
+            }
+        }
+        Ok((found, false))
+    }
+
+    /// Messages of a channel from before `since` that were edited after it, as the edits they are.
+    fn edited(&self, channel: &str, since_cursor: &str, me: &str) -> Result<Vec<Incoming>, ChannelError> {
+        let Some(since) = ts_ms_exact(since_cursor) else { return Ok(Vec::new()) };
+        let arguments = [("channel", channel.to_owned()), ("limit", MAX_RECHECKED.to_string()), ("latest", since_cursor.to_owned()), ("inclusive", "true".to_owned())];
+        let answer = self.read("conversations.history", &arguments)?;
+        let edit = |message: &Value| {
+            let (ts, when) = (message["ts"].as_str()?, message["edited"]["ts"].as_str()?);
+            if ts_ms_exact(ts)? > since || ts_ms_exact(when)? <= since {
+                return None;
+            }
+            let event = json!({ "type": "message", "subtype": "message_changed", "channel": channel, "event_ts": when, "message": message });
+            incoming(&json!({ "event": event }), me)
         };
-        Ok(messages.iter().filter_map(read).collect())
+        Ok(answer["messages"].as_array().into_iter().flatten().filter_map(edit).collect())
     }
 
     /// One file, by Slack's three steps: ask where to put it, put it there, say where it belongs.
@@ -311,42 +369,84 @@ impl Adapter for Slack {
         self.post(to, &mrkdwn(text), None).map(drop)
     }
 
-    /// What was written after `since_cursor` (a `ts`) while nobody listened.
-    /// Of a thread, its replies; of a channel, its messages and the replies in
-    /// the threads that began since. Slack gives the newest when there are
-    /// more than `limit`. A thread that began earlier is asked for by itself.
+    /// What was written after `since_cursor` (a `ts`) while nobody listened,
+    /// oldest first. Of a thread, its replies; of a channel, its messages and
+    /// the replies in the threads that began since. A thread that began
+    /// earlier is asked for by itself.
+    ///
+    /// When there is more than `limit`, or more than `MAX_THREADS` threads,
+    /// the oldest are given, and nothing that is later than something left
+    /// out: whoever reads on from the last one misses nothing. A thread that
+    /// goes on after that last one is remembered and asked for again with the
+    /// channel next time, when its first message is no longer among what
+    /// Slack lists.
+    ///
+    /// Of a channel, also the edits made since to its last messages from
+    /// before `since_cursor`.
     fn backfill(&self, place: &Place, since_cursor: Option<&str>, limit: usize) -> Result<Vec<Incoming>, ChannelError> {
         let me = self.ask("auth.test", "bot")?["user_id"].as_str().unwrap_or_default().to_owned();
         let limit = limit.clamp(1, MAX_BACKFILL);
+        let since = since_cursor.and_then(ts_ms_exact);
         let arguments = |thread: Option<&str>| {
-            let mut arguments = vec![("channel", place.channel.clone()), ("limit", limit.to_string())];
+            let mut arguments = vec![("channel", place.channel.clone()), ("limit", MAX_BACKFILL.to_string())];
             arguments.extend(thread.map(|ts| ("ts", ts.to_owned())));
             arguments.extend(since_cursor.map(|since| ("oldest", since.to_owned())));
             arguments
         };
-        let mut found = match &place.thread {
-            Some(thread) => self.missed("conversations.replies", &arguments(Some(thread)), &place.channel, &me)?,
-            None => {
-                let mut found = self.missed("conversations.history", &arguments(None), &place.channel, &me)?;
-                let threads: Vec<String> = found.iter().filter(|(_, replies)| *replies > 0).filter_map(|(m, _)| m.external_id.clone()).collect();
-                for thread in threads.iter().take(MAX_THREADS) {
-                    found.extend(self.missed("conversations.replies", &arguments(Some(thread)), &place.channel, &me)?);
-                }
-                found
-            }
-        };
-        // Slack leaves out what is at `oldest` itself, but a thread always begins with its first message.
-        let since = since_cursor.and_then(ts_ms_exact);
-        found.retain(|(message, _)| match (since, message.external_id.as_deref().and_then(ts_ms_exact)) {
-            (Some(since), Some(at)) => at > since,
-            _ => true,
-        });
-        found.sort_by_key(|(message, _)| message.external_id.as_deref().and_then(ts_ms_exact));
-        found.dedup_by(|a, b| a.0.id == b.0.id);
-        let mut found: Vec<Incoming> = found.into_iter().map(|(message, _)| message).collect();
-        if found.len() > limit {
-            found.drain(..found.len() - limit);
+        let plain = |found: Vec<(Incoming, u64)>| found.into_iter().map(|(message, _)| message).collect::<Vec<_>>();
+        if let Some(thread) = &place.thread {
+            return Ok(plain(self.missed("conversations.replies", &arguments(Some(thread)), &place.channel, &me, since, limit)?.0));
         }
+        let (mut found, whole) = self.missed("conversations.history", &arguments(None), &place.channel, &me, since, limit)?;
+        // Nothing later than `until` is given: what comes after it was not all read.
+        let mut until = match (whole, found.last().and_then(|(message, _)| at(message))) {
+            (false, Some(last)) => last,
+            _ => u64::MAX,
+        };
+        let carried = self.carried.lock().unwrap().get(&place.channel).cloned().unwrap_or_default();
+        let began: Vec<String> = found.iter().filter(|(_, replies)| *replies > 0).filter_map(|(message, _)| message.external_id.clone()).collect();
+        if let Some(first_left) = began.get(MAX_THREADS).and_then(|ts| ts_ms_exact(ts)) {
+            until = first_left.saturating_sub(1);
+        }
+        let from_before = carried.len();
+        let threads: Vec<String> = carried.into_iter().chain(began.into_iter().take(MAX_THREADS)).collect();
+        let mut ends = Vec::new();
+        for (i, thread) in threads.iter().enumerate() {
+            let (replies, whole) = match self.missed("conversations.replies", &arguments(Some(thread)), &place.channel, &me, since, limit) {
+                // A thread from before that is gone by now is not asked for again.
+                Err(ChannelError::Refused(_)) if i < from_before => continue,
+                replies => replies?,
+            };
+            let last = replies.last().and_then(|(message, _)| at(message));
+            if let (false, Some(last)) = (whole, last) {
+                until = until.min(last);
+            }
+            ends.push((thread, last, whole));
+            found.extend(replies);
+        }
+        found.sort_by_key(|(message, _)| at(message));
+        found.dedup_by(|a, b| a.0.id == b.0.id);
+        found.retain(|(message, _)| at(message).is_none_or(|at| at <= until));
+        if found.len() > limit {
+            found.truncate(limit);
+            until = until.min(found.last().and_then(|(message, _)| at(message)).unwrap_or(until));
+        }
+        // Threads that go on after the last message given. One whose first
+        // message is not given either comes again with it.
+        let begins_by_then = |thread: &str| ts_ms_exact(thread).is_none_or(|began| began <= until);
+        let goes_on = ends.into_iter().filter(|(thread, last, whole)| begins_by_then(thread) && (!whole || last.is_some_and(|last| last > until)));
+        let goes_on: Vec<String> = goes_on.map(|(thread, _, _)| thread.clone()).take(MAX_CARRIED).collect();
+        let mut found = plain(found);
+        if let Some(since_cursor) = since_cursor {
+            found.extend(self.edited(&place.channel, since_cursor, &me)?);
+            found.sort_by_key(|message| message.at_ms);
+        }
+        // Only now, when nothing failed: what is given is read on from.
+        let mut carried = self.carried.lock().unwrap();
+        match goes_on.is_empty() {
+            true => carried.remove(&place.channel),
+            false => carried.insert(place.channel.clone(), goes_on),
+        };
         Ok(found)
     }
 
@@ -429,6 +529,11 @@ fn ts_ms_exact(ts: &str) -> Option<u64> {
     let (seconds, part) = ts.split_once('.').unwrap_or((ts, ""));
     let micros = format!("{part:0<6}").get(..6)?.parse::<u64>().ok()?;
     seconds.parse::<u64>().ok()?.checked_mul(1_000_000)?.checked_add(micros)
+}
+
+/// When a message was written, to put it among others.
+fn at(message: &Incoming) -> Option<u64> {
+    message.external_id.as_deref().and_then(ts_ms_exact)
 }
 
 /// A card as Block Kit: a header for what it is called, sections for what it
@@ -980,12 +1085,13 @@ mod tests {
         assert_eq!(missed[0].at_ms, Some(1_700_000_100_000));
 
         let history = stand.asked("/api/conversations.history");
-        assert_eq!((history.len(), &history[0].token[..], &history[0].kind[..]), (1, "Bearer xoxb-1-made-up", "application/x-www-form-urlencoded"));
-        let arguments = |pairs: &[(&str, &str)]| pairs.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect::<BTreeMap<_, _>>();
-        assert_eq!(history[0].form(), arguments(&[("channel", "C1"), ("limit", "50"), ("oldest", "1700000050.000000")]));
+        // Once for what is new, and once for what was edited of what is not.
+        assert_eq!((history.len(), &history[0].token[..], &history[0].kind[..]), (2, "Bearer xoxb-1-made-up", "application/x-www-form-urlencoded"));
+        assert_eq!(history[0].form(), arguments(&[("channel", "C1"), ("limit", "200"), ("oldest", "1700000050.000000")]));
+        assert_eq!(history[1].form(), arguments(&[("channel", "C1"), ("inclusive", "true"), ("latest", "1700000050.000000"), ("limit", "50")]));
         let replies = stand.asked("/api/conversations.replies");
         assert_eq!(replies.len(), 1);
-        assert_eq!(replies[0].form(), arguments(&[("channel", "C1"), ("limit", "50"), ("oldest", "1700000050.000000"), ("ts", "1700000200.000000")]));
+        assert_eq!(replies[0].form(), arguments(&[("channel", "C1"), ("limit", "200"), ("oldest", "1700000050.000000"), ("ts", "1700000200.000000")]));
     }
 
     #[test]
@@ -1003,10 +1109,10 @@ mod tests {
         let missed = slack.backfill(&place(Some("1700000200.000000")), Some("1700000210.000100"), 50).unwrap();
         assert_eq!(missed.iter().map(|m| &m.text[..]).collect::<Vec<_>>(), ["new", "newer"]);
         assert!(stand.asked("/api/conversations.history").is_empty());
-        // Of more than were asked for, the newest; and no more than Slack advises are asked for at once.
+        // Of more than were asked for, the oldest, for the rest to follow; and no more than Slack advises are asked for at once.
         stand.says("conversations.replies", thread);
-        let missed = slack.backfill(&place(Some("1700000200.000000")), None, 1).unwrap();
-        assert_eq!(missed.iter().map(|m| &m.text[..]).collect::<Vec<_>>(), ["newer"]);
+        let missed = slack.backfill(&place(Some("1700000200.000000")), Some("1700000200.000000"), 2).unwrap();
+        assert_eq!(missed.iter().map(|m| &m.text[..]).collect::<Vec<_>>(), ["seen already", "new"]);
         slack.backfill(&place(None), None, 100_000).unwrap();
         let history = stand.asked("/api/conversations.history");
         assert_eq!((history[0].form().get("limit").map(String::as_str), history[0].form().contains_key("oldest")), (Some("200"), false));
@@ -1016,6 +1122,122 @@ mod tests {
         assert_eq!(slack.backfill(&place(None), None, 10), Err(ChannelError::Refused("Slack (conversations.history): missing_scope. Give the app the scope channels:history".into())));
         stand.answer("/api/conversations.history", 503, "down");
         assert!(matches!(slack.backfill(&place(None), None, 10), Err(ChannelError::Later(_, None))));
+    }
+
+    fn arguments(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect()
+    }
+
+    /// A `ts`, so many seconds on.
+    fn ts(n: u64) -> String {
+        format!("{}.000000", 1_700_000_000 + n)
+    }
+
+    fn wrote(n: u64, text: &str) -> Value {
+        json!({"type": "message", "user": "U1", "ts": ts(n), "text": text})
+    }
+
+    fn texts(missed: &[Incoming]) -> Vec<&str> {
+        missed.iter().map(|m| &m.text[..]).collect()
+    }
+
+    #[test]
+    fn of_more_than_fit_the_oldest_come_and_the_rest_the_next_time() {
+        let stand = Stand::start();
+        let slack = stand.slack();
+        // Slack gives the newest page first: all pages are read for the oldest.
+        stand.says("conversations.history", json!({"ok": true, "has_more": true, "response_metadata": {"next_cursor": "page2"}, "messages": [wrote(500, "five"), wrote(400, "four")]}));
+        stand.says("conversations.history", json!({"ok": true, "has_more": false, "messages": [wrote(300, "three"), wrote(200, "two"), wrote(100, "one")]}));
+        let missed = slack.backfill(&place(None), None, 2).unwrap();
+        assert_eq!(texts(&missed), ["one", "two"]);
+        let history = stand.asked("/api/conversations.history");
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1].form(), arguments(&[("channel", "C1"), ("cursor", "page2"), ("limit", "200")]));
+        // Read on from the last one, nothing is passed over.
+        stand.says("conversations.history", json!({"ok": true, "messages": [wrote(500, "five"), wrote(400, "four"), wrote(300, "three")]}));
+        let missed = slack.backfill(&place(None), missed[1].external_id.as_deref(), 2).unwrap();
+        assert_eq!(texts(&missed), ["three", "four"]);
+        assert_eq!(stand.asked("/api/conversations.history")[2].form().get("oldest"), Some(&ts(200)));
+    }
+
+    #[test]
+    fn a_thread_that_goes_on_after_the_last_one_given_is_asked_for_again() {
+        let stand = Stand::start();
+        let slack = stand.slack();
+        let began = json!({"type": "message", "user": "U1", "ts": ts(100), "thread_ts": ts(100), "reply_count": 2, "text": "began"});
+        let reply = |n: u64, text: &str| json!({"type": "message", "user": "U2", "ts": ts(n), "thread_ts": ts(100), "text": text});
+        stand.says("conversations.history", json!({"ok": true, "messages": [wrote(300, "three"), wrote(200, "two"), began.clone()]}));
+        stand.says("conversations.replies", json!({"ok": true, "messages": [began.clone(), reply(150, "early"), reply(350, "late")]}));
+        let missed = slack.backfill(&place(None), None, 3).unwrap();
+        // The late reply is after a message that did not fit, so it waits for that one.
+        assert_eq!(texts(&missed), ["began", "early", "two"]);
+
+        // The thread began before the cursor now, so the channel's history no longer names it.
+        stand.says("conversations.history", json!({"ok": true, "messages": [wrote(300, "three")]}));
+        stand.says("conversations.replies", json!({"ok": true, "messages": [began.clone(), reply(350, "late")]}));
+        let missed = slack.backfill(&place(None), Some(&ts(200)), 3).unwrap();
+        assert_eq!(texts(&missed), ["three", "late"]);
+        assert_eq!(missed[1].place, place(Some(&ts(100))));
+        let replies = stand.asked("/api/conversations.replies");
+        assert_eq!(replies[1].form(), arguments(&[("channel", "C1"), ("limit", "200"), ("oldest", &ts(200)), ("ts", &ts(100))]));
+        // That was all of it: it is not asked for a third time.
+        assert_eq!(slack.backfill(&place(None), Some(&ts(350)), 3), Ok(Vec::new()));
+        assert_eq!(stand.asked("/api/conversations.replies").len(), 2);
+    }
+
+    #[test]
+    fn a_thread_that_went_on_and_is_gone_keeps_nothing_back() {
+        let stand = Stand::start();
+        let slack = stand.slack();
+        let began = json!({"type": "message", "user": "U1", "ts": ts(100), "thread_ts": ts(100), "reply_count": 1, "text": "began"});
+        stand.says("conversations.history", json!({"ok": true, "messages": [wrote(200, "two"), began.clone()]}));
+        stand.says("conversations.replies", json!({"ok": true, "messages": [began, {"type": "message", "user": "U2", "ts": ts(350), "thread_ts": ts(100), "text": "late"}]}));
+        assert_eq!(texts(&slack.backfill(&place(None), None, 1).unwrap()), ["began"]);
+        // It was deleted meanwhile: the channel is read all the same, and the thread is let go.
+        stand.says("conversations.history", json!({"ok": true, "messages": [wrote(200, "two")]}));
+        stand.says("conversations.replies", json!({"ok": false, "error": "thread_not_found"}));
+        assert_eq!(texts(&slack.backfill(&place(None), Some(&ts(100)), 1).unwrap()), ["two"]);
+        slack.backfill(&place(None), Some(&ts(200)), 1).unwrap();
+        assert_eq!(stand.asked("/api/conversations.replies").len(), 2);
+    }
+
+    #[test]
+    fn threads_beyond_those_looked_into_wait_with_all_that_follows_them() {
+        let stand = Stand::start();
+        let slack = stand.slack();
+        let parent = |n: u64| json!({"type": "message", "user": "U1", "ts": ts(n), "thread_ts": ts(n), "reply_count": 1, "text": format!("thread {n}")});
+        let mut messages: Vec<Value> = (1..=MAX_THREADS as u64 + 2).map(parent).collect();
+        messages.insert(3, wrote(0, "plain"));
+        messages.push(wrote(90, "after them"));
+        stand.says("conversations.history", json!({"ok": true, "messages": messages}));
+        let missed = slack.backfill(&place(None), None, 200).unwrap();
+        // The plain one and twenty threads. The twenty-first is not given without its replies, and nothing after it.
+        assert_eq!(missed.len(), MAX_THREADS + 1);
+        assert_eq!((missed[0].text.as_str(), missed.last().unwrap().text.as_str()), ("plain", "thread 20"));
+        assert_eq!(stand.asked("/api/conversations.replies").len(), MAX_THREADS);
+    }
+
+    #[test]
+    fn what_was_edited_while_nobody_listened_comes_as_an_edit() {
+        let stand = Stand::start();
+        let slack = stand.slack();
+        stand.says("conversations.history", json!({"ok": true, "messages": [wrote(200, "new")]}));
+        // The last ones from before, as they are now.
+        stand.says("conversations.history", json!({"ok": true, "messages": [
+            {"type": "message", "user": "U1", "ts": ts(90), "text": "now it says this", "edited": {"user": "U1", "ts": ts(150)}},
+            {"type": "message", "user": "U1", "ts": ts(80), "text": "edited before", "edited": {"user": "U1", "ts": ts(85)}},
+            {"type": "message", "user": "UBOT", "ts": ts(70), "text": "our own", "edited": {"user": "UBOT", "ts": ts(160)}},
+            wrote(60, "never edited"),
+        ]}));
+        let missed = slack.backfill(&place(None), Some(&ts(100)), 200).unwrap();
+        assert_eq!(texts(&missed), ["now it says this", "new"]);
+        let edit = &missed[0];
+        assert_eq!((edit.kind, edit.target_id.as_ref(), &edit.from[..], edit.at_ms), (MessageKind::Edit, Some(&ts(90)), "U1", Some(1_700_000_150_000)));
+        assert_eq!(missed[1].kind, MessageKind::Message);
+        // A thread is not asked that.
+        stand.says("conversations.replies", json!({"ok": true, "messages": []}));
+        assert_eq!(slack.backfill(&place(Some(&ts(50))), Some(&ts(100)), 200), Ok(Vec::new()));
+        assert_eq!(stand.asked("/api/conversations.history").len(), 2);
     }
 
     #[test]

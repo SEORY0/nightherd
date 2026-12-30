@@ -69,6 +69,16 @@ const UNSURE: &str = "something else was typed into the bot's terminal in betwee
 const DIAL_AGAIN_MS: u64 = 30_000;
 /// Of what was missed in one link, at most so many messages are fetched.
 const CATCH_UP_LIMIT: usize = 200;
+/// A link is asked again for what was missed, from where the last answer
+/// ended, so many times in one look: an answer has the oldest first and
+/// may not be all.
+const CATCH_UP_ROUNDS: usize = 5;
+/// Threads of a channel that are asked for by themselves in one look: the
+/// ones something was last written in.
+const KNOWN_THREADS: usize = 20;
+/// A look for what was missed that did not go through is tried again after
+/// that, and after twice as long each time since.
+const CATCH_AGAIN_MS: u64 = 30_000;
 /// Who wrote what was missed, by id, in the note about it.
 const MISSED_NAMED: usize = 5;
 /// An emoji as a messenger names it is short.
@@ -85,8 +95,15 @@ struct Line {
     error: Option<String>,
     since: String,
     dialed_ms: u64,
-    /// What was missed was looked for since it is connected.
+    /// What was missed was looked for since it is connected, and all of it was fetched.
     caught: bool,
+    /// It is being looked for just now.
+    catching: bool,
+    /// A look that failed is not tried again before then.
+    catch_again_ms: u64,
+    catch_failures: u32,
+    /// How often it came up: a look that began before the last time is not the last word.
+    ups: u64,
 }
 
 /// Outlives the connection's lines, but not the daemon.
@@ -127,7 +144,8 @@ impl Sink for Taking<'_> {
         self.service.note_line(self.connection, "connected", None);
         // Each time it is there again, what was written meanwhile is looked for (see `channels_all`).
         if let Some(line) = self.service.lines.0.lock().unwrap().get_mut(self.connection) {
-            line.caught = false;
+            (line.caught, line.catch_again_ms, line.catch_failures) = (false, 0, 0);
+            line.ups += 1;
         }
     }
 
@@ -812,11 +830,14 @@ impl Service {
     // After the daemon was off
 
     /// Fetches what was written in the connection's links since each was
-    /// last read, where the messenger has a way to. What is new enough
-    /// (`catch_up_s`) is taken in like any message. What is older is not
-    /// answered by itself: the link is read past it, and the person is told
-    /// in the chat of its bot how much there was. Returns what was found,
-    /// link by link.
+    /// last read, where the messenger has a way to, the oldest first. What
+    /// is new enough (`catch_up_s`) is taken in like any message. What is
+    /// older is not answered by itself: the link is read past it, and the
+    /// person is told in the chat of its bot how much there was, before
+    /// anything newer is taken in. A message that is here already is looked
+    /// at for whether its text changed. Returns what was found, link by
+    /// link, with `more` where not all of it could be fetched this time.
+    /// When it fails, the links are read as far as it got.
     pub fn catch_up(&self, connection: &str, adapter: &dyn Adapter) -> Result<Value, ServiceError> {
         let now = self.now();
         let (messenger, links) = {
@@ -825,58 +846,190 @@ impl Service {
             (connection.messenger, connection.links.iter().filter(|link| link.cursor.is_some()).cloned().collect::<Vec<_>>())
         };
         let backfill = adapter.capabilities().backfill;
-        let mut found = Vec::new();
+        let (mut found, mut failed) = (Vec::new(), None);
         for link in links.into_iter().filter(|_| backfill) {
-            let missed = match adapter.backfill(&link.place, link.cursor.as_deref(), CATCH_UP_LIMIT) {
-                Ok(missed) => missed,
-                Err(e) => {
-                    found.push(json!({ "link": link.name, "error": e.to_string() }));
-                    continue;
-                }
-            };
-            let (mut recovered, mut older, mut past) = (0, Vec::new(), None);
-            for message in missed.into_iter().filter(|message| message.kind == MessageKind::Message) {
-                let id = message.id.clone();
-                let has = |store: &Store| store.channels.received(connection).iter().any(|r| r.outer_id == id);
-                // Its own link's, and not one that is here already.
-                let new = {
-                    let store = self.store();
-                    let Ok(connection) = store.channels.connection(connection) else { break };
-                    connection.link(&message.place).is_some_and(|of| of.name == link.name) && !has(&store)
-                };
-                if !new {
-                    continue;
-                }
-                // One that does not say when it was written is not taken for new.
-                let recent = message.at_ms.is_some_and(|at| now.saturating_sub(at) <= link.catch_up_s.saturating_mul(1000));
-                if recent {
-                    self.take_with(connection, message, Some(adapter))?;
-                    recovered += usize::from(has(&self.store()));
-                } else {
-                    // Only who may write there counts: the others would have been turned away.
-                    if link.allow.contains(&message.from) {
-                        older.push(message.from.clone());
+            let (mut recovered, mut older, mut more, mut error) = (0, 0, false, None);
+            for round in 0..CATCH_UP_ROUNDS {
+                // As it is now: each round reads on from where the one before ended.
+                let cursor_of = |name: &str| self.store().channels.named(name).ok().map(|(_, link)| link.cursor.clone());
+                let Some(cursor) = cursor_of(&link.name) else { break };
+                let link = Link { cursor, ..link.clone() };
+                let mut counts = (0, 0);
+                let went = self.catch_up_round(connection, adapter, messenger, &link, (now, round), &mut counts);
+                (recovered, older) = (recovered + counts.0, older + counts.1);
+                match went {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => error = Some(e),
+                    Err(e) => {
+                        error = Some(e.message.clone());
+                        failed = Some(e);
                     }
-                    past = message.external_id.clone().or(Some(message.id));
+                }
+                // Nothing new was read: that was all.
+                more = error.is_none() && cursor_of(&link.name).is_some_and(|after| after != link.cursor);
+                if !more {
+                    break;
                 }
             }
-            if let Some(past) = past {
-                self.store().channels.set_cursor(&link.name, Some(&past), now)?;
+            let mut one = match error {
+                Some(error) => json!({ "link": link.name, "error": error }),
+                None => json!({ "link": link.name, "recovered": recovered, "older": older }),
+            };
+            if more {
+                one["more"] = json!(true);
             }
-            if !older.is_empty() {
-                self.tell_missed(messenger, &link, &older, now)?;
+            found.push(one);
+            if failed.is_some() {
+                break;
             }
-            found.push(json!({ "link": link.name, "recovered": recovered, "older": older.len() }));
         }
         let found = json!({ "at": time::rfc3339(now), "links": found });
         self.caught.0.lock().unwrap().insert(connection.to_owned(), found.clone());
-        Ok(found)
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(found),
+        }
+    }
+
+    /// One answer of the messenger about a link, from its cursor on. Counts
+    /// into `counts` what was taken in and what was too old. The inner error
+    /// is the messenger's: nothing was read then.
+    fn catch_up_round(&self, connection: &str, adapter: &dyn Adapter, messenger: Messenger, link: &Link, (now, round): (u64, usize), counts: &mut (usize, usize)) -> Result<Result<(), String>, ServiceError> {
+        let since = link.cursor.as_deref();
+        let mut missed = match adapter.backfill(&link.place, since, CATCH_UP_LIMIT) {
+            Ok(missed) => missed,
+            Err(e) => return Ok(Err(e.to_string())),
+        };
+        let written = |message: &Incoming| message.kind == MessageKind::Message;
+        // An answer that is not all of it has the oldest. Nothing later than
+        // the last of such an answer is read now, or the cursor would pass
+        // what was left out. An answer about the channel counts as such
+        // whenever it has something: the next round shows whether it was all.
+        let mut until = missed.iter().rev().find(|message| written(message)).map(|last| last.at_ms.unwrap_or(0));
+        // A channel's history has the replies only of threads that began
+        // since. The threads that are known from before are asked for by themselves.
+        for thread in self.known_threads(connection, link, &missed) {
+            let replies = match adapter.backfill(&Place { channel: link.place.channel.clone(), thread: Some(thread) }, since, CATCH_UP_LIMIT) {
+                Ok(replies) => replies,
+                // It is gone, or not to be read: as before it was known. The link's own messages are still read.
+                Err(ChannelError::Refused(_)) => continue,
+                Err(e) => return Ok(Err(e.to_string())),
+            };
+            if let Some(last) = replies.last().filter(|_| replies.len() >= CATCH_UP_LIMIT) {
+                until = Some(until.unwrap_or(u64::MAX).min(last.at_ms.unwrap_or(0)));
+            }
+            missed.extend(replies);
+        }
+        missed.retain(|message| !written(message) || until.is_none_or(|until| message.at_ms.is_none_or(|at| at <= until)));
+        // The oldest first, each once. One that does not say when it was written is not taken for new.
+        missed.sort_by_key(|message| message.at_ms);
+        let mut seen = std::collections::HashSet::new();
+        missed.retain(|message| seen.insert(message.id.clone()));
+        let recent = |message: &Incoming| message.at_ms.is_some_and(|at| now.saturating_sub(at) <= link.catch_up_s.saturating_mul(1000));
+        let known = |id: &str| self.store().channels.received(connection).iter().any(|r| r.outer_id == id);
+        let own = |message: &Incoming| self.store().channels.connection(connection).is_ok_and(|c| c.link(&message.place).is_some_and(|of| of.name == link.name));
+        let place_of = |message: &Incoming| message.external_id.clone().unwrap_or_else(|| message.id.clone());
+
+        // First what is too old: the link is read past it and the person is
+        // told, whatever becomes of the newer ones afterwards.
+        let first_recent = missed.iter().position(|message| written(message) && recent(message)).unwrap_or(missed.len());
+        let newer = missed.split_off(first_recent);
+        let (mut older, mut past) = (Vec::new(), None);
+        for message in missed {
+            if !written(&message) {
+                self.take_with(connection, message, Some(adapter))?;
+                continue;
+            }
+            // Also past what another link reads, a thread's own: that is never this one's to handle.
+            past = Some(place_of(&message));
+            if !own(&message) {
+                continue;
+            }
+            if known(&message.id) {
+                self.take_if_edited(connection, message, adapter)?;
+            } else if link.allow.contains(&message.from) {
+                // Only who may write there counts: the others would have been turned away.
+                older.push(message.from);
+            }
+        }
+        if let Some(past) = past.take() {
+            self.store().channels.set_cursor(&link.name, Some(&past), now)?;
+        }
+        if !older.is_empty() {
+            self.tell_missed(messenger, link, &older, now, round)?;
+            counts.1 += older.len();
+        }
+        for message in newer {
+            if !written(&message) {
+                self.take_with(connection, message, Some(adapter))?;
+                continue;
+            }
+            let (id, at) = (message.id.clone(), place_of(&message));
+            if own(&message) && known(&id) {
+                self.take_if_edited(connection, message, adapter)?;
+            } else if own(&message) {
+                self.take_with(connection, message, Some(adapter))?;
+                counts.0 += usize::from(known(&id));
+            }
+            past = Some(at);
+        }
+        // Also past what was here already, or it would be fetched every time.
+        if let Some(past) = past {
+            self.store().channels.set_cursor(&link.name, Some(&past), now)?;
+        }
+        Ok(Ok(()))
+    }
+
+    /// The threads of a channel link that something was last received or
+    /// sent in, the latest first, without those that `missed` has from
+    /// their beginning and those that have a link of their own.
+    fn known_threads(&self, connection: &str, link: &Link, missed: &[Incoming]) -> Vec<String> {
+        if link.place.thread.is_some() {
+            return Vec::new();
+        }
+        let store = self.store();
+        let Ok(of) = store.channels.connection(connection) else { return Vec::new() };
+        let here = |place: &Place| place.channel == link.place.channel;
+        let received = store.channels.received(connection).iter().filter(|r| r.link == link.name && here(&r.reply_to)).map(|r| (r.at_ms, &r.reply_to.thread));
+        let sent = store.channels.outgoing().filter(|o| o.connection == connection && o.link == link.name && here(&o.to)).map(|o| (time::parse(&o.created_at).unwrap_or(0), &o.to.thread));
+        let mut threads: Vec<(u64, &String)> = received.chain(sent).filter_map(|(at, thread)| Some((at, thread.as_ref()?))).collect();
+        threads.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        let mut known: Vec<String> = Vec::new();
+        for (_, thread) in threads {
+            let began_since = missed.iter().any(|message| message.kind == MessageKind::Message && message.external_id.as_ref() == Some(thread));
+            let own = of.link(&Place { channel: link.place.channel.clone(), thread: Some(thread.clone()) }).is_some_and(|of| of.name == link.name);
+            if known.len() < KNOWN_THREADS && !began_since && own && !known.contains(thread) {
+                known.push(thread.clone());
+            }
+        }
+        known
+    }
+
+    /// A message that is here already and was fetched again: when it says
+    /// something else now, it was edited while nobody listened, and is taken as that edit.
+    fn take_if_edited(&self, connection: &str, message: Incoming, adapter: &dyn Adapter) -> Result<(), ServiceError> {
+        let edit = {
+            let store = self.store();
+            let Some(original) = store.channels.received(connection).iter().rfind(|r| r.outer_id == message.id) else { return Ok(()) };
+            let said = match &original.reader {
+                Reader::Bot(bot) => store.get(bot, &original.id).filter(|m| !m.deleted).and_then(|m| said_outside(&m.text)),
+                Reader::Room(room) => store.rooms.messages(room).ok().and_then(|all| all.iter().rfind(|m| m.message_id == original.id && !m.deleted).map(|m| m.text.clone())),
+            };
+            // A room's has, after the text, what became of its files.
+            let same = |said: &str| said == message.text || said.strip_prefix(&message.text[..]).is_some_and(|rest| rest.starts_with("\n["));
+            let (Some(said), Some(target)) = (said, original.external_id.clone()) else { return Ok(()) };
+            if message.text.trim().is_empty() || same(&said) {
+                return Ok(());
+            }
+            Incoming { id: format!("{}:edit", message.id), kind: MessageKind::Edit, target_id: Some(target), ..message }
+        };
+        self.take_with(connection, edit, Some(adapter))
     }
 
     /// A note for the person in the chat of the link's bot, or of the bot
     /// that hosts its room: so many messages were too old to answer.
     /// Nothing of what they said: it is in the messenger.
-    fn tell_missed(&self, messenger: Messenger, link: &Link, from: &[String], now: u64) -> Result<(), ServiceError> {
+    fn tell_missed(&self, messenger: Messenger, link: &Link, from: &[String], now: u64, round: usize) -> Result<(), ServiceError> {
         let mut store = self.store();
         let bot = match &link.reader {
             Reader::Bot(bot) => Some(bot.clone()),
@@ -905,7 +1058,9 @@ impl Service {
             messenger.title(),
             span(link.catch_up_s),
         );
-        store.notice(&bot, &format!("missed-{}-{now}", link.name), &text, now)?;
+        // One for each round of a look: all of them have the same `now`.
+        let again = if round == 0 { String::new() } else { format!("-{round}") };
+        store.notice(&bot, &format!("missed-{}-{now}{again}", link.name), &text, now)?;
         Ok(())
     }
 
@@ -1225,22 +1380,26 @@ impl Service {
                 Some(adapter) => adapter,
             };
             // Once it is connected: what was written while it was not. Apart, since it asks the messenger.
-            let look = adapter.as_ref().filter(|adapter| adapter.capabilities().backfill).is_some_and(|_| {
+            // Until one look fetched all of it: one that failed is tried again later.
+            let look = adapter.as_ref().filter(|adapter| adapter.capabilities().backfill).and_then(|_| {
+                let now = self.now();
                 let mut lines = self.lines.0.lock().unwrap();
-                let line = lines.get_mut(&id).filter(|line| line.state == "connected" && !line.caught);
-                line.is_some_and(|line| {
-                    line.caught = true;
-                    true
-                })
+                let line = lines.get_mut(&id).filter(|line| line.state == "connected" && !line.caught && !line.catching && now >= line.catch_again_ms)?;
+                line.catching = true;
+                Some((line.stop.clone(), line.ups))
             });
-            if let Some(adapter) = adapter.clone().filter(|_| look) {
+            if let (Some(adapter), Some((line, ups))) = (adapter.clone(), look) {
                 let (service, id) = (Arc::clone(self), id.clone());
                 thread::spawn(move || {
                     let slot = format!("channel-missed:{id}");
-                    let Some(_looking) = Flushing::begin(&service.tending, &slot) else { return };
-                    if let Err(e) = service.catch_up(&id, &*adapter) {
-                        eprintln!("nightherd-botd: channel {id}: what was missed could not be fetched: {}", e.message);
-                    }
+                    let clean = Flushing::begin(&service.tending, &slot).is_some_and(|_looking| match service.catch_up(&id, &*adapter) {
+                        Ok(found) => !found["links"].as_array().into_iter().flatten().any(|link| link.get("error").is_some() || link["more"] == true),
+                        Err(e) => {
+                            eprintln!("nightherd-botd: channel {id}: what was missed could not be fetched: {}", e.message);
+                            false
+                        }
+                    });
+                    service.looked_for_missed(&id, &line, ups, clean);
                 });
             }
             let due = self.store().channels.outgoing().any(|o| o.connection == id && o.state == OutState::Queued);
@@ -1257,11 +1416,26 @@ impl Service {
         }
     }
 
+    /// A look for what was missed is over. Only one that fetched all of it,
+    /// and began after the connection last came up, need not be done again.
+    fn looked_for_missed(&self, id: &str, line: &Arc<AtomicBool>, ups: u64, clean: bool) {
+        let now = self.now();
+        let mut lines = self.lines.0.lock().unwrap();
+        let Some(line) = lines.get_mut(id).filter(|of| Arc::ptr_eq(&of.stop, line)) else { return };
+        line.catching = false;
+        if clean {
+            (line.caught, line.catch_failures) = (line.ups == ups, 0);
+        } else if line.ups == ups {
+            line.catch_again_ms = now + (CATCH_AGAIN_MS << line.catch_failures.min(4)).min(RETRY_MAX_MS);
+            line.catch_failures += 1;
+        }
+    }
+
     /// Starts to listen, and goes on until it is hung up.
     fn dial(self: &Arc<Self>, id: &str, messenger: Messenger) -> Option<Arc<dyn Adapter>> {
         let stop = Arc::new(AtomicBool::new(false));
         // First, for `hang_up` to find: what is read below may be replaced meanwhile.
-        let line = Line { stop: stop.clone(), adapter: None, state: "connecting", error: None, since: time::rfc3339(self.now()), dialed_ms: self.now(), caught: false };
+        let line = Line { stop: stop.clone(), adapter: None, state: "connecting", error: None, since: time::rfc3339(self.now()), dialed_ms: self.now(), caught: false, catching: false, catch_again_ms: 0, catch_failures: 0, ups: 0 };
         self.lines.0.lock().unwrap().insert(id.to_owned(), line);
         let made = Secrets::load(&self.vault, id, messenger).and_then(|secrets| {
             let names = secrets.names(id).join(", ");
