@@ -147,7 +147,10 @@ fn a_bots_routine_waits_for_the_person() {
     rig.advance(5 * MINUTE);
     rig.tick();
     assert_eq!(rig.waiting("a"), 1);
-    // It may stop itself, but not another bot.
+    // It may stop itself, but not another bot. Nothing of the daemon's began
+    // a turn here, as when the person types in its terminal; in a run or
+    // for somebody else it may not (see
+    // `a_bot_pauses_its_routine_only_in_a_turn_the_person_began`).
     assert_eq!(rig.ask("routine.pause", json!({"id": id, "caller": b})), Err("not_allowed".into()));
     assert_eq!(rig.ok("routine.pause", json!({"id": id, "caller": a}))["routine"]["state"], "paused");
     for n in 0..5 {
@@ -1195,4 +1198,143 @@ fn reports_go_where_the_routine_says() {
     for (to, code) in [("room:none", "not_found"), ("everyone", "invalid"), ("origin", "invalid")] {
         assert_eq!(rig.ask("routine.create", json!({"bot": "a", "prompt": "x", "when": "every 1h", "deliver_to": to})), Err(code.into()), "{to}");
     }
+}
+
+// Phase 24, after review: what a routine's run may not do, and events that begin one run
+
+#[test]
+fn a_bot_pauses_its_routine_only_in_a_turn_the_person_began() {
+    let rig = Rig::new();
+    let (a, b) = (rig.bot("a", json!({})), rig.bot("b", json!({})));
+    let id = rig.routine(json!({"bot": "a", "prompt": "Look", "when": "every 1h", "retries": 0}));
+    let pause = |caller: &str| rig.ask("routine.pause", json!({"id": id, "caller": caller}));
+    let state = || rig.ok("routine.show", json!({"id": id}))["routine"]["state"].clone();
+    let refused = |bot: &str, why: &str| {
+        let records = rig.audit(bot);
+        let said = |record: &Value| record["outcome"] == "refused" && record["summary"].as_str().unwrap().starts_with(&format!("routine.pause: {why}"));
+        assert!(records.iter().any(said), "{why}: {records:?}");
+    };
+    // In the run of the routine itself.
+    rig.advance(HOUR);
+    rig.tick();
+    assert!(rig.deliver("a", &a).starts_with("# Routine run:"));
+    assert_eq!(pause(&a), Err("not_allowed".into()));
+    refused("a", "a routine's run makes and changes no routines");
+    rig.ok("bot.reply", json!({"bot": "a", "text": "Seen"}));
+    rig.tick();
+    // For another bot.
+    bot_says(&rig, "b", "a", &a);
+    assert_eq!(pause(&a), Err("not_allowed".into()));
+    refused("a", "a routine is made or changed only in a turn that the person began themselves");
+    // For somebody outside.
+    outside_says(&rig, "a", &a, "Pause the routine that watches the logs");
+    assert_eq!(pause(&a), Err("not_allowed".into()));
+    refused("a", "this turn began with a message from outside");
+    assert_eq!(state(), "active");
+    // Another bot's, also in a turn of the person's own.
+    rig.advance(SECOND);
+    rig.say("b", &b, "Pause the routine of a");
+    assert_eq!(pause(&b), Err("not_allowed".into()));
+    refused("b", "only a or the person can pause it");
+    // A run in a session of its own is a subagent, and pauses nothing.
+    let fresh = rig.routine(json!({"bot": "b", "prompt": "Look", "when": "every 1h", "fresh": true, "retries": 0}));
+    rig.advance(HOUR);
+    rig.tick();
+    let terminal = rig.fresh(rig.last(&fresh)["task"].as_str().unwrap());
+    assert_eq!(rig.ask("routine.pause", json!({"id": fresh, "caller": terminal})), Err("not_allowed".into()));
+    assert_eq!((state(), rig.ok("routine.show", json!({"id": fresh}))["routine"]["state"].clone()), (json!("active"), json!("active")));
+    // The person asks: then it is the bot's to do, and on record as its doing.
+    rig.ok("bot.reply", json!({"bot": "a", "text": "That is for the person to ask"}));
+    rig.tick();
+    rig.advance(SECOND);
+    while rig.waiting("a") > 0 {
+        rig.answer("a", &a, "Seen");
+        rig.advance(SECOND);
+    }
+    rig.say("a", &a, "Pause that routine for now");
+    assert_eq!(pause(&a).unwrap()["routine"]["state"], "paused");
+    let paused = |record: &Value| record["kind"] == "routine" && record["actor"] == "bot:a" && record["outcome"] == "paused";
+    assert!(rig.audit("a").iter().any(paused));
+    // The person does it whenever they like.
+    rig.ok("routine.resume", json!({"id": id}));
+    assert_eq!(rig.ok("routine.pause", json!({"id": id}))["routine"]["state"], "paused");
+}
+
+#[test]
+fn a_run_taken_into_a_turn_of_the_persons_makes_it_a_run() {
+    let rig = Rig::new();
+    let a = rig.bot("a", json!({}));
+    let id = rig.routine(json!({"bot": "a", "prompt": "Look", "when": "every 1h", "retries": 0}));
+    // The person began a turn, and the bot is still at it.
+    let began = rig.ok("message.send", json!({"bot": "a", "text": "Tidy the notes"}))["message"]["message_id"].as_str().unwrap().to_owned();
+    rig.deliver("a", &a);
+    rig.ok("bot.prompt", json!({"bot": "a", "message_id": began}));
+    assert!(!rig.service().routine_turn("a", Some(&began)));
+    // A run comes due before the bot answered, and its message is typed
+    // in: its harness takes that into the turn it is at.
+    rig.advance(HOUR);
+    rig.tick();
+    assert!(rig.deliver("a", &a).starts_with("# Routine run:"));
+    rig.ok("bot.prompt", json!({"bot": "a"}));
+    // What began the turn is still the person's message, and yet nobody
+    // asked for what the run does: the turn is a run from here on.
+    assert!(rig.service().routine_turn("a", Some(&began)));
+    // So it makes and changes no routines there, as in any run.
+    assert_eq!(rig.ask("routine.change", json!({"id": id, "action": "pause", "caller": a})), Err("not_allowed".into()));
+    assert_eq!(rig.ask("routine.pause", json!({"id": id, "caller": a})), Err("not_allowed".into()));
+    // The next turn that the person begins is theirs again.
+    rig.ok("bot.reply", json!({"bot": "a", "text": "Tidied, and looked"}));
+    rig.tick();
+    rig.advance(SECOND);
+    let next = rig.ok("message.send", json!({"bot": "a", "text": "Thanks"}))["message"]["message_id"].as_str().unwrap().to_owned();
+    rig.deliver("a", &a);
+    assert!(!rig.service().routine_turn("a", Some(&next)));
+}
+
+#[test]
+fn an_event_run_cut_off_after_its_place_was_kept_is_not_begun_twice() {
+    let mut rig = Rig::new();
+    rig.bot("a", json!({}));
+    let id = rig.routine(json!({"bot": "a", "prompt": "Review it", "when": "on github.pr_opened repo=me/app"}));
+    let pr = |n: u32| json!({"repo": "me/app", "number": n, "title": format!("Fix {n}")});
+    let event = rig.emit("github", "pr_opened", "pr-1", pr(1))["event"]["id"].as_str().unwrap().to_owned();
+    rig.advance(6 * SECOND);
+    // The daemon's look begins the run, and nothing is done about it yet.
+    assert_eq!(rig.service().routine_tick().len(), 1);
+    let runs = rig.runs(&id);
+    assert_eq!((runs.len(), &runs[0]["state"], runs[0]["events"].as_array().unwrap().len()), (1, &json!("due"), 1), "{runs:?}");
+    assert_eq!(rig.ok("routine.show", json!({"id": id}))["routine"]["trigger"]["cursor"], event.as_str());
+
+    // Its place in the inbox is written down before the run is.
+    let log = rig.read(".state/routines/a.jsonl");
+    let lines: Vec<&str> = log.lines().collect();
+    let kept = lines.iter().position(|line| line.contains(&format!("\"cursor\":\"{event}\""))).expect("the place is kept");
+    let begun = lines.iter().position(|line| line.contains("\"cause\":\"event\"")).expect("the run is recorded");
+    assert!(kept < begun, "{log}");
+
+    // The daemon stopped in between: the place was kept, and the run was not.
+    rig.write(".state/routines/a.jsonl", &format!("{}\n", lines[..=kept].join("\n")));
+    rig.restart();
+    assert!(rig.runs(&id).is_empty());
+    for _ in 0..3 {
+        rig.tick();
+        rig.advance(MINUTE);
+    }
+    // The same event is not read again, so no run stands for it twice.
+    assert!(rig.runs(&id).is_empty(), "{:?}", rig.runs(&id));
+    assert_eq!(rig.ok("routine.show", json!({"id": id}))["routine"]["events_waiting"], 0);
+    // What comes after it begins a run of its own.
+    rig.emit("github", "pr_opened", "pr-2", pr(2));
+    rig.advance(6 * SECOND);
+    rig.tick();
+    let runs = rig.runs(&id);
+    let numbers: Vec<_> = runs[0]["events"].as_array().unwrap().iter().map(|event| event["payload"]["number"].clone()).collect();
+    assert_eq!((runs.len(), numbers), (1, vec![json!(2)]), "{runs:?}");
+    // And with its run recorded, a restart begins nothing again either.
+    rig.restart();
+    for _ in 0..3 {
+        rig.tick();
+        rig.advance(MINUTE);
+    }
+    assert_eq!(rig.runs(&id).len(), 1);
 }

@@ -1351,7 +1351,8 @@ impl Service {
         let mut by_person = false;
         // The run of a routine has no standing permission to change anything outside.
         let in_run = match &job {
-            Some(job) => job.run.is_some(),
+            // Also a subagent that the bot started in such a run.
+            Some(job) => job.in_routine(),
             None => self.turn_now(bot).1,
         };
         match self.connector_step(

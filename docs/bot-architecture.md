@@ -4215,13 +4215,18 @@ or the runs are used up it is `completed`: it keeps its history, starts nothing,
 | Who | What |
 | --- | --- |
 | The person | everything, as before |
-| A bot, in a turn the person began | `routine.create` for itself: active at once, with a card in the conversation it was asked in (Pause, Delete) and a line in the record. It waits as a suggestion (`proposed`) when it has a shell check, names apps, or follows a source whose app is not turned on for the bot. `routine.change` for its own routines: pause, resume, delete, or new settings; never the shell check, and never resuming what waits for the person |
-| A bot, in a routine's run, for another bot, or for somebody outside | nothing: `not_allowed`, and the record says so |
+| A bot, in a turn the person began | `routine.create` for itself: active at once, with a card in the conversation it was asked in (Pause, Delete) and a line in the record. It waits as a suggestion (`proposed`) when it has a shell check, names apps, or follows a source whose app is not turned on for the bot. `routine.change` for its own routines: pause, resume, delete, or new settings; never the shell check, and never resuming what waits for the person. `routine.pause` for its own, under the same rule |
+| A bot, in a routine's run, for another bot, or for somebody outside | nothing: `not_allowed`, and the record says so. A turn that took a run's message in since it began is a run as well |
 | A subagent | nothing |
 
 A routine's run has no standing permission to act for the person. In a run, a connector's tool that writes waits for the person
 whatever a rule or the review would say (`by: fixed`), a harness's tool from another server does too, and what sends was never a
-bot's; reading and drafting go on.
+bot's; reading and drafting go on. A tool from another server waits before a standing rule or the bot's autonomy is asked, so
+neither lets it through; a rule that denies still denies.
+
+A subagent that a bot starts in a run is part of that run (`from_routine` in its job): its connector calls and tools wait in the
+same way, and it makes no routines. So is the turn that its report begins for the bot. The next turn that the person begins is
+theirs again.
 
 ### IPC and command line
 
@@ -4245,7 +4250,10 @@ nightherd-botd trigger emit github pr_opened --id pr-17 --json '{"repo":"me/app"
 - A fresh run without a terminal has the tools of a job (`ask_person`, `find_tool`, `use_tool`), not the bot's own `draft` tool;
   drafts of connected apps are made with their tools.
 - A run in the bot's own session answers in the bot's chat as before; `deliver_to` adds the other place to it.
-- A bot can still pause its own routine by `routine.pause` in any turn, as in Phase 5.
+- A bot pauses its own routine by `routine.pause` only in a turn that the person began, as with `routine.change`; a refusal is
+  in the record. `routine.resume`, `routine.delete` and `routine.update` are the person's alone.
+- For events from outside, the routine's place in its inbox is written before the run is. A daemon that stops in between begins
+  no second run for the same events; if the place cannot be written there is no run, and the events are gathered again.
 
 ### The window
 

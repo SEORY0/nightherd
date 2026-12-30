@@ -144,9 +144,9 @@ impl Service {
         }
     }
 
-    /// Whether a subagent is the run of a routine.
+    /// Whether a subagent is the run of a routine, or was started in one.
     fn is_run(&self, task: &str) -> bool {
-        self.store().tasks.find(task).is_some_and(|task| task.run.is_some())
+        self.store().tasks.find(task).is_some_and(Task::in_routine)
     }
 
     fn refuse_in_run(&self, who: (&str, &str), op: &str) -> ServiceError {
@@ -436,14 +436,19 @@ impl Service {
         Ok(resumed)
     }
 
-    /// Also by the bot itself, for its own.
+    /// Also by the bot itself, for its own, as with `routine.change`: only
+    /// in a turn that the person began. Not in a routine's run, not for
+    /// what somebody outside wrote, and not for another bot.
     pub(super) fn routine_pause(&self, params: Params) -> Reply {
         params.only(&["id", "caller"])?;
         let id = params.text("id")?;
-        if let Some((label, owner)) = self.owner(&params)? {
+        if let Some(owner) = self.owner(&params)? {
+            self.in_persons_turn(&owner, "routine.pause")?;
             let bot = self.store().routines.get(&id)?.bot.clone();
-            if label != BOT_LABEL || owner != bot {
-                return Err(ServiceError::new("not_allowed", format!("only {bot} or the person can pause it")));
+            if owner.1 != bot {
+                let why = format!("only {bot} or the person can pause it");
+                self.refused((owner.0, &owner.1), "routine.pause", &why);
+                return Err(ServiceError::new("not_allowed", why));
             }
         }
         self.routine_paused(&id, &self.actor(&params))
@@ -755,15 +760,9 @@ impl Service {
                 continue;
             };
             let newest = events.last().map(|event| event.id.clone());
-            let begun = if routine.started_today(now) >= routine.max_per_day {
-                let why = format!("the limit of {} runs a day is reached", routine.max_per_day);
-                store.routines.skip(&routine, Cause::Event, now, &why, now)
-            } else {
-                let events = events.iter().map(InboxEvent::for_run).collect();
-                store.routines.add_event_run(&routine, now, events, now).map(drop)
-            };
-            let done = begun.and_then(|()| store.routines.set_cursor(&routine.id, newest.as_deref(), now));
-            if let Err(e) = done {
+            let limit = (routine.started_today(now) >= routine.max_per_day).then(|| format!("the limit of {} runs a day is reached", routine.max_per_day));
+            let events = events.iter().map(InboxEvent::for_run).collect();
+            if let Err(e) = begin_event_run(&mut store.routines, &routine, newest.as_deref(), events, limit.as_deref(), now) {
                 eprintln!("nightherd-botd: routine {}: {e}", routine.id);
             }
         }
@@ -1883,6 +1882,35 @@ fn prompt(routine: &Routine, run: &Run, last: Option<&Run>, now: u64) -> String 
     told(None, None)
 }
 
+/// Begins the run for events from outside that came together, or records
+/// that the day's limit held it back. The routine's place in its inbox is
+/// kept first: if that cannot be written there is no run, and the events
+/// are read again later; and once it is written, a stop before the run is
+/// recorded does not bring the same events back for a second run.
+fn begin_event_run(
+    routines: &mut crate::routines::Routines,
+    routine: &Routine,
+    newest: Option<&str>,
+    events: Vec<Value>,
+    limit: Option<&str>,
+    now: u64,
+) -> std::io::Result<()> {
+    let before = routine.trigger.as_ref().and_then(|trigger| trigger.cursor.clone());
+    routines.set_cursor(&routine.id, newest, now)?;
+    let begun = match limit {
+        Some(why) => routines.skip(routine, Cause::Event, now, why, now),
+        None => routines.add_event_run(routine, now, events, now).map(drop),
+    };
+    if begun.is_err() {
+        // Nothing stands for them yet: back to where it was, as far as that
+        // can still be written, so that they are gathered again.
+        if let Err(e) = routines.set_cursor(&routine.id, before.as_deref(), now) {
+            eprintln!("nightherd-botd: routine {}: cannot go back in its inbox: {e}", routine.id);
+        }
+    }
+    begun
+}
+
 /// The bot itself, in a session of its own for one run: behind the adapter
 /// of its harness, where the daemon's safety review looks at what it does,
 /// or in a terminal.
@@ -1926,6 +1954,7 @@ fn job(routine: &Routine, config: &BotConfig, run: &Run, text: String, key: Stri
         report: None,
         error: None,
         run: Some(run.id.clone()),
+        from_routine: false,
         tell: false,
         message_id: None,
         cleaned: false,

@@ -1058,3 +1058,71 @@ fn a_bot_in_a_terminal_says_that_only_the_daemons_tools_are_reviewed() {
         "{said}"
     );
 }
+
+// Phase 24: in a routine's run a tool of another server always waits
+
+impl Fakes {
+    /// A routine in the bot's own session whose brief has the agent ask for
+    /// these tools; returns its id.
+    fn routine_using(&self, bot: &str, uses: &[(&str, Value)]) -> String {
+        let made = self.ok(
+            "routine.create",
+            json!({"bot": bot, "prompt": asking(uses), "when": "every 1h", "fresh": false, "quiet": false, "retries": 0}),
+        );
+        made["routine"]["id"].as_str().unwrap().to_owned()
+    }
+
+    /// Lets an hour pass, begins the run that is then due, and types its
+    /// message in.
+    fn run_due(&self, bot: &str) {
+        self.advance(60 * 60 * 1000);
+        for run in self.service().routine_tick() {
+            let _ = self.service().step_run(&run);
+        }
+        let _ = self.service().flush_bot(bot, true);
+    }
+}
+
+#[test]
+fn a_standing_rule_lets_no_tool_of_another_server_through_in_a_routines_run() {
+    let fakes = Fakes::new();
+    // Everything the person could do ahead of time to let it through.
+    fakes.reviewer.allows.store(true, Ordering::Relaxed);
+    fakes.ok("bot.create", json!({"id": "a"}));
+    fakes.ok("review.add", json!({"action": "allow", "tool": "mcp__notes__*"}));
+    let tool = ("mcp__notes__list_things", json!({"q": "tea"}));
+    // In a turn of the person's the rule decides.
+    assert_eq!(fakes.turn("a", std::slice::from_ref(&tool)), "allowed");
+    assert!(fakes.cards().is_empty());
+    let by_rule = fakes.reviews("a");
+    assert!(by_rule.iter().any(|(outcome, summary)| outcome == "allowed" && summary.contains("mcp__notes__list_things")), "{by_rule:?}");
+
+    // In the run of a routine nobody is there: the same tool waits, by no rule and no model.
+    let id = fakes.routine_using("a", std::slice::from_ref(&tool));
+    fakes.until("the end of the turn before", || fakes.status("a") != "working");
+    fakes.run_due("a");
+    let card = fakes.card("a");
+    assert_eq!((&card["tool"], &card["review"]["by"]), (&json!("mcp__notes__list_things"), &json!("fixed")), "{card}");
+    assert!(card["review"]["reason"].as_str().unwrap().contains("A routine runs by itself"), "{card}");
+    assert_eq!(card["review"].get("rule"), None, "{card}");
+    assert!(fakes.reviewer.seen.lock().unwrap().is_empty());
+    // The person's own yes to this very call lets it go on.
+    assert_eq!(fakes.decide("a", &card, true), "allowed");
+    fakes.ok("routine.pause", json!({"id": id}));
+
+    // What is the daemon's own or the harness's is not held back for that.
+    let own = fakes.routine_using("a", &[("Read", json!({"file_path": fakes.folder("a").join("notes.md")}))]);
+    let before = fakes.replies("a").len();
+    fakes.run_due("a");
+    fakes.until("the end of the run", || fakes.replies("a").len() > before && fakes.status("a") != "working");
+    assert!(fakes.cards().is_empty());
+    fakes.ok("routine.pause", json!({"id": own}));
+
+    // A rule that says no still says no, without a card.
+    fakes.ok("review.add", json!({"action": "deny", "tool": "mcp__notes__drop_*"}));
+    fakes.routine_using("a", &[("mcp__notes__drop_things", json!({}))]);
+    let before = fakes.replies("a").len();
+    fakes.run_due("a");
+    fakes.until("the end of the run", || fakes.replies("a").len() > before && fakes.status("a") != "working");
+    assert!(fakes.cards().is_empty());
+}

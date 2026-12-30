@@ -1755,17 +1755,26 @@ impl Service {
             coding,
         };
         let verdict = review::decide(&asked, &review::load(&self.home));
-        // Whether this is the run of a routine: its own session, or a turn of the bot that one began.
+        // Whether this is the run of a routine: its own session, a subagent
+        // that was started in one, or a turn of the bot that one began or
+        // that took one in since it began.
         let in_run = match &job {
-            Some(job) => job.run.is_some(),
-            None => {
-                let store = self.store();
-                turn.as_deref().and_then(|turn| store.get(bot, turn)).is_some_and(|began| began.kind == Kind::Routine)
-            }
+            Some(job) => job.in_routine(),
+            None => self.routine_turn(bot, turn.as_deref()),
         };
+        // A routine runs by itself: what nothing here knows, such as a tool
+        // of another server that may send, is not a rule's, the bot's
+        // autonomy's or the model's to let through. It has no standing
+        // permission for that, so this is looked at before any of them.
+        let unknown_in_run = in_run && foreign_tool(&approval.tool) && !approval.tool.starts_with(OWN_TOOLS);
         match verdict.outcome {
-            Reviewed::Allow => self.review_allows(asker, &approval, verdict.into()),
             Reviewed::Deny => self.review_denies(asker, &approval, verdict.into()),
+            Reviewed::Allow | Reviewed::Review if unknown_in_run => {
+                let reason = "A routine runs by itself, and nothing says what this tool of another server does, so it waits for you.".to_owned();
+                let why = Why { by: review::By::Fixed.word(), reason, rule: None };
+                self.approval_waits(asker, Approval { review: Some(why), ..approval })
+            }
+            Reviewed::Allow => self.review_allows(asker, &approval, verdict.into()),
             Reviewed::Ask => {
                 let approval = Approval { review: Some(verdict.into()), ..approval };
                 self.approval_waits(asker, approval)
@@ -1773,14 +1782,6 @@ impl Service {
             Reviewed::Review if reviews >= MAX_REVIEWS => {
                 let reason = format!("The safety review looked at {MAX_REVIEWS} things in this turn already, so this waits for you.");
                 let why = Why { by: review::By::Reviewer.word(), reason, rule: None };
-                self.approval_waits(asker, Approval { review: Some(why), ..approval })
-            }
-            // A routine runs by itself: what nothing here knows, such as a
-            // tool of another server that may send, is not the model's to
-            // let through. It has no standing permission for that.
-            Reviewed::Review if in_run && foreign_tool(&approval.tool) && !approval.tool.starts_with(OWN_TOOLS) => {
-                let reason = "A routine runs by itself, and nothing says what this tool of another server does, so it waits for you.".to_owned();
-                let why = Why { by: review::By::Fixed.word(), reason, rule: None };
                 self.approval_waits(asker, Approval { review: Some(why), ..approval })
             }
             Reviewed::Review => {
@@ -1810,6 +1811,19 @@ impl Service {
                 }
             }
         }
+    }
+
+    /// Whether the turn `bot` is at is the run of a routine: `turn`, the
+    /// message its session names as what began it, is one, or a run's
+    /// message was taken into the turn since. A turn that the person began
+    /// is no longer only theirs once a routine's run is part of it. Never
+    /// called with the store held.
+    pub fn routine_turn(&self, bot: &str, turn: Option<&str>) -> bool {
+        let began = {
+            let store = self.store();
+            turn.and_then(|turn| store.get(bot, turn)).is_some_and(|began| store.by_routine(began))
+        };
+        began || self.turn_now(bot).1
     }
 
     /// Who asked for this, if its session still runs.

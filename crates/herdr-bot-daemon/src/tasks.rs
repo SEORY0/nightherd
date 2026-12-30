@@ -125,6 +125,10 @@ pub struct Task {
     /// The run it does for a routine (see `routines`), which then gets the report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
+    /// Its bot started it in the run of a routine, or in a turn that came of
+    /// one: it has no more standing permission than that run had.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_routine: bool,
     /// The end is told to the bot, through its queue.
     #[serde(default)]
     pub tell: bool,
@@ -139,6 +143,11 @@ pub struct Task {
 }
 
 impl Task {
+    /// Whether it is the run of a routine, or was started in one.
+    pub fn in_routine(&self) -> bool {
+        self.run.is_some() || self.from_routine
+    }
+
     /// Whether it runs without a terminal, behind an adapter.
     pub fn structured(&self) -> bool {
         self.driver.is_some_and(Driver::structured)

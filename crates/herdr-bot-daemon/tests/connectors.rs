@@ -2384,3 +2384,106 @@ fn in_a_routines_run_what_changes_something_waits_for_the_person() {
     assert!(call("create_note").is_ok());
     assert_eq!(ran("create_note"), 1);
 }
+
+#[test]
+fn a_subagent_started_in_a_routines_run_has_no_more_standing_permission_than_the_run() {
+    let (bench, log) = with_agents();
+    // The bot in a terminal, its subagents behind the adapter.
+    let main = bench.bot("main", json!({"driver": "terminal"}));
+    bench.ok("settings.update", json!({"primary": "main"}));
+    bench.notes();
+    bench.grade("notes", "create_note", "write");
+    // Everything the person could do ahead of time to let it through.
+    bench.reviewer.allows.store(true, Ordering::Relaxed);
+    bench.ok("review.add", json!({"action": "allow", "tool": "mcp__herdr__notes__create_note"}));
+    // Started and at work in a session of its own; `caller` is the bot's terminal when the bot starts it.
+    let job = |text: &str, caller: Option<&str>| {
+        let mut params = json!({"bot": "main", "text": text, "title": "Notes", "plugins": ["notes"]});
+        if let Some(caller) = caller {
+            params["caller"] = json!(caller);
+        }
+        let id = bench.ok("task.start", params)["task"]["id"].as_str().unwrap().to_owned();
+        bench.service().tend(&id).unwrap();
+        let prefix = format!("session:{id}:");
+        let session = || {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            let lines = text.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok());
+            let mut sessions = lines.filter_map(|line| line["env"]["session"].as_str().map(str::to_owned));
+            sessions.find(|session| session.starts_with(&prefix))
+        };
+        bench.until("the start of its program", || session().is_some());
+        (id, session().unwrap())
+    };
+    let create = |caller: &str, who: &str, q: &str| bench.call(caller, who, "notes__create_note", json!({"q": q}));
+    let task = |id: &str| bench.ok("task.show", json!({"id": id}))["task"].clone();
+    let tick = || {
+        for run in bench.service().routine_tick() {
+            let _ = bench.service().step_run(&run);
+        }
+    };
+
+    // One that the bot starts in a turn of the person's goes by the person's rule.
+    bench.say("main", &main, "File the tea notes with a helper");
+    let (asked, session) = job("<<slow>>", Some(&main));
+    assert_eq!(task(&asked).get("from_routine"), None, "{}", task(&asked));
+    assert!(create(&session, &asked, "tea").is_ok());
+    bench.ok("task.stop", json!({"id": asked}));
+    bench.ok("bot.reply", json!({"bot": "main", "text": "Filed."}));
+    bench.advance(1000);
+    assert!(bench.deliver("main", &main).contains("was stopped by the person"));
+    bench.ok("bot.reply", json!({"bot": "main", "text": "Understood."}));
+
+    // The run of a routine, in the bot's own session, hands the same to a subagent.
+    let made = bench.ok("routine.create", json!({"bot": "main", "prompt": "File the notes", "when": "every 1h", "fresh": false, "quiet": false, "retries": 0}));
+    let routine = made["routine"]["id"].as_str().unwrap().to_owned();
+    bench.advance(60 * 60 * 1000);
+    tick();
+    let read = bench.deliver("main", &main);
+    assert!(read.contains("# Routine run:"), "{read}");
+    let (id, session) = job("<<slow>>", Some(&main));
+    assert_eq!(task(&id)["from_routine"], true, "{}", task(&id));
+    // What writes waits for the person, whatever rule or review would have allowed it.
+    let (code, why) = create(&session, &id, "tea").unwrap_err();
+    assert_eq!(code, "waiting", "{why}");
+    let card = bench.approvals().pop().unwrap();
+    assert_eq!((&card["task"], &card["tool"], &card["review"]["by"]), (&json!(id), &json!("notes__create_note"), &json!("fixed")), "{card}");
+    assert!(card["review"]["reason"].as_str().unwrap().contains("no standing permission"), "{card}");
+    assert!(bench.reviewer.seen.lock().unwrap().is_empty());
+    let ran = std::fs::read_to_string(&bench.log).unwrap_or_default().matches("\"name\":\"create_note\"").count();
+    assert_eq!(ran, 1, "only the call in the person's turn reached the server");
+    // It makes no routines either, as the run it came of.
+    let more = json!({"bot": "main", "prompt": "More", "when": "every 1h", "caller": session});
+    for op in ["routine.create", "routine.propose"] {
+        assert_eq!(bench.ask(op, more.clone()), Err("not_allowed".into()), "{op}");
+    }
+    assert!(bench.audit().contains("a routine's run makes and changes no routines"));
+    // The run ends, and the subagent goes on: it is still what the run began.
+    bench.ok("approval.decide", json!({"id": card["id"], "allow": false}));
+    bench.ok("bot.reply", json!({"bot": "main", "text": "A helper is at it."}));
+    tick();
+    bench.ok("routine.pause", json!({"id": routine}));
+    assert_eq!(create(&session, &id, "more").unwrap_err().0, "waiting");
+    // The person's own yes to that very call lets it run.
+    let card = bench.approvals().pop().unwrap();
+    bench.ok("approval.decide", json!({"id": card["id"], "allow": true}));
+    assert!(create(&session, &id, "more").is_ok());
+
+    // Its report begins a turn of the bot's that nobody asked for either.
+    bench.ok("task.report", json!({"id": id, "text": "Filed one note."}));
+    bench.until("the end of the job", || {
+        let _ = bench.service().tend(&id);
+        task(&id)["state"] == "done"
+    });
+    bench.advance(1000);
+    let read = bench.deliver("main", &main);
+    assert!(read.contains("Filed one note."), "{read}");
+    assert_eq!(create(&main, "main", "after").unwrap_err().0, "waiting");
+    let card = bench.approvals().pop().unwrap();
+    assert!(card["review"]["reason"].as_str().unwrap().contains("no standing permission"), "{card}");
+    bench.ok("approval.decide", json!({"id": card["id"], "allow": false}));
+    bench.ok("bot.reply", json!({"bot": "main", "text": "It waits for you."}));
+    // Once the person writes again, their rule decides again.
+    bench.advance(1000);
+    bench.say("main", &main, "File the tea notes now");
+    assert!(create(&main, "main", "now").is_ok());
+}
