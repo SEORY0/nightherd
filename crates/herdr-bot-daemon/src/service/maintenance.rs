@@ -143,6 +143,9 @@ impl Service {
         let work = thread::Builder::new()
             .name("nightherd-botd-maintenance".into())
             .spawn(move || {
+                // Cleared however the work ends, a panic included, so that
+                // later ticks are not skipped until the daemon restarts.
+                let _done = Done(&service);
                 let came = service.compact_now(None, false);
                 for problem in came["problems"].as_array().into_iter().flatten() {
                     eprintln!(
@@ -150,12 +153,20 @@ impl Service {
                         problem.as_str().unwrap_or_default()
                     );
                 }
-                service.maintaining.store(false, Ordering::Relaxed);
             });
         if let Err(e) = work {
             self.maintaining.store(false, Ordering::Relaxed);
             eprintln!("nightherd-botd: cannot start the maintenance: {e}");
         }
+    }
+}
+
+/// Clears `maintaining` when the maintenance thread ends, however it ends.
+struct Done<'a>(&'a Service);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        self.0.maintaining.store(false, Ordering::Relaxed);
     }
 }
 
